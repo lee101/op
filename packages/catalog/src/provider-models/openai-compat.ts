@@ -2655,6 +2655,19 @@ export function openrouterModelManagerOptions(
  */
 export const OPENROUTER_STATIC_MODELS: readonly ModelSpec<"openrouter">[] = [
 	{
+		id: "stealth/crouton-alpha",
+		name: "Crouton Alpha",
+		api: "openrouter",
+		provider: "openrouter",
+		baseUrl: "https://openrouter.ai/api/v1",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 943_718,
+		thinking: { mode: "effort", efforts: ["minimal", "low", "medium", "high"] },
+	},
+	{
 		id: "secret/ox-alpha",
 		name: "Ox Alpha (Secret)",
 		api: "openrouter",

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Added OpenRouter Crouton Alpha as `openrouter/stealth/crouton-alpha` (1M context, image input, free).
 - Added OpenRouter Space Bunny Alpha as `openrouter/stealth/space-bunny-alpha` (1M context, image input, free).
 - Added the current OpenRouter Ox Alpha model as `openrouter/secret/ox-alpha` so it is selectable before catalog discovery.
 - Added the RunAnywhere (Wally Cloud) provider (`runanywhere`), an OpenAI-compatible hosted inference API authenticated with `RUNANYWHERE_API_KEY`, bundling `glm-5.3-flash` ($0.10/$0.35 per 1M, 1M context) and `qwen3.8-27b` ($0.20/$2.50 per 1M, 262K context). Wally answers HTTP 400 for `max`/`minimal` reasoning effort, so both lanes expose the wire-exact `low`/`medium`/`xhigh` ladder with `xhigh` as the default.
