@@ -2907,6 +2907,35 @@ function resolveCliModelInScope(
 	const { model, thinkingLevel, warning, upstream } = parsed;
 
 	if (!model) {
+		if (
+			provider?.toLowerCase() === "openrouter" &&
+			pattern.length > 0 &&
+			pattern.includes("/") &&
+			!pattern.includes("*")
+		) {
+			const routing = splitUpstreamRouting(pattern);
+			const literalId = routing?.base ?? pattern;
+			const literal = buildModel({
+				id: literalId,
+				name: literalId,
+				api: "openrouter",
+				provider: "openrouter",
+				baseUrl: "https://openrouter.ai/api/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 16384,
+			});
+			const routed = routing ? applyUpstreamRouting(literal, routing.upstream) : literal;
+			return {
+				model: routed,
+				selector: `${formatModelString(routed)}${routing ? `@${routing.upstream}` : ""}`,
+				warning: undefined,
+				thinkingLevel: undefined,
+				error: undefined,
+			};
+		}
 		const display = provider ? `${provider}/${pattern}` : cliModel;
 		const hint = provider ? providerModelHint(display, candidates) : "";
 		return {

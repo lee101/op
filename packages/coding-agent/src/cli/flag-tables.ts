@@ -118,6 +118,8 @@ const BOOLEAN_FIELDS = {
 	"--no-ui": "noUi",
 	"--auto-approve": "autoApprove",
 	"--yolo": "autoApprove",
+	"--auto-next-steps": "autoNextSteps",
+	"--auto-next-idea": "autoNextIdea",
 } as const;
 
 type FieldsOf<T extends Record<string, string>, V> = { [K in T[keyof T]]?: V };

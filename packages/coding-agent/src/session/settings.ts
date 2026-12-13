@@ -868,6 +868,25 @@ export const cfgRetryMaxRetries = register({
 	},
 });
 
+export const cfgRetryEmptyStopMaxRetries = register({
+	id: "retry.emptyStopMaxRetries",
+	type: "number",
+	default: 3,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Empty Stop Retries",
+		description: "Maximum retry attempts for turns that end without actionable output",
+		options: [
+			{ value: "3", label: "3 retries" },
+			{ value: "10", label: "10 retries" },
+			{ value: "25", label: "25 retries" },
+			{ value: "50", label: "50 retries" },
+			{ value: "100", label: "100 retries" },
+		],
+	},
+});
+
 export const cfgRetryBaseDelayMs = register({ id: "retry.baseDelayMs", type: "number", default: 500 });
 
 export const cfgRetryMaxDelayMs = register({
@@ -1881,4 +1900,32 @@ export const cfgSessionMaxCost = register({
 	type: "number",
 	default: undefined,
 	validate: validateCostThreshold("session.maxCost"),
+});
+
+/** Automatically queue varied next-step follow-up prompts after each turn settles; `--auto-next-steps` overrides it. */
+export const cfgLoopAutoNextSteps = register({
+	id: "loop.autoNextSteps",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "agent",
+		group: "Automation",
+		label: "Auto Next Steps",
+		description:
+			"After a turn finishes, automatically continue with rotating next-step and periodic review prompts instead of stopping.",
+	},
+});
+
+/** Automatically discover, prioritize, and start implementing the highest-value next codebase idea; `--auto-next-idea` overrides it. */
+export const cfgLoopAutoNextIdea = register({
+	id: "loop.autoNextIdea",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "agent",
+		group: "Automation",
+		label: "Auto Next Idea",
+		description:
+			"After a turn finishes, inspect the codebase, build a prioritized list of next ideas, and immediately start implementing the top-ranked idea.",
+	},
 });

@@ -191,6 +191,14 @@ export const launchHelp = {
 			options: ["always-ask", "always-ask-cached", "write", "yolo"],
 			description: "Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)",
 		}),
+		"auto-next-steps": Flags.boolean({
+			description:
+				"Automatically continue with rotating next-step and periodic review prompts after each turn settles",
+		}),
+		"auto-next-idea": Flags.boolean({
+			description:
+				"Automatically inspect the codebase, build a prioritized list of next ideas, and immediately start implementing the top-ranked idea",
+		}),
 	},
 	examples: [
 		`# Interactive mode\n  ${APP_NAME}`,

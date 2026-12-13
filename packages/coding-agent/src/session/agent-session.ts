@@ -685,11 +685,14 @@ import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
+import { AutoNextController } from "./auto-next";
 import {
 	cfgClaudeResets,
 	cfgCodexResets,
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
+	cfgLoopAutoNextIdea,
+	cfgLoopAutoNextSteps,
 	cfgPowerSleepPrevention,
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEnabled,
@@ -1790,6 +1793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Cleared before every new prompt turn so the next turn evaluates cleanly.
 	 */
 	#yieldTerminationPending = false;
+	readonly #autoNext = new AutoNextController();
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
@@ -1828,6 +1832,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
 		this.#yieldTerminationPending = false;
+		this.#autoNext.reset();
 	}
 
 	#acquirePowerAssertion(): void {
@@ -6597,7 +6602,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
-			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
+			const autoNextScheduled = sessionStopWillContinue ? false : this.#scheduleAutoNext(msg, settledMessages);
+			endLoop(sessionStopWillContinue || autoNextScheduled ? { continuing: true } : undefined);
 		}
 	};
 
@@ -6900,7 +6906,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scheduleAutoContinuePrompt(options.generation);
 	}
 
-	#scheduleAutoContinuePrompt(generation: number): boolean {
+	#scheduleAutoContinuePrompt(generation: number, promptText: string = autoContinuePrompt): boolean {
 		const continuePrompt = async () => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
@@ -6910,7 +6916,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#promptWithMessage(
 				{
 					role: "developer",
-					content: [{ type: "text", text: autoContinuePrompt }],
+					content: [{ type: "text", text: promptText }],
 					attribution: "agent",
 					timestamp: Date.now(),
 					// Distinguishes this run-initiating prompt from same-turn
@@ -6918,7 +6924,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// developer messages; replay uses it for the prompt→yield anchor.
 					synthetic: true,
 				},
-				autoContinuePrompt,
+				promptText,
 				{
 					skipPostPromptRecoveryWait: true,
 					prependMessages: eagerNudges.length > 0 ? eagerNudges : undefined,
@@ -6943,6 +6949,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{ generation },
 		);
 		return true;
+	}
+
+	/**
+	 * Auto-next continuation (`--auto-next-steps` / `--auto-next-idea`):
+	 * after a turn settles with a terminal answer, queues a rotating follow-up
+	 * prompt (with periodic review turns every 3rd turn) or transitions seamlessly
+	 * from next-steps into prioritized next-idea discovery and immediate execution.
+	 */
+	#scheduleAutoNext(msg: AssistantMessage, settledMessages: AgentMessage[]): boolean {
+		const autoNextSteps = cfgLoopAutoNextSteps.get(this.settings);
+		const autoNextIdea = cfgLoopAutoNextIdea.get(this.settings);
+		if (!autoNextSteps && !autoNextIdea) return false;
+		if (this.#abortInProgress || this.#isDisposed) return false;
+		if (msg.stopReason === "error" || msg.stopReason === "aborted" || msg.stopReason === "length") return false;
+		if (this.#planModeState?.enabled) return false;
+		const activeGoal = this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "active";
+		if (activeGoal) return false;
+		if (this.#sessionStopHookActive) return false;
+
+		const ranTools = settledMessages.some(
+			message => message.role === "assistant" && message.content.some(content => content.type === "toolCall"),
+		);
+		const decision = this.#autoNext.next({ autoNextSteps, autoNextIdea }, ranTools);
+		if (!decision) {
+			if (this.#autoNext.totalTurns > 0) {
+				logger.info("auto-next stopping autonomous continuation", {
+					sessionId: this.sessionId,
+					turns: this.#autoNext.totalTurns,
+					ranTools,
+					autoNextSteps,
+					autoNextIdea,
+				});
+			}
+			return false;
+		}
+		logger.info("auto-next scheduling follow-up turn", {
+			sessionId: this.sessionId,
+			mode: decision.mode,
+			isReview: decision.isReview,
+			transitionedToIdea: decision.transitionedToIdea,
+			turnNumber: decision.turnNumber,
+		});
+		return this.#scheduleAutoContinuePrompt(this.#promptGeneration, decision.prompt);
 	}
 
 	/** Cancel scheduled continuations; `reason` labels a continuation already running, as `agent.abort(reason)` does. */

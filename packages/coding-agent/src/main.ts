@@ -202,6 +202,8 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
+	cfgLoopAutoNextIdea,
+	cfgLoopAutoNextSteps,
 	cfgOmitThinking,
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
@@ -1935,6 +1937,8 @@ export async function runRootCommand(
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
 		if (approvalMode) cfgToolsApprovalMode.override(settingsInstance, approvalMode);
+		if (parsedArgs.autoNextSteps) cfgLoopAutoNextSteps.override(settingsInstance, true);
+		if (parsedArgs.autoNextIdea) cfgLoopAutoNextIdea.override(settingsInstance, true);
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);

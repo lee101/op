@@ -120,6 +120,7 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetry,
+	cfgRetryEmptyStopMaxRetries,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -1323,7 +1324,8 @@ export class TurnRecovery {
 		}
 
 		this.#emptyStopRetryCount++;
-		if (this.#emptyStopRetryCount > EMPTY_STOP_MAX_RETRIES) {
+		const emptyStopMaxRetries = cfgRetryEmptyStopMaxRetries.get(this.#host.settings);
+		if (this.#emptyStopRetryCount > emptyStopMaxRetries) {
 			const attempts = this.#emptyStopRetryCount - 1;
 			this.#emptyStopRetryCount = 0;
 			const outputTokens = assistantMessage.usage.output;
@@ -1383,7 +1385,7 @@ export class TurnRecovery {
 		});
 		logger.info("Empty-stop retry scheduled", {
 			attempt: this.#emptyStopRetryCount,
-			maxAttempts: EMPTY_STOP_MAX_RETRIES,
+			maxAttempts: emptyStopMaxRetries,
 			model: assistantMessage.model,
 			provider: assistantMessage.provider,
 			stopReason: assistantMessage.stopReason,
@@ -1403,7 +1405,7 @@ export class TurnRecovery {
 	#emptyStopRetryReminder(): string {
 		return prompt.render(emptyStopRetryTemplate, {
 			retryCount: this.#emptyStopRetryCount,
-			maxRetries: EMPTY_STOP_MAX_RETRIES,
+			maxRetries: cfgRetryEmptyStopMaxRetries.get(this.#host.settings),
 		});
 	}
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {

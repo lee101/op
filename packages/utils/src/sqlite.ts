@@ -520,7 +520,9 @@ export function initializeSqliteSchema(db: Database, apply: () => void): void {
 		runInTransaction(db, "BEGIN", apply);
 		return;
 	} catch (error) {
-		if (!isSqliteReadOnlyError(error)) throw error;
+		const isMissingSchemaObject =
+			error instanceof Error && /no such (?:table|column|index|trigger|view):/i.test(error.message);
+		if (!isSqliteReadOnlyError(error) && !isMissingSchemaObject) throw error;
 	} finally {
 		db.run(`PRAGMA query_only = ${queryOnly ? "ON" : "OFF"}`);
 	}
