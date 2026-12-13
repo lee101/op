@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { QueryCache } from "../query-cache";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -41,6 +42,13 @@ export interface BeamCaches {
 	polyphonicEngine?: unknown;
 	extractionClient?: unknown;
 	extractionBuffer: unknown[];
+	/** Enhanced-recall result cache; installed lazily while `enhancedRecall` is enabled. */
+	queryCache?: QueryCache<RecallResult>;
+	/**
+	 * SQLite write token (`data_version` + `total_changes()`) the cached entries were
+	 * computed against; any other write to the database drops the cache.
+	 */
+	queryCacheToken?: string;
 	[key: string]: unknown;
 }
 
@@ -55,6 +63,10 @@ export interface BeamConfig {
 	localLlmEnabled: boolean;
 	maxEpisodeChars: number;
 	proactiveLinking?: boolean;
+	/** Per-instance polyphonic recall gate; `undefined` defers to the process-wide default. */
+	polyphonicRecall?: boolean;
+	/** Per-instance enhanced recall (query cache) gate; `undefined` defers to the process-wide default. */
+	enhancedRecall?: boolean;
 }
 
 export interface BeamMemoryOptions {
@@ -65,6 +77,10 @@ export interface BeamMemoryOptions {
 	channelId?: string | null;
 	useCloud?: boolean;
 	proactiveLinking?: boolean;
+	/** Route `recallEnhanced` through polyphonic recall. `MNEMOPI_POLYPHONIC_RECALL` wins when set. */
+	polyphonicRecall?: boolean;
+	/** Cache `recallEnhanced` results per query and options. `MNEMOPI_ENHANCED_RECALL` wins when set. */
+	enhancedRecall?: boolean;
 	eventEmitter?: (event: BeamEvent) => void;
 	pluginManager?: BeamPluginManager | null;
 	annotations?: AnnotationStoreLike | null;
@@ -174,8 +190,9 @@ export interface RecallOptions {
 	mmrLambda?: number;
 	/**
 	 * Maximum characters of `content` returned per {@link RecallResult}. When the
-	 * stored content exceeds this, the preview is clipped and the trailing
-	 * character is replaced with `…` so callers can see it was truncated. The
+	 * stored content exceeds this, the preview is clipped to the head of the row,
+	 * or to the stretch that matches more of the query, and each cut end is marked
+	 * with `…` so callers can see it was truncated. The
 	 * full row is always reachable via {@link BeamMemoryState.get}. `0` or a
 	 * negative value disables clipping. Defaults to
 	 * {@link RECALL_CONTENT_PREVIEW_CHARS} (500).
@@ -184,6 +201,7 @@ export interface RecallOptions {
 }
 
 export interface RecallEnhancedOptions extends RecallOptions {
+	/** Set `false` to bypass the enhanced-recall result cache for this call. */
 	useCache?: boolean;
 	includeFacts?: boolean;
 }
@@ -250,7 +268,7 @@ export type RecallResult = RecallRowFields & {
 	/**
 	 * True when {@link content} is a clipped preview of the stored row. The
 	 * clip is capped at {@link RecallOptions.contentPreviewChars} (default 500)
-	 * and the last character is replaced with `…`. Fetch the full row via
+	 * and each cut end is marked with `…`. Fetch the full row via
 	 * `memory://<id>` (mnemopi backend) or the `Mnemopi.get(id)` API.
 	 */
 	truncated?: boolean;

@@ -1,8 +1,8 @@
-import type { AuthStorage } from "@openpaths/ai";
-import { untilAborted } from "@openpaths/utils";
-import { parseHTML } from "@openpaths/utils/dom";
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
+import { untilAborted } from "@oh-my-pi/pi-utils";
+import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { Page } from "puppeteer-core";
-import type { SearchResponse, SearchSource } from "../../../web/search/types";
+import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery, type QuerySyntax } from "../query";
 import { clampNumResults } from "../utils";
@@ -10,7 +10,13 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
-import { classifyProviderHttpError, withHardTimeout } from "./utils";
+import {
+	classifyProviderHttpError,
+	normalizeSearchText,
+	scraperFetchError,
+	uniqueResultSources,
+	withHardTimeout,
+} from "./utils";
 
 const MOJEEK_ORIGIN = "https://www.mojeek.de";
 const MOJEEK_HOME_URL = `${MOJEEK_ORIGIN}/?arc=none&lang=en&lb=en&theme=dark`;
@@ -74,10 +80,10 @@ function parseHtmlResults(html: string): ParsedResult[] {
 		if (!href) continue;
 		const url = normalizeResultUrl(href);
 		if (!url) continue;
-		const title = (anchor?.textContent ?? "").replace(/\s+/g, " ").trim();
+		const title = normalizeSearchText(anchor?.textContent) ?? "";
 		if (!title) continue;
-		const snippet = (item.querySelector("p.s")?.textContent ?? "").replace(/\s+/g, " ").trim();
-		results.push({ title, url, snippet: snippet || undefined });
+		const snippet = normalizeSearchText(item.querySelector("p.s")?.textContent);
+		results.push({ title, url, snippet });
 	}
 	return results;
 }
@@ -156,12 +162,7 @@ async function callMojeekHtml(params: SearchParams, numResults: number): Promise
 			},
 		});
 	} catch (error) {
-		if (error instanceof SearchProviderError || params.signal?.aborted) throw error;
-		if (signal.aborted) {
-			throw new SearchProviderError("mojeek", "Mojeek search timed out.", 504);
-		}
-		const message = error instanceof Error ? error.message : String(error);
-		throw new SearchProviderError("mojeek", `Mojeek search failed: ${message}`, 503);
+		throw scraperFetchError("mojeek", "Mojeek search", error, signal, params.signal);
 	}
 
 	// Robot walls: the ALTCHA proof-of-work captcha page arrives as HTTP 200
@@ -187,16 +188,7 @@ async function callMojeekHtml(params: SearchParams, numResults: number): Promise
 export async function searchMojeek(params: SearchParams): Promise<SearchResponse> {
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const html = await callMojeekHtml(params, numResults);
-	const parsed = parseHtmlResults(html);
-
-	const sources: SearchSource[] = [];
-	const seen = new Set<string>();
-	for (const result of parsed) {
-		if (seen.has(result.url)) continue;
-		seen.add(result.url);
-		sources.push({ title: result.title, url: result.url, snippet: result.snippet });
-		if (sources.length >= numResults) break;
-	}
+	const sources = uniqueResultSources(parseHtmlResults(html), numResults);
 
 	return { provider: "mojeek", sources };
 }
@@ -211,6 +203,10 @@ export class MojeekProvider extends SearchProvider {
 	}
 
 	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
+		return true;
+	}
+
+	override isKeyless(): boolean {
 		return true;
 	}
 

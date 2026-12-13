@@ -2,15 +2,18 @@
 
 These tests swap `robomp.worker.RpcClient` for a recording fake so we can
 observe the `extra_args` and `set_todos` decisions the driver takes based on
-whether the workspace's op session directory already holds a JSONL transcript.
+whether the workspace's omp session directory already holds a JSONL transcript.
 """
 
 from __future__ import annotations
 
 import asyncio
 import stat
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -20,10 +23,21 @@ from robomp.git_ops import DirtyState
 
 
 class _FakeRpcClient:
+    """Recording stand-in for `RpcClient`, installed as `worker.RpcClient`.
+
+    Listeners the driver registers are kept per instance so a prompt hook can
+    replay tool events; inject the hook with `_install_prompt_hook`.
+    """
+
     instances: list[_FakeRpcClient] = []
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, on_prompt: Callable[[_FakeRpcClient, str], None] | None = None, **kwargs):
         self.kwargs = kwargs
+        self.on_prompt = on_prompt
+        self.prompts: list[str] = []
+        self.tool_end_listeners: list[Callable[[Any], None]] = []
+        self.tool_start_listeners: list[Callable[[Any], None]] = []
+        self.host_tool_completed_listeners: list[Callable[[Any], None]] = []
         self.set_todos_calls: list[list[dict]] = []
         self.get_todos_calls = 0
         self.stop_calls = 0
@@ -39,8 +53,14 @@ class _FakeRpcClient:
     def install_headless_ui(self) -> None:
         pass
 
-    def on_tool_execution_end(self, _cb) -> None:
-        pass
+    def on_tool_execution_start(self, cb) -> None:
+        self.tool_start_listeners.append(cb)
+
+    def on_tool_execution_end(self, cb) -> None:
+        self.tool_end_listeners.append(cb)
+
+    def on_host_tool_completed(self, cb) -> None:
+        self.host_tool_completed_listeners.append(cb)
 
     def on_message_update(self, _cb) -> None:
         pass
@@ -58,13 +78,32 @@ class _FakeRpcClient:
         self.get_todos_calls += 1
         return ()
 
+    def emit_tool_start(self, tool_name: str, *, args: Any, tool_call_id: str = "call-1") -> None:
+        event = SimpleNamespace(tool_name=tool_name, tool_call_id=tool_call_id, args=args)
+        for cb in self.tool_start_listeners:
+            cb(event)
+
+    def emit_tool_end(
+        self, tool_name: str, *, result: Any = None, is_error: bool | None = None, tool_call_id: str = "call-1"
+    ) -> None:
+        event = SimpleNamespace(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            result={} if result is None else result,
+            is_error=is_error,
+        )
+        for cb in self.tool_end_listeners:
+            cb(event)
+
+    def emit_host_tool_completed(self, tool_name: str) -> None:
+        event = SimpleNamespace(tool_name=tool_name, tool_call_id=f"js-{tool_name}-1")
+        for cb in self.host_tool_completed_listeners:
+            cb(event)
+
     def prompt_and_wait(self, prompt, timeout):
-        if not hasattr(self, "prompts"):
-            self.prompts: list[str] = []
         self.prompts.append(prompt)
-        hook = getattr(self, "on_prompt", None)
-        if hook is not None:
-            hook(self, prompt)
+        if self.on_prompt is not None:
+            self.on_prompt(self, prompt)
 
         class _Turn:
             messages: list = []
@@ -73,6 +112,11 @@ class _FakeRpcClient:
             assistant_message: dict | None = None
 
         return _Turn()
+
+
+def _install_prompt_hook(monkeypatch: pytest.MonkeyPatch, on_prompt: Callable[[_FakeRpcClient, str], None]) -> None:
+    """Make the driver's next `RpcClient` a fake that runs `on_prompt` after each prompt."""
+    monkeypatch.setattr("robomp.worker.RpcClient", partial(_FakeRpcClient, on_prompt=on_prompt))
 
 
 _SEEDED_PHASES = [
@@ -134,6 +178,7 @@ def _make_inputs(
         issue=issue,
         issue_key=f"{repo.full_name}#{issue.number}",
         abort=None,
+        entered_tool_calls=set(),
     )
     return inputs, bindings
 
@@ -257,6 +302,7 @@ async def test_run_rpc_omits_continue_when_session_empty(
         loop.close()
     assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ()
     client_kwargs = _FakeRpcClient.instances[0].kwargs
+    assert client_kwargs["max_event_history"] == settings.max_event_history
     assert client_kwargs["env"]["HOME"] == str(agent_home)
     assert client_kwargs["env"]["GITHUB_TOKEN"] == ""
     assert client_kwargs["env"]["GITHUB_WEBHOOK_SECRET"] == ""
@@ -275,25 +321,25 @@ def test_build_extra_env_stages_agent_home(tmp_path: Path, settings: Settings, m
 
     agent_dir = stage_home / ".agent"
     agent_rules_dir = agent_dir / "rules"
-    op_agent_dir = stage_home / ".op" / "agent"
+    omp_agent_dir = stage_home / ".omp" / "agent"
     agent_rules_dir.mkdir(parents=True)
-    op_agent_dir.mkdir(parents=True)
+    omp_agent_dir.mkdir(parents=True)
     (agent_dir / "AGENTS.md").write_text("agent instructions\n", encoding="utf-8")
     (agent_rules_dir / "rule.md").write_text("rule\n", encoding="utf-8")
-    (op_agent_dir / "models.yml").write_text("models: []\n", encoding="utf-8")
+    (omp_agent_dir / "models.yml").write_text("models: []\n", encoding="utf-8")
 
     env = worker._build_extra_env(settings)
 
     assert env["HOME"] == str(agent_home)
     assert (agent_home / ".agent" / "AGENTS.md").is_file()
     assert (agent_home / ".agent" / "rules" / "rule.md").is_file()
-    assert (agent_home / ".op" / "agent" / "models.yml").is_file()
+    assert (agent_home / ".omp" / "agent" / "models.yml").is_file()
     assert (agent_home / ".agent").stat().st_mode & 0o777 == 0o755
     assert (agent_home / ".agent" / "AGENTS.md").stat().st_mode & 0o777 == 0o644
     assert (agent_home / ".agent" / "rules").stat().st_mode & 0o777 == 0o755
     assert (agent_home / ".agent" / "rules" / "rule.md").stat().st_mode & 0o777 == 0o644
-    assert (agent_home / ".op" / "agent").stat().st_mode & 0o777 == 0o755
-    assert (agent_home / ".op" / "agent" / "models.yml").stat().st_mode & 0o777 == 0o644
+    assert (agent_home / ".omp" / "agent").stat().st_mode & 0o777 == 0o755
+    assert (agent_home / ".omp" / "agent" / "models.yml").stat().st_mode & 0o777 == 0o644
 
 
 @pytest.mark.asyncio
@@ -338,12 +384,12 @@ async def test_run_rpc_uses_workspace_xdg_dirs_without_slot(tmp_path: Path, sett
         loop.close()
 
     env = _FakeRpcClient.instances[0].kwargs["env"]
-    xdg_root = inputs.workspace.root / ".op-xdg"
+    xdg_root = inputs.workspace.root / ".omp-xdg"
     for key in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
         path = Path(env[key])
         assert path.is_relative_to(xdg_root)
-        assert (path / "op").is_dir()
-    tmpdir = inputs.workspace.root / ".op-tmp"
+        assert (path / "omp").is_dir()
+    tmpdir = inputs.workspace.root / ".omp-tmp"
     assert env["TMPDIR"] == str(tmpdir)
     assert env["TMP"] == str(tmpdir)
     assert env["TEMP"] == str(tmpdir)
@@ -384,7 +430,7 @@ async def test_run_rpc_uses_workspace_xdg_dirs_for_slot_without_chown(
     for key in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
         base = Path(env[key])
         assert base.is_dir()
-        assert (base / "op").is_dir()
+        assert (base / "omp").is_dir()
     assert Path(env["BUN_INSTALL_CACHE_DIR"]).is_dir()
     assert chown_calls == []
 
@@ -462,7 +508,7 @@ async def test_run_rpc_passes_slot_uid_user_slot_group_and_omp_extra_group(tmp_p
     client_kwargs = _FakeRpcClient.instances[0].kwargs
     assert client_kwargs["user"] == 2001
     assert client_kwargs["group"] == 2001
-    assert client_kwargs["extra_groups"] == ["op"]
+    assert client_kwargs["extra_groups"] == ["omp"]
 
 
 @pytest.mark.asyncio
@@ -546,9 +592,9 @@ async def test_run_rpc_hard_timeout_stops_client_and_fails(
     assert fake.stop_calls == 1
     # `_cancel_hook` (used by both manual cancel and hard timeout) MUST also call
     # `_mark_closed` to unblock `_wait_for_agent_end` — `stop()` alone leaves
-    # `_closed_error` unset (op_rpc bug), so the worker would hang otherwise.
+    # `_closed_error` unset (omp_rpc bug), so the worker would hang otherwise.
     assert len(fake.mark_closed_calls) == 1
-    from op_rpc import RpcProcessExitError
+    from omp_rpc import RpcProcessExitError
 
     assert isinstance(fake.mark_closed_calls[0], RpcProcessExitError)
 
@@ -559,7 +605,7 @@ async def test_run_rpc_cancel_hook_stops_and_marks_closed(
 ) -> None:
     """The cancel hook registered with `register_cancel_hook` must call both
     `client.stop()` AND `client._mark_closed()`. The latter is the workaround for
-    an upstream op_rpc bug where `stop()` does not set `_closed_error`, leaving
+    an upstream omp_rpc bug where `stop()` does not set `_closed_error`, leaving
     `_wait_for_agent_end` blocked until timeout."""
     captured: list = []
     monkeypatch.setattr("robomp.worker.register_cancel_hook", lambda hook: captured.append(hook))
@@ -585,7 +631,7 @@ async def test_run_rpc_cancel_hook_stops_and_marks_closed(
     hook()  # Simulate the API/worker firing the cancel
     assert fake.stop_calls == pre_stop + 1
     assert len(fake.mark_closed_calls) == 1
-    from op_rpc import RpcProcessExitError
+    from omp_rpc import RpcProcessExitError
 
     assert isinstance(fake.mark_closed_calls[0], RpcProcessExitError)
     assert "cancelled by operator" in str(fake.mark_closed_calls[0])
@@ -630,52 +676,35 @@ async def test_run_rpc_sends_reminder_when_pr_class_quits_early(tmp_path: Path, 
     # kickoff + 2 reminders (default ROBOMP_TASK_COMPLETION_MAX_REMINDERS=2)
     assert len(fake.prompts) == 1 + settings.task_completion_max_reminders
     assert fake.prompts[0] == "kickoff"
-    assert all("terminal action" in p.lower() or "open the pr" in p.lower() for p in fake.prompts[1:])
+    terminal_tools = {"gh_open_pr", "mark_unable_to_reproduce", "abort_task"}
+    assert all(terminal_tools <= set(prompt.split("`")) for prompt in fake.prompts[1:])
 
 
 @pytest.mark.asyncio
-async def test_run_rpc_stops_reminding_after_terminal_tool(tmp_path: Path, settings: Settings) -> None:
+async def test_run_rpc_stops_reminding_after_terminal_tool(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A reminder turn that fires `gh_open_pr` halts the loop."""
     inputs, bindings = _make_inputs_with_classification(tmp_path, settings, classification="bug")
 
-    # First turn returns with no terminal tool; first reminder causes the
-    # agent to "call" gh_open_pr — simulated by mutating the worker's
-    # tools_called set via the on_prompt hook on the next prompt.
-    def _on_prompt(client: _FakeRpcClient, prompt: str) -> None:
-        if len(client.prompts) == 2:  # this is the first reminder
-            # Mimic a tool_end firing during the reminder turn by writing
-            # into the closure set the driver tracks. We can't reach it
-            # directly; instead trip the abort path? No — use the public
-            # contract: tool_end fires through on_tool_execution_end. The
-            # driver registers the callback before prompt_and_wait, so we
-            # replay it here.
-            for cb in client._tool_end_callbacks:
-                cb(SimpleNamespace(tool_name="gh_open_pr", result={}, is_error=None))
+    # The first turn ends without a terminal tool; the agent calls
+    # `gh_open_pr` during the first reminder turn.
+    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        if len(client.prompts) == 2:
+            client.emit_tool_end("gh_open_pr")
 
-    # Capture the registered tool_end callback on the fake.
-    original_on_tool_end = _FakeRpcClient.on_tool_execution_end
-
-    def _record_tool_end(self, cb) -> None:
-        self._tool_end_callbacks = getattr(self, "_tool_end_callbacks", [])
-        self._tool_end_callbacks.append(cb)
-
-    _FakeRpcClient.on_tool_execution_end = _record_tool_end  # type: ignore[assignment]
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
     try:
-        _FakeRpcClient.on_prompt = staticmethod(_on_prompt)  # type: ignore[attr-defined]
-        loop = asyncio.new_event_loop()
-        try:
-            worker._run_rpc_blocking(
-                inputs,
-                task_kind="triage_issue",
-                prompt="kickoff",
-                loop=loop,
-                bindings=bindings,  # type: ignore[arg-type]
-            )
-        finally:
-            loop.close()
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="triage_issue",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
     finally:
-        _FakeRpcClient.on_tool_execution_end = original_on_tool_end  # type: ignore[assignment]
-        delattr(_FakeRpcClient, "on_prompt")
+        loop.close()
 
     fake = _FakeRpcClient.instances[0]
     # kickoff + 1 reminder; second reminder NOT sent because gh_open_pr fired.
@@ -751,85 +780,168 @@ async def test_run_rpc_review_pr_stops_after_submit_without_dirty_probe(
         raise AssertionError("review_pr must not run dirty-state probes")
 
     monkeypatch.setattr(worker, "_probe_workspace_dirty", _probe)
-    original_on_tool_end = _FakeRpcClient.on_tool_execution_end
-
-    def _record_tool_end(self, cb) -> None:
-        self._tool_end_callbacks = getattr(self, "_tool_end_callbacks", [])
-        self._tool_end_callbacks.append(cb)
-
-    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
-        for cb in client._tool_end_callbacks:
-            cb(SimpleNamespace(tool_name="submit_pr_review", result={}, is_error=None))
-
-    _FakeRpcClient.on_tool_execution_end = _record_tool_end  # type: ignore[assignment]
+    _install_prompt_hook(monkeypatch, lambda client, _prompt: client.emit_tool_end("submit_pr_review"))
+    loop = asyncio.new_event_loop()
     try:
-        _FakeRpcClient.on_prompt = staticmethod(_on_prompt)  # type: ignore[attr-defined]
-        loop = asyncio.new_event_loop()
-        try:
-            worker._run_rpc_blocking(
-                inputs,
-                task_kind="review_pr",
-                prompt="kickoff",
-                loop=loop,
-                bindings=bindings,  # type: ignore[arg-type]
-            )
-        finally:
-            loop.close()
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="review_pr",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
     finally:
-        _FakeRpcClient.on_tool_execution_end = original_on_tool_end  # type: ignore[assignment]
-        delattr(_FakeRpcClient, "on_prompt")
+        loop.close()
 
     fake = _FakeRpcClient.instances[0]
     assert fake.prompts == ["kickoff"]
 
 
 @pytest.mark.asyncio
-async def test_run_rpc_review_pr_still_reminds_when_submit_fails(tmp_path: Path, settings: Settings) -> None:
+async def test_run_rpc_review_pr_still_reminds_when_submit_fails(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An errored terminal-tool end event does not count as the terminal action.
 
-    op_rpc normalizes xd:// device dispatches to the host-tool name, so a
-    rejected `submit_pr_review` surfaces as an end event with `is_error=True`
-    under its real name. Counting it would end the review task silently with
-    no review submitted — the completion reminder must still fire.
+    omp_rpc normalizes tool commands run inside a `bash` call to the host-tool
+    name, so a rejected `submit_pr_review` surfaces as an end event with
+    `is_error=True` under its real name. Counting it would end the review task
+    silently with no review submitted — the completion reminder must still
+    fire.
     """
     inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
-    original_on_tool_end = _FakeRpcClient.on_tool_execution_end
-
-    def _record_tool_end(self, cb) -> None:
-        self._tool_end_callbacks = getattr(self, "_tool_end_callbacks", [])
-        self._tool_end_callbacks.append(cb)
 
     def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
-        for cb in client._tool_end_callbacks:
-            cb(
-                SimpleNamespace(
-                    tool_name="submit_pr_review",
-                    result={"content": [{"type": "text", "text": "GitHub rejected PR review: 422"}]},
-                    is_error=True,
-                )
-            )
+        client.emit_tool_end(
+            "submit_pr_review",
+            result={"content": [{"type": "text", "text": "GitHub rejected PR review: 422"}]},
+            is_error=True,
+        )
 
-    _FakeRpcClient.on_tool_execution_end = _record_tool_end  # type: ignore[assignment]
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
     try:
-        _FakeRpcClient.on_prompt = staticmethod(_on_prompt)  # type: ignore[attr-defined]
-        loop = asyncio.new_event_loop()
-        try:
-            worker._run_rpc_blocking(
-                inputs,
-                task_kind="review_pr",
-                prompt="kickoff",
-                loop=loop,
-                bindings=bindings,  # type: ignore[arg-type]
-            )
-        finally:
-            loop.close()
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="review_pr",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
     finally:
-        _FakeRpcClient.on_tool_execution_end = original_on_tool_end  # type: ignore[assignment]
-        delattr(_FakeRpcClient, "on_prompt")
+        loop.close()
 
     fake = _FakeRpcClient.instances[0]
     assert len(fake.prompts) == 1 + settings.task_completion_max_reminders
     assert all("submit_pr_review" in p for p in fake.prompts[1:])
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_review_pr_stops_after_eval_bridged_submit(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `submit_pr_review` reached through the eval bridge ends the review task.
+
+    The only transport end event is the enclosing `eval`; the host-tool
+    completion signal must still satisfy the terminal-action gate, otherwise
+    the completion reminders make the agent submit the review again (#13583).
+    """
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+
+    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        client.emit_host_tool_completed("submit_pr_review")
+        client.emit_tool_end("eval")
+
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="review_pr",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+
+    fake = _FakeRpcClient.instances[0]
+    assert fake.prompts == ["kickoff"]
+
+
+class _LedgerDb:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    def log_tool_call(self, **row: Any) -> int:
+        self.rows.append(row)
+        return len(self.rows)
+
+
+def _run_review_with_ledger(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    on_prompt: Callable[[_FakeRpcClient, SimpleNamespace], None],
+) -> tuple[_LedgerDb, SimpleNamespace]:
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    ledger = _LedgerDb()
+    bindings.db = ledger
+    monkeypatch.setattr("robomp.worker.host_tools.build", lambda _b: (SimpleNamespace(name="submit_pr_review"),))
+    _install_prompt_hook(monkeypatch, lambda client, _prompt: on_prompt(client, bindings))
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="review_pr",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+    return ledger, bindings
+
+
+_REJECTION = {"content": [{"type": "text", "text": "Validation failed for tool submit_pr_review: event"}]}
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_audits_host_tool_rejected_before_execute(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host-tool call rejected before `execute()` still lands in the audit ledger (#17358)."""
+
+    def _on_prompt(client: _FakeRpcClient, _bindings: SimpleNamespace) -> None:
+        client.emit_tool_start("submit_pr_review", args={"body": "x", "event": "BOGUS"})
+        client.emit_tool_end("submit_pr_review", result=_REJECTION, is_error=True)
+
+    ledger, bindings = _run_review_with_ledger(tmp_path, settings, monkeypatch, _on_prompt)
+
+    first = ledger.rows[0]
+    assert first == {
+        "issue_key": bindings.issue_key,
+        "tool": "submit_pr_review",
+        "args": {"body": "x", "event": "BOGUS"},
+        "error": "Validation failed for tool submit_pr_review: event",
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_does_not_reaudit_errors_raised_inside_execute(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`execute()` audits its own failures; the end event must not add a second row."""
+
+    def _on_prompt(client: _FakeRpcClient, bindings: SimpleNamespace) -> None:
+        client.emit_tool_start("submit_pr_review", args={"body": "x"})
+        bindings.entered_tool_calls.add("call-1")
+        client.emit_tool_end("submit_pr_review", result=_REJECTION, is_error=True)
+
+    ledger, bindings = _run_review_with_ledger(tmp_path, settings, monkeypatch, _on_prompt)
+
+    assert ledger.rows == []
+    assert bindings.entered_tool_calls == set()
 
 
 # ---------------------------------------------------------------------------
@@ -1032,3 +1144,69 @@ def test_capture_natives_cache_records_on_success(
     assert repo == "acme/widgets"
     assert key == "cafef00d"
     assert native_dir == inputs.workspace.repo_dir / "packages" / "natives" / "native"
+
+
+def _release_inputs(
+    tmp_path: Path,
+    settings: Settings,
+    *,
+    session_has_jsonl: bool,
+) -> tuple[worker.TaskInputs, SimpleNamespace]:
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=session_has_jsonl)
+    inputs.issue = None
+    inputs.release = worker.ReleaseTaskContext(
+        tag="v17.2.8",
+        version="17.2.8",
+        round=2,
+        max_rounds=5,
+        head_sha="abc",
+        default_branch="main",
+        failures_text="tests failed",
+        run_urls=("https://example/run",),
+    )
+    bindings.issue = None
+    bindings.issue_key = "acme/widgets#v17.2.8"
+    return inputs, bindings
+
+
+def test_release_prompt_routes_fresh_and_resumed_sessions(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs, _bindings = _release_inputs(tmp_path, settings, session_has_jsonl=False)
+    monkeypatch.setattr(worker.persona, "kickoff_release", lambda **_kwargs: "fresh", raising=False)
+    monkeypatch.setattr(worker.persona, "followup_release", lambda **_kwargs: "resumed", raising=False)
+    kwargs = {
+        "comment": None,
+        "pr_number": None,
+        "review_payload": None,
+    }
+    assert worker._build_prompt("handle_release_ci", inputs, resuming=False, **kwargs) == "fresh"
+    assert worker._build_prompt("handle_release_ci", inputs, resuming=True, **kwargs) == "resumed"
+
+
+@pytest.mark.asyncio
+async def test_release_task_reminds_until_terminal_tool_runs(
+    tmp_path: Path,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs, bindings = _release_inputs(tmp_path, settings, session_has_jsonl=False)
+    monkeypatch.setattr(worker.persona, "system_append_release", lambda **_kwargs: "SYS RELEASE", raising=False)
+    monkeypatch.setattr(worker.persona, "followup_release", lambda **_kwargs: "retag or abort", raising=False)
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="handle_release_ci",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+    fake = _FakeRpcClient.instances[0]
+    assert fake.kwargs["append_system_prompt"] == "SYS RELEASE"
+    assert fake.kwargs["model"] in settings.release_model_pool
+    assert fake.prompts == ["kickoff", *(["retag or abort"] * settings.task_completion_max_reminders)]

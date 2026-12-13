@@ -1,110 +1,35 @@
 import { describe, expect, it } from "bun:test";
-import { buildCoordinationAdvisory, composeSpawnAdvisory } from "@openpaths/coding-agent/task";
-import type { TaskItem } from "@openpaths/coding-agent/task/types";
+import { buildCoordinationAdvisory, composeSpawnAdvisory } from "@oh-my-pi/pi-coding-agent/task";
+import type { TaskItem } from "@oh-my-pi/pi-coding-agent/task/task-details";
 
-// Contract: a multi-sibling spawn with spawn capacity and IRC available draws
-// a proactive coordinate-via-irc suggestion.
-const item = (): TaskItem => ({ task: "do the thing" });
+const item: TaskItem = { task: "do the thing" };
 
 describe("buildCoordinationAdvisory", () => {
-	it("suggests hub coordination for >=2 siblings with capacity and hub messaging enabled", () => {
-		const advice = buildCoordinationAdvisory([item(), item()], true, true);
-		expect(advice).toBeDefined();
-		expect(advice).toContain("`hub`");
-	});
-
-	it("stays silent for a single spawn", () => {
-		expect(buildCoordinationAdvisory([item()], true, true)).toBeUndefined();
-	});
-
-	it("stays silent when irc is unavailable", () => {
-		expect(buildCoordinationAdvisory([item(), item()], true, false)).toBeUndefined();
-	});
-
-	it("stays silent at max depth (no spawn capacity)", () => {
-		expect(buildCoordinationAdvisory([item(), item()], false, true)).toBeUndefined();
+	it.each([
+		[[item, item], true, true, true],
+		[[item], true, true, false], // a single spawn
+		[[item, item], true, false, false], // messaging unavailable
+		[[item, item], false, true, false], // no spawn capacity
+	])("advises for %p items (capacity=%p, messaging=%p): %p", (items, capacity, messaging, advises) => {
+		expect(buildCoordinationAdvisory(items, capacity, messaging) !== undefined).toBe(advises);
 	});
 });
 
-// Contract: TaskTool.execute composes the specialization nudge with the
-// coordination suggestion, gating the latter to the async path (sync siblings
-// have already finished). composeSpawnAdvisory is the seam that decision flows
-// through, so the gating is pinned here rather than only inside the builders.
 describe("composeSpawnAdvisory", () => {
-	const worker = (): TaskItem => ({ task: "x" });
+	const fanout = { agents: ["task", "task"], items: [item, item], depthCapacity: true };
 
-	it("joins the specialization tip and the irc coordination suggestion for an async generic fanout", () => {
-		const advisory = composeSpawnAdvisory({
-			agents: ["task", "task"],
-			items: [worker(), worker()],
-			depthCapacity: true,
-			ircEnabled: true,
-			willRunAsync: true,
-		});
-		expect(advisory).toContain("generic");
-		expect(advisory).toContain('`agent: "scout"`');
-		expect(advisory).toContain("Coordinate:");
+	it("adds peer coordination only while siblings still run asynchronously", () => {
+		const noMessaging = composeSpawnAdvisory({ ...fanout, ircEnabled: false, willRunAsync: true });
+		expect(noMessaging).toBeDefined();
+		expect(composeSpawnAdvisory({ ...fanout, ircEnabled: true, willRunAsync: false })).toEqual(noMessaging);
+		expect(composeSpawnAdvisory({ ...fanout, ircEnabled: true, willRunAsync: true })).not.toEqual(noMessaging);
 	});
 
-	it("drops the scout example from the specialization tip when scout is unavailable", () => {
-		const advisory = composeSpawnAdvisory({
-			agents: ["task", "task"],
-			items: [worker(), worker()],
-			depthCapacity: true,
-			ircEnabled: true,
-			willRunAsync: true,
-			scoutAvailable: false,
-		});
-		expect(advisory).toContain("generic");
-		expect(advisory).not.toContain("scout");
-		expect(advisory).toContain("Coordinate:");
-	});
-
-	it("drops the coordination suggestion on the sync path but keeps the specialization tip", () => {
-		const advisory = composeSpawnAdvisory({
-			agents: ["task", "task"],
-			items: [worker(), worker()],
-			depthCapacity: true,
-			ircEnabled: true,
-			willRunAsync: false,
-		});
-		expect(advisory).toContain("generic");
-		expect(advisory).not.toContain("Coordinate:");
-	});
-
-	it("omits coordination when irc is unavailable, even async", () => {
-		const advisory = composeSpawnAdvisory({
-			agents: ["task", "task"],
-			items: [worker(), worker()],
-			depthCapacity: true,
-			ircEnabled: false,
-			willRunAsync: true,
-		});
-		expect(advisory).toContain("generic");
-		expect(advisory).not.toContain("Coordinate:");
-	});
-
-	it("returns undefined for a single non-generic spawn", () => {
+	it("returns no advisory for a single specialist or exhausted spawn capacity", () => {
+		const live = { ircEnabled: true, willRunAsync: true };
 		expect(
-			composeSpawnAdvisory({
-				agents: ["reviewer"],
-				items: [worker()],
-				depthCapacity: true,
-				ircEnabled: true,
-				willRunAsync: true,
-			}),
+			composeSpawnAdvisory({ agents: ["reviewer"], items: [item], depthCapacity: true, ...live }),
 		).toBeUndefined();
-	});
-
-	it("returns undefined at max depth (no spawn capacity)", () => {
-		expect(
-			composeSpawnAdvisory({
-				agents: ["task", "task"],
-				items: [worker(), worker()],
-				depthCapacity: false,
-				ircEnabled: true,
-				willRunAsync: true,
-			}),
-		).toBeUndefined();
+		expect(composeSpawnAdvisory({ ...fanout, depthCapacity: false, ...live })).toBeUndefined();
 	});
 });

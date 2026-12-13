@@ -10,7 +10,12 @@
  * - generateAuthUrl(): Build provider-specific authorization URL
  * - exchangeToken(): Exchange authorization code for tokens
  */
+import * as os from "node:os";
+import { logger } from "@oh-my-pi/pi-utils";
+import { timingSafeEqual } from "../../auth-gateway/http";
 import * as AIError from "../../error";
+import * as nativeSchemeCallback from "./native-scheme-callback";
+import type { NativeSchemeCallbackReceiver } from "./native-scheme-callback";
 import templateHtml from "./oauth.html" with { type: "text" };
 import type { OAuthController, OAuthCredentials } from "./types";
 
@@ -58,6 +63,45 @@ function isAddressInUse(error: unknown): boolean {
 	return error instanceof Error && /EADDRINUSE|in use/i.test(error.message);
 }
 
+/** Keep JSON data inside the template's script element; JSON.parse restores the original text. */
+function serializeCallbackState(state: unknown): string {
+	return JSON.stringify(state).replaceAll("<", "\\u003c");
+}
+
+const STATE_ENCODER = new TextEncoder();
+
+/** Whether a callback's `state` is the flow's own nonce, compared in constant time. */
+function stateMatches(state: string, expectedState: string): boolean {
+	return timingSafeEqual(STATE_ENCODER.encode(state), STATE_ENCODER.encode(expectedState));
+}
+
+/**
+ * Whether this host exposes an IPv6 loopback (`::1`) the companion listener can
+ * bind. A kernel with IPv6 disabled (`ipv6.disable=1`) lists no internal IPv6
+ * address, and the `::1` companion bind there fails with a generic Bun error
+ * {@link isAddressInUse} cannot distinguish from a real collision — Bun reuses
+ * its "Is port X in use?" message for every listen failure (oven-sh/bun#7187) —
+ * so the dual-bind path must be skipped up front rather than misread as a
+ * conflict (issue #8814).
+ */
+function ipv6LoopbackAvailable(): boolean {
+	let interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+	try {
+		interfaces = os.networkInterfaces();
+	} catch {
+		// Android denies getifaddrs (EACCES) to apps; assume no IPv6 loopback (issue #16127).
+		return false;
+	}
+	for (const name in interfaces) {
+		const addresses = interfaces[name];
+		if (!addresses) continue;
+		for (const address of addresses) {
+			if (address.internal && address.family === "IPv6") return true;
+		}
+	}
+	return false;
+}
+
 export interface OAuthCallbackFlowOptions {
 	preferredPort: number;
 	callbackPath?: string;
@@ -78,8 +122,55 @@ export interface OAuthCallbackFlowOptions {
 	 * an actionable message before opening the browser.
 	 */
 	allowPortFallback?: boolean;
+	/**
+	 * Second port the authorization server has ALSO registered for this
+	 * client's redirect URI. Tried when {@link preferredPort} is occupied,
+	 * ahead of both the strict-{@link redirectUri} failure and the
+	 * {@link allowPortFallback} random-port policy: the advertised redirect URI
+	 * moves to this port, which the provider still accepts.
+	 */
+	fallbackPort?: number;
 	/** Skip the local callback server entirely; the user pastes the code or redirect URL back. */
 	manualInputOnly?: boolean;
+	/** Receive a custom-scheme redirect through the native OS handler when supported. */
+	nativeScheme?: boolean;
+	/** How long to wait for the browser callback, in ms; defaults to 5 minutes. */
+	timeoutMs?: number;
+}
+
+function parseNativeCallback(input: string, redirectUri: string, expectedState: string): CallbackResult {
+	let callback: URL;
+	let expected: URL;
+	try {
+		callback = new URL(input);
+		expected = new URL(redirectUri);
+	} catch {
+		throw new AIError.OAuthError("OAuth application callback was not a valid URL", { kind: "device-auth" });
+	}
+	if (
+		callback.protocol !== expected.protocol ||
+		callback.host !== expected.host ||
+		callback.pathname !== expected.pathname
+	) {
+		throw new AIError.OAuthError("OAuth application returned an unexpected callback target", {
+			kind: "device-auth",
+		});
+	}
+	const state = callback.searchParams.get("state") ?? "";
+	if (expectedState && !stateMatches(state, expectedState)) {
+		throw new AIError.OAuthError("State mismatch - possible CSRF attack", { kind: "device-auth" });
+	}
+	const error = callback.searchParams.get("error");
+	if (error) {
+		const description = callback.searchParams.get("error_description") || error;
+		throw new AIError.OAuthError(`Authorization failed: ${description}`, { kind: "device-auth" });
+	}
+	const code = callback.searchParams.get("code") ?? callback.searchParams.get("authCode");
+	if (!code)
+		throw new AIError.OAuthError("OAuth application callback omitted the authorization code", {
+			kind: "device-auth",
+		});
+	return { code, state };
 }
 
 /**
@@ -92,7 +183,10 @@ export abstract class OAuthCallbackFlow {
 	callbackHostname: string;
 	redirectUri?: string;
 	allowPortFallback: boolean;
+	timeoutMs: number;
+	fallbackPort?: number;
 	#manualInputOnly: boolean;
+	#nativeScheme: boolean;
 	#callbackResolve?: (result: CallbackResult) => void;
 	#callbackReject?: (error: Error) => void;
 	/**
@@ -115,7 +209,9 @@ export abstract class OAuthCallbackFlow {
 			this.callbackPath = callbackPath;
 			this.callbackHostname = DEFAULT_HOSTNAME;
 			this.allowPortFallback = true;
+			this.timeoutMs = DEFAULT_TIMEOUT;
 			this.#manualInputOnly = false;
+			this.#nativeScheme = false;
 			return;
 		}
 
@@ -124,7 +220,10 @@ export abstract class OAuthCallbackFlow {
 		this.callbackHostname = preferredPortOrOptions.callbackHostname ?? DEFAULT_HOSTNAME;
 		this.redirectUri = preferredPortOrOptions.redirectUri;
 		this.allowPortFallback = preferredPortOrOptions.allowPortFallback ?? true;
+		this.timeoutMs = preferredPortOrOptions.timeoutMs ?? DEFAULT_TIMEOUT;
+		this.fallbackPort = preferredPortOrOptions.fallbackPort;
 		this.#manualInputOnly = preferredPortOrOptions.manualInputOnly ?? false;
+		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
 	}
 
 	/**
@@ -148,11 +247,7 @@ export abstract class OAuthCallbackFlow {
 	 * Generate CSRF state token. Override if provider needs custom state generation.
 	 */
 	generateState(): string {
-		const bytes = new Uint8Array(16);
-		crypto.getRandomValues(bytes);
-		return Array.from(bytes)
-			.map(value => value.toString(16).padStart(2, "0"))
-			.join("");
+		return crypto.getRandomValues(new Uint8Array(16)).toHex();
 	}
 
 	#loginCancelledError(): AIError.LoginCancelledError {
@@ -176,9 +271,41 @@ export abstract class OAuthCallbackFlow {
 		const { server, redirectUri, launchUrl } = this.#manualInputOnly
 			? { server: undefined, redirectUri: this.#buildRedirectUri(), launchUrl: undefined }
 			: await this.#startCallbackServer(state);
+		const receiverAbort = new AbortController();
+		let receiver: NativeSchemeCallbackReceiver | undefined;
+		let nativeCallback: Promise<CallbackResult> | undefined;
 
 		try {
 			this.#throwIfCancelled();
+			if (this.#nativeScheme) {
+				const redirect = new URL(redirectUri);
+				if (redirect.protocol !== "http:" && redirect.protocol !== "https:") {
+					try {
+						receiver = await nativeSchemeCallback.createNativeSchemeCallbackReceiver(
+							redirect.protocol.slice(0, -1),
+							{ signal: this.ctrl.signal },
+						);
+					} catch (error) {
+						this.#throwIfCancelled();
+						this.#reportNativeWarning(
+							"Native OAuth callback setup failed; paste the authorization code instead",
+							error,
+						);
+					}
+				}
+			}
+			this.#throwIfCancelled();
+
+			// Attach rejection handling before invoking callbacks: onAuth and
+			// onProgress are allowed to cancel synchronously, which aborts the
+			// native waiter before #waitForCallback gets a chance to observe it.
+			if (receiver) {
+				nativeCallback = receiver
+					.waitForCallback(receiverAbort.signal)
+					.then(input => parseNativeCallback(input, redirectUri, state));
+				void nativeCallback.catch(() => undefined);
+			}
+
 			// Generate auth URL with the ACTUAL redirect URI (may differ from expected if port was busy)
 			const { url: authUrl, instructions } = await this.generateAuthUrl(state, redirectUri);
 			this.#throwIfCancelled();
@@ -191,21 +318,64 @@ export abstract class OAuthCallbackFlow {
 
 			// Notify controller that auth is ready
 			this.ctrl.onAuth?.({ url: authUrl, launchUrl, instructions });
+			this.#throwIfCancelled();
 			this.ctrl.onProgress?.(
-				this.#manualInputOnly
-					? "Waiting for pasted authorization code..."
-					: "Waiting for browser authentication...",
+				receiver || !this.#manualInputOnly
+					? "Waiting for you to finish in the browser…"
+					: "Waiting for you to paste the address or code from your browser…",
 			);
-
-			const { code } = await this.#waitForCallback(state);
 			this.#throwIfCancelled();
 
-			this.ctrl.onProgress?.("Exchanging authorization code for tokens...");
+			let callback: CallbackResult;
+			try {
+				callback = await this.#waitForCallback(state, nativeCallback);
+			} catch (error) {
+				// UI escape handlers commonly abort the controller and reject the
+				// active manual prompt in the same turn. Cancellation remains the
+				// authoritative outcome regardless of which rejection wins the race.
+				this.#throwIfCancelled();
+				throw error;
+			}
+			this.#throwIfCancelled();
 
-			return await this.exchangeToken(code, state, redirectUri);
+			receiverAbort.abort("OAuth callback received");
+			await nativeCallback?.catch(() => undefined);
+			this.ctrl.onProgress?.("Finishing sign-in…");
+			this.#throwIfCancelled();
+
+			return await this.exchangeToken(callback.code, state, redirectUri);
 		} finally {
 			this.#pendingAuthUrl = undefined;
+			receiverAbort.abort("OAuth login finished");
+			await nativeCallback?.catch(() => undefined);
+			if (receiver) {
+				try {
+					await receiver.dispose();
+				} catch (error) {
+					this.#reportNativeWarning(
+						"Native OAuth callback cleanup failed; recovery information was retained",
+						error,
+					);
+				}
+			}
 			server?.stop();
+		}
+	}
+
+	/**
+	 * Surface native callback failures without allowing reporting hooks to
+	 * replace the login result they are meant to describe.
+	 */
+	#reportNativeWarning(message: string, error: unknown): void {
+		const detail = error instanceof Error ? error.message : String(error);
+		const warning = `${message}: ${detail}`;
+		logger.warn(warning, { error });
+		try {
+			this.ctrl.onProgress?.(warning);
+		} catch (progressError) {
+			logger.warn("OAuth progress callback failed while reporting a native callback warning", {
+				error: progressError,
+			});
 		}
 	}
 
@@ -236,15 +406,21 @@ export abstract class OAuthCallbackFlow {
 			const redirectUri = `http://${this.callbackHostname}:${actualPort}${this.callbackPath}`;
 			return { server, redirectUri, launchUrl };
 		} catch (cause) {
+			const registered = this.#startOnRegisteredFallbackPort(expectedState);
+			if (typeof registered === "object") return registered;
+			const inUse =
+				registered === undefined
+					? `port ${this.preferredPort} is`
+					: `ports ${this.preferredPort} and ${registered} are`;
 			if (this.redirectUri) {
 				throw new AIError.ConfigurationError(
-					`OAuth callback port ${this.preferredPort} is in use, but oauth.redirectUri (${this.redirectUri}) requires this exact port. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.`,
+					`OAuth callback ${inUse} in use, but oauth.redirectUri (${this.redirectUri}) requires this exact port. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.`,
 					{ cause },
 				);
 			}
 			if (!this.allowPortFallback) {
 				throw new AIError.ConfigurationError(
-					`OAuth callback port ${this.preferredPort} is in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.`,
+					`OAuth callback ${inUse} in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.`,
 					{ cause },
 				);
 			}
@@ -271,6 +447,51 @@ export abstract class OAuthCallbackFlow {
 			);
 		}
 		return port;
+	}
+
+	/**
+	 * Bind {@link fallbackPort}, a second port the authorization server has
+	 * also registered for this client, after the preferred port turned out to
+	 * be occupied. Returns `undefined` when no such port is configured, or the
+	 * port number when it cannot be bound either, so the caller falls through
+	 * to its regular in-use policy and names every port it tried.
+	 */
+	#startOnRegisteredFallbackPort(
+		expectedState: string,
+	): { server: CallbackServer; redirectUri: string; launchUrl: string | undefined } | number | undefined {
+		const port = this.fallbackPort;
+		if (port === undefined || port === this.preferredPort) return undefined;
+		const redirectUri = this.#redirectUriForPort(port);
+		if (redirectUri === undefined) return undefined;
+		let server: CallbackServer;
+		try {
+			server = this.#createServer(port, expectedState);
+		} catch {
+			return port;
+		}
+		const actualPort = this.#resolveServerPort(server);
+		this.ctrl.onProgress?.(`Preferred port ${this.preferredPort} unavailable, using registered port ${actualPort}`);
+		return { server, redirectUri, launchUrl: this.#launchUrlIfSafe(actualPort) };
+	}
+
+	/**
+	 * Redirect URI to advertise when the flow binds `port` instead of
+	 * {@link preferredPort}: the configured URI with its port swapped, or the
+	 * derived loopback URI when no exact URI was configured. `undefined` for a
+	 * configured URI that is not a parseable `http:` URL: its port cannot be
+	 * moved, so no registered fallback is possible.
+	 */
+	#redirectUriForPort(port: number): string | undefined {
+		if (!this.redirectUri) return `http://${this.callbackHostname}:${port}${this.callbackPath}`;
+		let parsed: URL;
+		try {
+			parsed = new URL(this.redirectUri);
+		} catch {
+			return undefined;
+		}
+		if (parsed.protocol !== "http:") return undefined;
+		parsed.port = String(port);
+		return parsed.toString();
 	}
 
 	/**
@@ -335,12 +556,21 @@ export abstract class OAuthCallbackFlow {
 		if (this.callbackHostname !== DEFAULT_HOSTNAME) {
 			return this.#serve(this.callbackHostname, port, expectedState);
 		}
+		// A host with IPv6 disabled at the kernel exposes no `::1`, so the
+		// companion bind cannot succeed there. Bun reports that failure with the
+		// same generic "Is port X in use?" message it uses for a real collision
+		// (oven-sh/bun#7187), which the catch below would misread — tearing down
+		// the healthy IPv4 listener and, for a pinned port, throwing a bogus
+		// "port in use" ConfigurationError. Detecting the missing stack up front
+		// lets the IPv4 listener serve alone (issue #8814).
+		const dualStack = ipv6LoopbackAvailable();
 		for (let attempt = 0; ; attempt++) {
 			const primary = this.#serve(IPV4_LOOPBACK, port, expectedState);
 			const boundPort = primary.port;
 			// A non-TCP endpoint has no port for the companion to target;
 			// #resolveServerPort reports that case precisely.
 			if (typeof boundPort !== "number") return primary;
+			if (!dualStack) return primary;
 			let companion: Bun.Server<unknown>;
 			try {
 				companion = this.#serve(IPV6_LOOPBACK, boundPort, expectedState);
@@ -383,7 +613,7 @@ export abstract class OAuthCallbackFlow {
 	 * - {@link LAUNCH_PATH} (`/launch`) — 302 to the pending authorization URL so
 	 *   viewport-safe copy targets can survive TUI truncation.
 	 *
-	 * `callbackPath` wins any collision: an OP config that pins the provider
+	 * `callbackPath` wins any collision: an OMP config that pins the provider
 	 * redirect at `/launch` (via `oauth.callbackPath` or a loopback
 	 * `oauth.redirectUri`) must resolve the callback normally rather than
 	 * self-redirect. `#startCallbackServer` also suppresses `launchUrl` in that
@@ -409,14 +639,19 @@ export abstract class OAuthCallbackFlow {
 		const errorDescription = url.searchParams.get("error_description") || error;
 
 		type OkState = { ok: true; code: string; state: string };
-		type ErrorState = { ok?: false; error?: string };
+		type ErrorState = { ok?: false; error?: string; canceled?: true };
 		let resultState: OkState | ErrorState;
+		const genuine = !expectedState || stateMatches(state, expectedState);
+		// The user declined the provider's consent screen: a choice, not a failure.
+		const canceled = error === "access_denied" && genuine;
 
 		if (error) {
-			resultState = { ok: false, error: `Authorization failed: ${errorDescription}` };
+			resultState = canceled
+				? { ok: false, canceled: true, error: "Sign-in canceled. You can close this window." }
+				: { ok: false, error: `Authorization failed: ${errorDescription}` };
 		} else if (!code) {
 			resultState = { ok: false, error: "Missing authorization code" };
-		} else if (expectedState && state !== expectedState) {
+		} else if (!genuine) {
 			resultState = { ok: false, error: "State mismatch - possible CSRF attack" };
 		} else {
 			resultState = { ok: true, code, state };
@@ -427,23 +662,23 @@ export abstract class OAuthCallbackFlow {
 			queueMicrotask(() => {
 				resolve?.({ code: resultState.code, state: resultState.state });
 			});
-		} else if (error && (!expectedState || state === expectedState)) {
+		} else if (error && genuine) {
 			// The redirect carries our state nonce, so it came from the genuine
 			// authorization flow (e.g. the user denied the consent screen).
 			// Surface the denial now instead of leaving the login waiting for
 			// the 5-minute timeout. Errors WITHOUT the expected state stay
 			// ignored — any local process can forge those (#4106).
 			const reject = this.#callbackReject;
-			const message = resultState.error ?? `Authorization failed: ${errorDescription}`;
+			const message = `Authorization failed: ${errorDescription}`;
 			queueMicrotask(() => {
-				reject?.(new AIError.OAuthError(message, { kind: "device-auth" }));
+				reject?.(new AIError.OAuthError(message, { kind: "device-auth", code: error }));
 			});
 		}
 
 		return new Response(
-			(templateHtml as unknown as string).replaceAll("__OAUTH_STATE__", JSON.stringify(resultState)),
+			(templateHtml as unknown as string).replaceAll("__OAUTH_STATE__", () => serializeCallbackState(resultState)),
 			{
-				status: resultState.ok ? 200 : 500,
+				status: resultState.ok || canceled ? 200 : 500,
 				headers: { "Content-Type": "text/html" },
 			},
 		);
@@ -452,72 +687,88 @@ export abstract class OAuthCallbackFlow {
 	/**
 	 * Wait for OAuth callback or manual input (whichever comes first).
 	 */
-	#waitForCallback(expectedState: string): Promise<CallbackResult> {
-		const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT);
-		const signal = this.ctrl.signal ? AbortSignal.any([this.ctrl.signal, timeoutSignal]) : timeoutSignal;
+	#waitForCallback(expectedState: string, nativeCallback?: Promise<CallbackResult>): Promise<CallbackResult> {
+		const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+		const settledSignal = new AbortController();
+		const signals = this.ctrl.signal
+			? [this.ctrl.signal, timeoutSignal, settledSignal.signal]
+			: [timeoutSignal, settledSignal.signal];
+		const signal = AbortSignal.any(signals);
 		if (signal.aborted) return Promise.reject(this.#loginCancelledError());
 
 		const callback = Promise.withResolvers<CallbackResult>();
 		this.#callbackResolve = callback.resolve;
 		this.#callbackReject = callback.reject;
 
-		signal.addEventListener("abort", () => {
-			this.#callbackResolve = undefined;
-			this.#callbackReject = undefined;
-			callback.reject(new AIError.LoginCancelledError(`OAuth callback cancelled: ${signal.reason}`));
-		});
+		signal.addEventListener(
+			"abort",
+			() => {
+				this.#callbackResolve = undefined;
+				this.#callbackReject = undefined;
+				callback.reject(new AIError.LoginCancelledError(`OAuth callback cancelled: ${signal.reason}`));
+			},
+			{ once: true },
+		);
 		const callbackPromise = callback.promise;
 
-		// Manual input race (if supported)
+		const candidates = [callbackPromise];
+		if (nativeCallback) candidates.push(nativeCallback);
 		if (this.ctrl.onManualCodeInput) {
 			const requestManualInput = this.ctrl.onManualCodeInput;
 			const manualPromise = (async (): Promise<CallbackResult> => {
 				while (true) {
 					const result = await Promise.race([
 						callbackPromise,
-						requestManualInput()
-							.then((input): CallbackResult | null => {
-								const parsed = parseCallbackInput(input);
-								if (!parsed.code) return null;
-								if (expectedState && parsed.state && parsed.state !== expectedState) return null;
-								return { code: parsed.code, state: parsed.state ?? "" };
-							})
-							.catch((): CallbackResult | null => null),
+						requestManualInput(signal).then((input): CallbackResult | null => {
+							const parsed = parseCallbackInput(input);
+							// A pasted redirect with our state and an `error` (consent denied on a
+							// remote host) ends the login like the HTTP callback; others are ignored.
+							if (parsed.error && (!expectedState || stateMatches(parsed.state ?? "", expectedState))) {
+								throw new AIError.OAuthError(`Authorization failed: ${parsed.error}`, {
+									kind: "device-auth",
+									code: parsed.error,
+								});
+							}
+							if (!parsed.code) return null;
+							if (expectedState && parsed.state && !stateMatches(parsed.state, expectedState)) return null;
+							return { code: parsed.code, state: parsed.state ?? "" };
+						}),
 					]);
 					if (result) return result;
 				}
 			})();
-
-			return Promise.race([callbackPromise, manualPromise]);
+			candidates.push(manualPromise);
 		}
 
-		return callbackPromise;
+		return Promise.race(candidates).finally(() => {
+			this.#callbackResolve = undefined;
+			this.#callbackReject = undefined;
+			settledSignal.abort("OAuth callback settled");
+		});
 	}
 }
 
 /**
- * Parse a redirect URL or code string to extract code and state.
+ * Parse a redirect URL or code string to extract code, state, and the
+ * authorization server's `error` (a denied consent arrives without a code).
  */
-export function parseCallbackInput(input: string): { code?: string; state?: string } {
+export function parseCallbackInput(input: string): { code?: string; state?: string; error?: string } {
 	const value = input.trim();
 	if (!value) return {};
 
+	const fromParams = (params: URLSearchParams) => ({
+		code: params.get("code") ?? undefined,
+		state: params.get("state") ?? undefined,
+		error: params.get("error") ?? undefined,
+	});
 	try {
-		const url = new URL(value);
-		return {
-			code: url.searchParams.get("code") ?? undefined,
-			state: url.searchParams.get("state") ?? undefined,
-		};
+		return fromParams(new URL(value).searchParams);
 	} catch {
 		// Not a URL - check for query string format
 	}
 
-	if (value.includes("code=")) {
-		const params = new URLSearchParams(value.replace(/^[?#]/, ""));
-		return {
-			code: params.get("code") ?? undefined,
-			state: params.get("state") ?? undefined,
-		};
+	if (value.includes("code=") || value.includes("error=")) {
+		return fromParams(new URLSearchParams(value.replace(/^[?#]/, "")));
 	}
 
 	// Assume raw code, possibly with state after #

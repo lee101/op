@@ -1,101 +1,113 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { SessionManager } from "@openpaths/coding-agent/session/session-manager";
-import { getConfigRootDir, setAgentDir } from "@openpaths/utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 import { makeAssistantMessage } from "./helpers";
 
 describe("SessionManager.continueRecent /new boundary", () => {
 	let testAgentDir: string;
 	let cwd: string;
+	let otherCwd: string;
 	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const originalTmuxPane = process.env.TMUX_PANE;
-	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
-	beforeEach(async () => {
+	beforeEach(() => {
 		// Deterministic, non-TTY terminal id so breadcrumb read/write is stable.
 		process.env.TMUX_PANE = "%new-boundary-test";
-		testAgentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "op-new-boundary-"));
+		testAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-new-boundary-"));
 		setAgentDir(testAgentDir);
 		cwd = path.join(testAgentDir, "project");
+		otherCwd = path.join(testAgentDir, "other-project");
 		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(otherCwd, { recursive: true });
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
 		else process.env.TMUX_PANE = originalTmuxPane;
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(fallbackAgentDir);
+		if (originalAgentDir) setAgentDir(originalAgentDir);
+		else {
+			setAgentDir(path.join(getConfigRootDir(), "agent"));
 			delete process.env.PI_CODING_AGENT_DIR;
 		}
-		await fsp.rm(testAgentDir, { recursive: true, force: true });
+		fs.rmSync(testAgentDir, { recursive: true, force: true });
 	});
 
-	it("does not resume the pre-/new transcript when the new session produced no output", async () => {
-		// Persisted old session with recognizable context (assistant output → file on disk).
-		const old = SessionManager.create(cwd);
-		old.appendMessage({ role: "user", content: "pre-new work", timestamp: 1 });
-		old.appendMessage(makeAssistantMessage());
-		await old.flush();
-		const oldFile = old.getSessionFile();
-		if (!oldFile) throw new Error("Expected persisted old session file");
-		await old.close();
+	async function persisted(dir: string, content: string): Promise<string> {
+		const session = SessionManager.create(dir);
+		session.appendMessage({ role: "user", content, timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		await session.close();
+		return session.getSessionFile()!;
+	}
 
-		// Resume it, then hit an explicit `/new` boundary and exit before any
-		// assistant output — the new session's JSONL is never materialized (lazy).
-		const resumed = await SessionManager.continueRecent(cwd);
-		expect(JSON.stringify(resumed.getEntries())).toContain("pre-new work");
-		await resumed.newSession();
-		const freshFile = resumed.getSessionFile();
-		if (!freshFile) throw new Error("Expected a fresh session file path");
-		expect(path.resolve(freshFile)).not.toBe(path.resolve(oldFile));
-		expect(fs.existsSync(freshFile)).toBe(false); // lazy: not yet on disk
-		await resumed.close();
-
-		// Relaunch with auto-resume: must NOT fall back to the pre-/new transcript.
+	async function expectContinues(file: string | undefined, content?: string) {
 		const relaunched = await SessionManager.continueRecent(cwd);
 		try {
-			const dump = JSON.stringify(relaunched.getEntries());
-			expect(dump).not.toContain("pre-new work");
+			if (file) expect(path.resolve(relaunched.getSessionFile()!)).toBe(path.resolve(file));
+			if (content) expect(JSON.stringify(relaunched.getEntries())).toContain(content);
+			return relaunched.getSessionFile()!;
+		} finally {
+			await relaunched.close();
+		}
+	}
+
+	it("honors a same-terminal lazy fresh-session breadcrumb when no output was produced", async () => {
+		const oldFile = await persisted(cwd, "older work");
+		// Initial creation stays lazy; its breadcrumb must stop auto-resume from picking the older file.
+		const fresh = SessionManager.create(cwd);
+		const freshFile = fresh.getSessionFile()!;
+		expect(fs.existsSync(freshFile)).toBe(false);
+		await fresh.close();
+
+		const relaunched = await SessionManager.continueRecent(cwd);
+		try {
 			expect(relaunched.getEntries()).toHaveLength(0);
-			// Reopens the fresh session established by `/new`, not the old file.
-			expect(path.resolve(relaunched.getSessionFile() ?? "")).not.toBe(path.resolve(oldFile));
+			expect([freshFile, oldFile]).not.toContain(relaunched.getSessionFile()!);
 		} finally {
 			await relaunched.close();
 		}
 	});
 
-	it("still falls back to the most-recent session for a genuinely stale breadcrumb", async () => {
-		// A normal persisted session (survives).
-		const first = SessionManager.create(cwd);
-		first.appendMessage({ role: "user", content: "first session", timestamp: 1 });
-		first.appendMessage(makeAssistantMessage());
-		await first.flush();
-		await first.close();
+	it("skips an explicit /new boundary on a different terminal and continues the latest non-empty session", async () => {
+		const oldFile = await persisted(cwd, "pre-new work");
+		const resumed = await SessionManager.continueRecent(cwd);
+		await resumed.newSession();
+		const freshFile = resumed.getSessionFile()!;
+		await resumed.close();
+		// Tied mtimes: header creation time must still order the boundary newest.
+		const tied = new Date("2026-01-01T00:00:00.000Z");
+		fs.utimesSync(oldFile, tied, tied);
+		fs.utimesSync(freshFile, tied, tied);
 
-		// A distinct second session becomes the terminal's breadcrumb target and
-		// materializes on disk (re-stamped non-fresh), then is externally deleted.
-		const second = SessionManager.create(cwd);
-		second.appendMessage({ role: "user", content: "second session", timestamp: 1 });
-		second.appendMessage(makeAssistantMessage());
-		await second.flush();
-		const secondFile = second.getSessionFile();
-		if (!secondFile) throw new Error("Expected persisted second session file");
-		await second.close();
-		await fsp.rm(secondFile, { force: true });
+		// A new terminal has no breadcrumb for the empty boundary, so -c skips the 0-turn stub.
+		process.env.TMUX_PANE = "%new-boundary-relaunched-terminal";
+		await expectContinues(oldFile, "pre-new work");
+	});
 
-		const relaunched = await SessionManager.continueRecent(cwd);
-		try {
-			// Materialized-then-deleted target (non-fresh) → fall back to the
-			// most-recent surviving session, not a fresh empty one.
-			expect(JSON.stringify(relaunched.getEntries())).toContain("first session");
-		} finally {
-			await relaunched.close();
-		}
+	it("falls back to the most-recent session for a materialized-then-deleted breadcrumb target", async () => {
+		await persisted(cwd, "first session");
+		fs.rmSync(await persisted(cwd, "second session"), { force: true });
+		await expectContinues(undefined, "first session");
+	});
+
+	it("-c skips an empty newest stub when the breadcrumb belongs to another project", async () => {
+		const oldFile = await persisted(cwd, "real work");
+		process.env.TMUX_PANE = "%new-boundary-skip-empty-terminal";
+		expect(fs.existsSync(SessionManager.createEmptySessionFile(cwd))).toBe(true);
+		await persisted(otherCwd, "other work");
+		await expectContinues(oldFile, "real work");
+	});
+
+	it("-c ignores a never-written fresh boundary from another project (#19495)", async () => {
+		const oldFile = await persisted(cwd, "real work");
+		const abandoned = SessionManager.create(otherCwd);
+		await abandoned.close();
+		expect(fs.existsSync(abandoned.getSessionFile()!)).toBe(false);
+		await expectContinues(oldFile, "real work");
 	});
 });

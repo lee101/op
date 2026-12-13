@@ -1,115 +1,57 @@
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { Settings } from "@openpaths/coding-agent/config/settings";
-import { IrcBus } from "@openpaths/coding-agent/irc/bus";
-import { AgentLifecycleManager } from "@openpaths/coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@openpaths/coding-agent/registry/agent-registry";
-import type { ToolSession } from "@openpaths/coding-agent/tools";
-import { HubTool } from "@openpaths/coding-agent/tools/hub";
+import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 
-// Contract: the work-aware roster (`irc list`) surfaces each peer's role
-// (via displayName) and current activity gist, and a peer with no activity
-// renders cleanly without a dangling empty clause.
+let registry: AgentRegistryApi;
+const register = (id: string, status?: "running" | "idle") =>
+	registry.register({ id, displayName: "task", kind: "sub", session: null, status });
 
-function makeToolSession(registry: AgentRegistry, agentId: string): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
-		agentRegistry: registry,
-		getAgentId: () => agentId,
-	} as unknown as ToolSession;
-}
+beforeEach(() => {
+	AgentRegistry.resetGlobalForTests();
+	AgentLifecycleManager.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
+	registry = AgentRegistry.global();
+});
+afterEach(() => {
+	AgentRegistry.resetGlobalForTests();
+	mock.restore();
+});
 
-async function listText(registry: AgentRegistry, selfId: string): Promise<string> {
-	const tool = new HubTool(makeToolSession(registry, selfId));
-	const result = await tool.execute("call", { op: "list" });
-	return result.content.find(part => part.type === "text")?.text ?? "";
-}
-
-describe("IRC roster activity", () => {
-	let registry: AgentRegistry;
-	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
-		registry = AgentRegistry.global();
-	});
-	afterEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		mock.restore();
-	});
-
-	it("surfaces a peer's role and current activity in the list", async () => {
-		registry.register({ id: "Main", displayName: "main", kind: "main", session: null, status: "running" });
-		registry.register({
-			id: "AuthScout",
-			displayName: "Auth-flow security reviewer",
-			kind: "sub",
-			session: null,
-			status: "running",
-		});
-		registry.setActivity("AuthScout", "auditing the token refresh path");
-
-		const text = await listText(registry, "Main");
-		expect(text).toContain("Auth-flow security reviewer");
-		expect(text).toContain("auditing the token refresh path");
-	});
-
-	it("renders a peer with no activity without a dangling clause", async () => {
-		registry.register({ id: "Main", displayName: "main", kind: "main", session: null, status: "running" });
-		registry.register({ id: "Quiet", displayName: "task", kind: "sub", session: null, status: "running" });
-
-		const text = await listText(registry, "Main");
-		const line = text.split("\n").find(l => l.includes("Quiet"));
-		expect(line).toBeDefined();
-		expect(line).not.toContain("— ,");
-		expect(line).not.toContain("undefined");
-	});
-
-	it("setActivity refreshes lastActivity so a working agent is not shown as stale", () => {
-		// irc list renders "active <lastActivity> ago" and both list views sort by
-		// lastActivity, so an activity update must refresh it or live work looks idle.
-		const now = spyOn(Date, "now");
-		now.mockReturnValue(1_000);
-		registry.register({ id: "Worker", displayName: "task", kind: "sub", session: null, status: "running" });
-		now.mockReturnValue(60_000);
+it("refreshes lastActivity on every heartbeat, including repeated identical gists", () => {
+	const now = spyOn(Date, "now").mockReturnValue(1_000);
+	register("Worker", "running");
+	for (const at of [60_000, 90_000]) {
+		now.mockReturnValue(at);
 		registry.setActivity("Worker", "running bash");
-		expect(registry.get("Worker")?.lastActivity).toBe(60_000);
-		// A repeated identical gist is still a heartbeat: recency must refresh even
-		// though the activity text did not change.
-		now.mockReturnValue(90_000);
-		registry.setActivity("Worker", "running bash");
-		expect(registry.get("Worker")?.lastActivity).toBe(90_000);
-	});
+		expect(registry.get("Worker")?.lastActivity).toBe(at);
+	}
+});
 
-	it("clears activity when a peer leaves running so finished work is not shown as current", () => {
-		registry.register({ id: "Done", displayName: "task", kind: "sub", session: null, status: "running" });
-		registry.setActivity("Done", "running bash");
-		expect(registry.get("Done")?.activity).toBe("running bash");
-		registry.setStatus("Done", "idle");
-		expect(registry.get("Done")?.activity).toBeUndefined();
-	});
+it("clears activity when a peer leaves running and ignores heartbeats while not running", () => {
+	register("Done", "running");
+	registry.setActivity("Done", "running bash");
+	expect(registry.get("Done")?.activity).toBe("running bash");
+	registry.setStatus("Done", "idle");
+	expect(registry.get("Done")?.activity).toBeUndefined();
+	registry.setActivity("Done", "running bash");
+	expect(registry.get("Done")?.activity).toBeUndefined();
+});
 
-	it("ignores activity heartbeats for an agent that is no longer running", () => {
-		registry.register({ id: "Stopped", displayName: "task", kind: "sub", session: null, status: "idle" });
-		registry.setActivity("Stopped", "running bash");
-		expect(registry.get("Stopped")?.activity).toBeUndefined();
-	});
+it("ignores heartbeats it cannot attribute: an unknown id or a previous run whose id was reused", () => {
+	const before = registry.list().length;
+	registry.setActivity("Ghost", "noop");
+	expect(registry.get("Ghost")).toBeUndefined();
+	expect(registry.list().length).toBe(before);
+	const old = register("Reused");
+	const current = register("Reused");
+	registry.setActivity("Reused", "compiling", current);
+	registry.setActivity("Reused", "reading", old);
+	expect(registry.get("Reused")?.activity).toBe("compiling");
+});
 
-	it("normalizes a multi-line activity gist to one bounded line", () => {
-		// A model-authored intent with newlines/tabs must not break out of its one
-		// roster row; setActivity collapses it centrally so every caller is safe.
-		registry.register({ id: "Noisy", displayName: "task", kind: "sub", session: null, status: "running" });
-		registry.setActivity("Noisy", "editing\n- fake roster line\twith tabs");
-		expect(registry.get("Noisy")?.activity).toBe("editing - fake roster line with tabs");
-	});
-
-	it("setActivity is a no-op for an unknown agent id (registers no phantom ref)", () => {
-		const before = registry.list().length;
-		registry.setActivity("Ghost", "noop");
-		expect(registry.get("Ghost")).toBeUndefined();
-		expect(registry.list().length).toBe(before);
-	});
+it("normalizes a multi-line activity gist to one bounded line", () => {
+	register("Noisy", "running");
+	registry.setActivity("Noisy", "editing\n- fake roster line\twith tabs");
+	expect(registry.get("Noisy")?.activity).toBe("editing - fake roster line with tabs");
 });

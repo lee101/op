@@ -1,8 +1,16 @@
-import { isRetryableError, isUnexpectedSocketCloseMessage } from "@openpaths/utils";
+import { hasTransientErrnoCode, isRetryableError, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils";
+import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-after";
 import {
+	ALIYUN_MM_GATEWAY_PATTERN,
+	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
+	Flag,
+	is,
 	isRetryableStreamEnvelopeError,
+	isTransientStreamDropError,
 	isTransientStreamParseError,
 	isUsageLimit,
+	MALFORMED_RESPONSE_FINISH_PATTERN,
+	retriable,
 	status,
 	TRANSIENT_TRANSPORT_PATTERN,
 } from "./flags";
@@ -29,14 +37,6 @@ function isTransientTransportMessage(message: string): boolean {
 	return message.includes("tls: bad record mac") || message.includes("type=server_error");
 }
 
-/** Hook for provider-specific transient detection that the error module must not import directly. */
-export interface ProviderRetryableHooks {
-	/** Provider id of the failing request, used to gate provider-specific checks. */
-	provider?: string;
-	/** Provider-specific transient predicate (e.g. Copilot model-availability 400s). */
-	isProviderTransient?: (error: Error) => boolean;
-}
-
 /**
  * Whether a provider stream error should be retried against the same credential.
  *
@@ -44,25 +44,49 @@ export interface ProviderRetryableHooks {
  * here — they are owned by the credential-rotation layer (auth-gateway /
  * `streamSimple` a/b/c policy), not this seconds-scale provider backoff.
  *
- * Provider-specific transient cases are injected via {@link ProviderRetryableHooks}
- * so this stays free of provider imports.
+ * Every 4xx other than 408/429 is terminal: a request the provider rejected
+ * as malformed, unauthorized, or unentitled fails identically on replay.
+ *
+ * A captured `x-should-retry` response header overrides the status and text
+ * heuristics below: a server or gateway that already retried and answered
+ * `false` must not be replayed by provider retry loops.
  */
-export function isProviderRetryableError(error: unknown, hooks: ProviderRetryableHooks = {}): boolean {
+export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (hooks.isProviderTransient?.(error)) return true;
 	if (isUsageLimit(error)) return false;
+	if (
+		"errorId" in error &&
+		typeof error.errorId === "number" &&
+		(is(error.errorId, Flag.RetriesExhausted) ||
+			is(error.errorId, Flag.ContentBlocked) ||
+			is(error.errorId, Flag.PayloadRejected))
+	) {
+		return false;
+	}
+	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
+	if (verdict !== undefined) return verdict;
 	const httpStatus = status(error);
 	if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408 && httpStatus !== 429) {
-		return false;
+		// Aliyun's multimodal gateway 400s are flaky, not malformed — the same
+		// payload succeeds on replay (see the pattern's rationale in flags.ts).
+		return ALIYUN_MM_GATEWAY_PATTERN.test(error.message);
 	}
 	const msg = error.message.toLowerCase();
 	if (
 		isUnexpectedSocketCloseMessage(msg) ||
 		isTransientTransportMessage(msg) ||
 		TRANSIENT_TRANSPORT_PATTERN.test(msg) ||
+		MALFORMED_RESPONSE_FINISH_PATTERN.test(error.message) ||
+		CODEX_HTTP_BODY_READ_ERROR_PATTERN.test(msg) ||
 		PROVIDER_TRANSIENT_EXTRA_PATTERN.test(msg) ||
 		isTransientStreamParseError(error) ||
-		isRetryableStreamEnvelopeError(error)
+		isTransientStreamDropError(error) ||
+		isRetryableStreamEnvelopeError(error) ||
+		hasTransientErrnoCode(error) ||
+		("errorId" in error &&
+			typeof error.errorId === "number" &&
+			is(error.errorId, Flag.Transient) &&
+			retriable(error.errorId))
 	) {
 		return true;
 	}

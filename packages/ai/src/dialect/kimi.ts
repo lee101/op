@@ -1,8 +1,16 @@
-import { parseJsonWithRepair } from "@openpaths/utils";
 import type { Message, ToolCall } from "../types";
-import { asRecord, normalizeKimiFunctionName, partialSuffixOverlapAny } from "./coercion";
+import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { asRecord, emitTextHolding, normalizeKimiFunctionName, partialSuffixOverlapAny } from "./coercion";
 import dialectPrompt from "./kimi.md" with { type: "text" };
-import { assistantTranscriptParts, collectToolResultRun, messageContentText, stringifyJson } from "./rendering";
+import {
+	assistantTranscriptParts,
+	collectToolResultRun,
+	kimiCallId,
+	messageContentText,
+	stringifyJson,
+} from "./rendering";
+import { TerminatorWait } from "./terminator-wait";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
@@ -38,7 +46,8 @@ export class KimiInbandScanner implements InbandScanner {
 	#id = "";
 	#name = "";
 	#rawBlock = "";
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
+	readonly #closeWait = new TerminatorWait();
 	readonly #parseThinking: boolean;
 
 	constructor(options: InbandScannerOptions = {}) {
@@ -47,11 +56,15 @@ export class KimiInbandScanner implements InbandScanner {
 
 	feed(text: string): InbandScanEvent[] {
 		if (text.length === 0) return [];
-		this.#buffer += text;
-		return this.#consume(false);
+		if (this.#closeWait.absorb(text)) return [];
+		this.#buffer = this.#closeWait.release(this.#buffer) + text;
+		const events = this.#consume(false);
+		if (this.#state === "args") this.#closeWait.arm(KIMI_CALL_END, this.#buffer);
+		return events;
 	}
 
 	flush(): InbandScanEvent[] {
+		this.#buffer = this.#closeWait.release(this.#buffer);
 		return this.#consume(true);
 	}
 
@@ -80,7 +93,10 @@ export class KimiInbandScanner implements InbandScanner {
 
 			if (!this.#consumeArgs(final, events)) break;
 		}
-		if (final && this.#state === "thinking") this.#endThinking(events);
+		if (final && this.#state === "thinking") {
+			this.#thinking.end(events);
+			this.#state = "outside";
+		}
 		return events;
 	}
 
@@ -91,10 +107,7 @@ export class KimiInbandScanner implements InbandScanner {
 		if (thinkStart !== -1 && (start === -1 || thinkStart < start)) start = thinkStart;
 		if (start === -1) {
 			const tags = this.#parseThinking ? TOKENS_THINK : TOKENS;
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, tags);
-			const emitEnd = this.#buffer.length - hold;
-			if (emitEnd > 0) events.push({ type: "text", text: this.#buffer.slice(0, emitEnd) });
-			this.#buffer = this.#buffer.slice(emitEnd);
+			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
 			return false;
 		}
 
@@ -102,8 +115,7 @@ export class KimiInbandScanner implements InbandScanner {
 		this.#buffer = this.#buffer.slice(start);
 		if (this.#parseThinking && this.#buffer.startsWith(THINK_OPEN)) {
 			this.#buffer = this.#buffer.slice(THINK_OPEN.length);
-			this.#thinking = "";
-			events.push({ type: "thinkingStart" });
+			this.#thinking.start(events);
 			this.#state = "thinking";
 			return true;
 		}
@@ -116,34 +128,10 @@ export class KimiInbandScanner implements InbandScanner {
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): boolean {
-		const close = this.#buffer.indexOf(THINK_CLOSE);
-		if (close === -1) {
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, [THINK_CLOSE]);
-			this.#emitThinking(this.#buffer.slice(0, this.#buffer.length - hold), events);
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-			if (final) {
-				this.#endThinking(events);
-				this.#state = "outside";
-			}
-			return false;
-		}
-		this.#emitThinking(this.#buffer.slice(0, close), events);
-		this.#buffer = this.#buffer.slice(close + THINK_CLOSE.length);
-		this.#endThinking(events);
+		this.#buffer = this.#thinking.consumeUntil(this.#buffer, THINK_CLOSE, final, events);
+		if (this.#thinking.open) return false;
 		this.#state = "outside";
 		return true;
-	}
-
-	#emitThinking(delta: string, events: InbandScanEvent[]): void {
-		if (delta.length === 0) return;
-		this.#thinking += delta;
-		events.push({ type: "thinkingDelta", delta });
-	}
-
-	#endThinking(events: InbandScanEvent[]): void {
-		events.push({ type: "thinkingEnd", thinking: this.#thinking });
-		this.#thinking = "";
-		this.#state = "outside";
 	}
 
 	#consumeSection(final: boolean): boolean {
@@ -212,11 +200,7 @@ export class KimiInbandScanner implements InbandScanner {
 
 	#parseArgs(rawArgs: string): Record<string, unknown> {
 		if (rawArgs.length === 0) return {};
-		try {
-			return asRecord(parseJsonWithRepair<unknown>(rawArgs));
-		} catch {
-			return {};
-		}
+		return asRecord(parseToolCallArguments(rawArgs));
 	}
 
 	#nextTokenIndex(): number {
@@ -291,7 +275,7 @@ function renderThinking(text: string): string {
 
 function renderTranscript(messages: readonly Message[], _options?: DialectRenderOptions): string {
 	let out = "";
-	for (let i = 0; i < messages.length; ) {
+	for (let i = 0; i < messages.length;) {
 		const message = messages[i]!;
 		if (message.role === "assistant") {
 			const parts = assistantTranscriptParts(message);
@@ -315,11 +299,6 @@ function renderTranscript(messages: readonly Message[], _options?: DialectRender
 		i++;
 	}
 	return out;
-}
-
-function kimiCallId(name: string, id: string, index: number): string {
-	const trimmed = id.trim();
-	return trimmed.startsWith("functions.") ? trimmed : `functions.${name}:${index}`;
 }
 
 function kimiTurn(role: "assistant" | "system" | "user", name: string, body: string): string {

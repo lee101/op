@@ -2,7 +2,15 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isFsError } from "./fs-error";
 
+/**
+ * Owned temporary directory, removed via `remove()` or `using`/`await using`.
+ *
+ * Relative prefixes create under the OS temp dir, never the process cwd; an
+ * absolute prefix picks the parent, e.g. `path.join(os.homedir(), ".omp-x-")`.
+ * No prefix means `"pi-temp-"`.
+ */
 export class TempDir {
 	#path: string;
 	private constructor(path: string) {
@@ -66,15 +74,10 @@ export class TempDir {
 	}
 }
 
-const kTempDir = os.tmpdir();
+let tempDir: string | undefined;
 
-function normalizePrefix(prefix?: string): string {
-	if (!prefix) {
-		return `${kTempDir}${path.sep}pi-temp-`;
-	} else if (prefix.startsWith("@")) {
-		return path.join(kTempDir, prefix.slice(1));
-	}
-	return prefix;
+function normalizePrefix(prefix = "pi-temp-"): string {
+	return path.isAbsolute(prefix) ? prefix : path.join((tempDir ??= os.tmpdir()), prefix);
 }
 
 const kRemoveOptions = { recursive: true, force: true } as const;
@@ -84,7 +87,6 @@ const kRemoveRetries = 40;
 // was too short for some test cleanup scenarios.
 const kRemoveRetryDelayMs = 50;
 const kRetryableRemoveErrorCodes = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
-const kSleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 
 /** Removes a path recursively, retrying transient Windows deletion failures. */
 export async function removeWithRetries(target: string): Promise<void> {
@@ -94,6 +96,11 @@ export async function removeWithRetries(target: string): Promise<void> {
 			return;
 		} catch (err) {
 			if (!shouldRetryRemove(err, attempt)) throw err;
+			// bun on Windows finalizes SQLite's db/-wal/-shm file and directory
+			// handles on GC, so a closed database can still block deletion for
+			// seconds. One forced major collection on the first retry releases
+			// them immediately instead of burning the retry window.
+			if (attempt === 0) Bun.gc(true);
 			await Bun.sleep(kRemoveRetryDelayMs);
 		}
 	}
@@ -106,29 +113,46 @@ export function removeSyncWithRetries(target: string): void {
 			return;
 		} catch (err) {
 			if (!shouldRetryRemove(err, attempt)) throw err;
-			sleepSync(kRemoveRetryDelayMs);
+			if (attempt === 0) Bun.gc(true);
+			Bun.sleepSync(kRemoveRetryDelayMs);
 		}
 	}
 }
 
 function shouldRetryRemove(err: unknown, attempt: number): boolean {
-	return attempt < kRemoveRetries && process.platform === "win32" && isRetryableRemoveError(err);
-}
-
-function isRetryableRemoveError(err: unknown): boolean {
 	return (
-		typeof err === "object" &&
-		err !== null &&
-		"code" in err &&
-		typeof err.code === "string" &&
+		attempt < kRemoveRetries &&
+		process.platform === "win32" &&
+		isFsError(err) &&
 		kRetryableRemoveErrorCodes.has(err.code)
 	);
 }
 
-function sleepSync(ms: number): void {
-	if ("sleepSync" in Bun && typeof Bun.sleepSync === "function") {
-		Bun.sleepSync(ms);
-		return;
+// A just-written directory can stay locked on Windows for a few seconds while an
+// antivirus scanner (such as Microsoft Defender) or the search indexer reads its
+// new files. Renaming the directory then fails with EPERM, EACCES, or EBUSY.
+// The delays back off to an 8.5 s total window; a fresh `git clone` of a small
+// repository was measured locked for about 2 s.
+const kRenameRetryDelaysMs = [100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000, 1000, 1000] as const;
+const kRetryableRenameErrorCodes = new Set(["EACCES", "EBUSY", "EPERM"]);
+
+/** Renames a path, retrying the transient lock failures of Windows with a bounded backoff. */
+export async function renameWithRetries(from: string, to: string): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await fsPromises.rename(from, to);
+			return;
+		} catch (err) {
+			const delay = kRenameRetryDelaysMs[attempt];
+			if (
+				delay === undefined ||
+				process.platform !== "win32" ||
+				!isFsError(err) ||
+				!kRetryableRenameErrorCodes.has(err.code)
+			) {
+				throw err;
+			}
+			await Bun.sleep(delay);
+		}
 	}
-	Atomics.wait(kSleepBuffer, 0, 0, ms);
 }

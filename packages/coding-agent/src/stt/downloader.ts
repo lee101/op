@@ -1,9 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@openpaths/utils";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec } from "./models";
+import { resolveSttModelSpec, sttModelCacheDir } from "./models";
 
 export interface DownloadProgress {
 	stage: string;
@@ -11,7 +10,7 @@ export interface DownloadProgress {
 }
 
 export interface EnsureOptions {
-	modelName?: string;
+	modelId?: string;
 	signal?: AbortSignal;
 	onProgress?: (progress: DownloadProgress) => void;
 }
@@ -42,19 +41,20 @@ export interface SttDownloadProgress {
  * transformers.js Whisper tiers a complete download leaves `config.json` plus
  * matching `encoder*.onnx` and `decoder*.onnx` shards under `onnx/` (a partial
  * fetch with only one shard, or a bare `config.json`, reads as not-cached); for
- * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens) must be
- * present (`.part` sidecars from an interrupted fetch are ignored).
+ * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens, plus any
+ * external-data weights) must be present (`.part` sidecars from an interrupted
+ * fetch are ignored).
  */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
-	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+	const repoDir = sttModelCacheDir(spec);
 	if (spec.engine === "sherpa") {
 		try {
 			const root = new Set(await fs.readdir(repoDir));
 			for (const role in spec.files) {
 				if (!root.has(spec.files[role as keyof typeof spec.files])) return false;
 			}
-			return true;
+			return spec.externalData.every(file => root.has(file));
 		} catch {
 			return false;
 		}
@@ -77,7 +77,7 @@ export async function isSttModelCached(key: string): Promise<boolean> {
 }
 
 /**
- * Download (or warm from cache) the selected ONNX Whisper model via the speech
+ * Download (or warm from cache) the selected local speech model via the speech
  * worker, resolving once the model is fully present and loaded. Streams real
  * Hub progress with an aggregated integer percent. Rejects if the worker cannot
  * obtain the model. Safe to call non-interactively.
@@ -129,7 +129,7 @@ export async function downloadSttModel(
 
 export async function ensureSTTDependencies(options?: EnsureOptions): Promise<void> {
 	await downloadSttModel(
-		resolveSttModelSpec(options?.modelName).key,
+		resolveSttModelSpec(options?.modelId).key,
 		progress => {
 			const stage =
 				progress.status === "ready" || progress.status === "done"

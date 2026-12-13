@@ -1,384 +1,446 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@openpaths/agent-core";
-import { ModelRegistry } from "@openpaths/coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@openpaths/coding-agent/config/settings";
-import { InteractiveMode } from "@openpaths/coding-agent/modes/interactive-mode";
-import { initTheme, theme } from "@openpaths/coding-agent/modes/theme/theme";
-import { AgentSession } from "@openpaths/coding-agent/session/agent-session";
-import { AuthStorage } from "@openpaths/coding-agent/session/auth-storage";
-import { SessionManager } from "@openpaths/coding-agent/session/session-manager";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@openpaths/coding-agent/task";
-import type { TodoPhase } from "@openpaths/coding-agent/tools/todo";
-import { EventBus } from "@openpaths/coding-agent/utils/event-bus";
-import type { NativeScrollbackLiveRegion } from "@openpaths/tui";
-import { TempDir } from "@openpaths/utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
+import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { StatusHud, TodoHud } from "../src/ui/dock";
+import { getCurrentThemeName, setTheme } from "../src/ui/theme/service";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createModeTerminal, renderRows } from "./helpers/mode-terminal";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
-function renderTodos(mode: InteractiveMode): string {
-	return Bun.stripANSI(mode.todoContainer.render(120).join("\n"));
+/** One phase whose tasks map content → status. */
+function todos(name: string, tasks: Record<string, TodoStatus>): TodoPhase[] {
+	return [{ name, tasks: Object.entries(tasks).map(([content, status]) => ({ content, status })) }];
 }
 
-describe("InteractiveMode todo HUD persistence", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
+function todoRows(mode: InteractiveMode, columns = 120): string[] {
+	return renderRows(() => TodoHud({ model: mode.hud.todo }), columns);
+}
+
+/** The status row's last line, plain. */
+function statusLine(mode: InteractiveMode, columns = 100): string {
+	return Bun.stripANSI(renderRows(() => StatusHud({ model: mode.hud.status }), columns).at(-1) ?? "");
+}
+
+describe("InteractiveMode todo HUD", () => {
+	// The compact todo follows the terminal's height: the shell runs on a terminal the tests resize.
+	const harness = useModeHarness({ eventBus: true, terminal: { columns: 120, rows: 24 } });
 	let session: AgentSession;
 	let mode: InteractiveMode;
-	let eventBus: EventBus;
-	let modelRegistry: ModelRegistry;
+	const extraModes: InteractiveMode[] = [];
 
-	async function replaceMode(): Promise<void> {
-		if (mode) {
-			mode.stop();
-			await session.dispose();
-		}
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		eventBus = new EventBus();
-		session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: [],
-				},
-			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, eventBus);
-	}
-
-	beforeAll(async () => {
-		await initTheme();
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-todo-clear-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
-		await replaceMode();
+	beforeEach(() => {
+		({ mode, session } = harness);
 	});
 
-	afterEach(() => {
-		session.setTodoPhases([]);
-		mode.setTodos([]);
+	afterEach(async () => {
 		vi.useRealTimers();
-		vi.restoreAllMocks();
+		for (const extra of extraModes.splice(0)) {
+			extra.stop();
+			await extra.session.dispose();
+		}
 	});
 
-	afterAll(async () => {
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
-	});
+	const render = () => todoRows(mode).join("\n");
+	const setDelay = (delay: number) => cfgTasksTodoClearDelay.override(session.settings, delay);
+	const newSession = (sessionManager: SessionManager) =>
+		new AgentSession({
+			agent: new Agent({ initialState: { model: harness.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: harness.modelRegistry,
+		});
 
-	function setTodoClearDelay(todoClearDelay: number): void {
-		session.settings.override("tasks.todoClearDelay", todoClearDelay);
+	/** A canonical `user_todo_edit`, applied to the session and the HUD. */
+	function commit(phases: TodoPhase[]): string {
+		const id = session.sessionManager.appendCustomEntry("user_todo_edit", { phases });
+		session.setTodoPhases(phases);
+		mode.setTodos(phases);
+		return id;
 	}
 
-	it("clears closed todos from the panel instantly without mutating session history", () => {
-		setTodoClearDelay(0);
-		const phases: TodoPhase[] = [
-			{
-				name: "Implementation",
-				tasks: [
-					{ content: "done task", status: "completed" },
-					{ content: "abandoned task", status: "abandoned" },
-				],
+	async function settle(): Promise<void> {
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+	}
+
+	const customEntries = (customType?: string) =>
+		session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom" && (customType === undefined || entry.customType === customType))
+			.map(entry => entry.id);
+
+	/** Rebuilds session and mode from the persisted session file. */
+	async function reopen(): Promise<void> {
+		await session.sessionManager.flush();
+		session = newSession(await SessionManager.open(session.sessionManager.getSessionFile()!));
+		mode = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		extraModes.push(mode);
+		await mode.reloadTodos();
+	}
+
+	it.each([
+		[0, false],
+		[-1, true],
+	])(
+		"with clear delay %d, a settled list keeps closed todos visible (%p) and history untouched",
+		async (delay, visible) => {
+			vi.useFakeTimers();
+			setDelay(delay);
+			const phases = todos("Implementation", { "done task": "completed", "abandoned task": "abandoned" });
+			commit(phases);
+			vi.advanceTimersByTime(0);
+			await settle();
+			expect(render().includes("done task")).toBe(visible);
+			expect(render().includes("abandoned task")).toBe(visible);
+			expect(session.getTodoPhases()).toEqual(phases);
+		},
+	);
+
+	// Auto-clear on an unsettled list deleted a mid-plan's finished tasks from the HUD:
+	// the counter reset and the stage renumbered. It may only fire on a settled list.
+	it.each([1, 0])("keeps an unfinished plan's progress with clear delay %d", delay => {
+		vi.useFakeTimers();
+		setDelay(delay);
+		mode.setTodos(
+			todos("Implementation", { done: "completed", abandoned: "abandoned", "current task": "in_progress" }),
+		);
+		vi.advanceTimersByTime(60_000);
+		// Abandoned counts: the walking viewport hides closed tasks, so the counter is their only trace.
+		expect(render()).toContain("2/3");
+		expect(render()).toContain("current task");
+	});
+
+	it("reloads the visible HUD from the explicitly attached session", async () => {
+		setDelay(-1);
+		const focused = newSession(SessionManager.inMemory(harness.dir));
+		commit(todos("Main plan", { "stale main task": "in_progress" }));
+		focused.setTodoPhases(todos("Worker plan", { finished: "completed", "current worker task": "in_progress" }));
+
+		await mode.reloadTodos(focused);
+		await focused.dispose();
+		expect(render()).toContain("Worker plan");
+		expect(render()).toContain("1/2");
+		expect(render()).toContain("current worker task");
+		expect(render()).not.toContain("stale main task");
+	});
+
+	it("keeps a matching todo open and the plan visible when its subagent completes", async () => {
+		setDelay(0);
+		const phases = todos("Implementation", { "Fix review comments": "pending" });
+		const planEntryId = commit(phases);
+		await mode.init();
+		vi.useFakeTimers();
+		harness.eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "ReviewFixer",
+			index: 0,
+			agent: "task",
+			description: "Fix review comments",
+			status: "completed",
+			detached: true,
+		});
+		vi.advanceTimersByTime(100);
+		await settle();
+		// A finished subagent is not a `todo done`: nothing to dismiss, nothing persisted.
+		expect(session.getTodoPhases()).toEqual(phases);
+		expect(customEntries()).toEqual([planEntryId]);
+		expect(render()).toContain("Fix review comments");
+	});
+
+	it("does not persist a stale reveal after the owning snapshot changes", async () => {
+		vi.useFakeTimers();
+		const settled = Promise.withResolvers<void>();
+		vi.spyOn(session, "settleInFlightMessagePersistence").mockReturnValue(settled.promise);
+		mode.setTodos(todos("Old", { old: "completed" }));
+		mode.setTodoExpanded(true);
+		mode.setTodos(todos("New", { new: "in_progress" }));
+		settled.resolve();
+		await Promise.resolve();
+		expect(customEntries("todo_hud_state")).toEqual([]);
+		expect(render()).toContain("new");
+	});
+
+	it("keeps a newer canonical TODO edit after an older result finishes persisting", async () => {
+		const settled = Promise.withResolvers<void>();
+		vi.spyOn(session, "settleInFlightMessagePersistence").mockReturnValue(settled.promise);
+		const older = todos("Old", { "old task": "in_progress" });
+		const newer = todos("New", { "new task": "in_progress" });
+		session.setTodoPhases(older);
+		mode.setTodos(older);
+		const pending = mode.eventController.handleEvent({
+			type: "message_end",
+			message: {
+				role: "toolResult",
+				toolName: "todo",
+				toolCallId: "old-todo",
+				content: [],
+				isError: false,
+				timestamp: Date.now(),
+				details: { phases: older },
 			},
-		];
-		session.setTodoPhases(phases);
+		});
+		commit(newer);
+		settled.resolve();
+		await pending;
+		expect(session.getTodoPhases()).toEqual(newer);
+		expect(render()).toContain("new task");
+		expect(render()).not.toContain("old task");
+	});
 
-		mode.setTodos(session.getTodoPhases());
+	it("cancels an old dismissal timer when a replacement plan becomes visible", async () => {
+		vi.useFakeTimers();
+		setDelay(1);
+		const completed = todos("Old", { old: "completed" });
+		session.sessionManager.appendCustomEntry("user_todo_edit", { phases: completed });
+		mode.setTodos(completed);
+		vi.advanceTimersByTime(500);
+		mode.setTodos(todos("New", { new: "in_progress" }));
+		vi.advanceTimersByTime(1000);
+		await Promise.resolve();
+		expect(render()).toContain("new");
+		expect(render()).not.toContain("old");
+	});
 
-		expect(renderTodos(mode)).not.toContain("done task");
-		expect(renderTodos(mode)).not.toContain("abandoned task");
+	it("dismisses closed todos only once the delay elapses, treating identical edits as new snapshots", async () => {
+		vi.useFakeTimers();
+		setDelay(1);
+		const phases = todos("Done", { "same task": "completed" });
+		const ids: string[] = [];
+		for (let i = 0; i < 2; i++) {
+			ids.push(commit(phases));
+			vi.advanceTimersByTime(999);
+			expect(render()).toContain("same task");
+			vi.advanceTimersByTime(1);
+			await settle();
+			expect(render()).toBe("");
+		}
+		expect(ids[1]).not.toBe(ids[0]);
+		expect(session.getTodoPhases()).toEqual(phases);
+		expect(customEntries("user_todo_edit")).toEqual(ids);
+	});
+
+	it("does not carry a pending dismissal into a new session with identical todos", async () => {
+		vi.useFakeTimers();
+		setDelay(1);
+		const settled = Promise.withResolvers<void>();
+		vi.spyOn(session, "settleInFlightMessagePersistence").mockReturnValue(settled.promise);
+		const phases = todos("Done", { "same task": "completed" });
+		commit(phases);
+		const oldSessionId = session.sessionManager.getSessionId();
+		vi.advanceTimersByTime(1000);
+
+		await session.sessionManager.newSession();
+		const newEntryId = commit(phases);
+		expect(session.sessionManager.getSessionId()).not.toBe(oldSessionId);
+		settled.resolve();
+		await Promise.resolve();
+		await session.sessionManager.flush();
+		await Promise.resolve();
+		expect(render()).toContain("same task");
+		expect(session.getTodoPhases()).toEqual(phases);
+		expect(session.sessionManager.getBranch().map(entry => entry.id)).toEqual([newEntryId]);
+	});
+
+	it("persists dismissal and explicit reveal across fresh session loads without losing tasks", async () => {
+		vi.useFakeTimers();
+		setDelay(0);
+		const phases = todos("Done", { ship: "completed" });
+		session.sessionManager.appendMessage(createAssistantMessage("Finished the plan."));
+		commit(phases);
+		vi.advanceTimersByTime(0);
+		await settle();
+		expect(render()).toBe("");
+
+		await reopen();
+		expect(render()).toBe("");
+		expect(session.getTodoPhases()).toEqual(phases);
+		mode.todoExpanded = true;
+		await mode.handleTodoCommand("expand");
+		expect(render()).toContain("ship");
+
+		await reopen();
+		expect(render()).toContain("ship");
 		expect(session.getTodoPhases()).toEqual(phases);
 	});
 
-	/**
-	 * Auto-clear used to fire on any list holding a closed task, so a plan the
-	 * agent was mid-way through had its finished tasks deleted from the HUD's
-	 * copy: the phase counter reset, the checked row vanished, and the stage
-	 * renumbered — the panel reported no progress at all until the next `todo`
-	 * call restored the real snapshot. It may only fire on a settled list.
-	 */
-	const unfinishedPlan = (): TodoPhase[] => [
-		{
-			name: "Implementation",
-			tasks: [
-				{ content: "done task", status: "completed" },
-				{ content: "abandoned task", status: "abandoned" },
-				{ content: "current task", status: "in_progress" },
-			],
-		},
-	];
+	const rowsWith = (lines: string[], ...parts: string[]) => lines.some(line => parts.every(p => line.includes(p)));
 
-	it("keeps an unfinished plan's progress when the auto-clear delay elapses", () => {
-		setTodoClearDelay(1);
-		vi.useFakeTimers();
+	it("renders a Todos tree: active stage expanded with its progress, others collapsed, none when empty", () => {
+		mode.setTodos([
+			...todos("Foundation", { "first task": "completed", "second task": "in_progress", "third task": "pending" }),
+			...todos("Verification", { "run tests": "pending" }),
+		]);
+		const lines = todoRows(mode, 80);
 
-		mode.setTodos(unfinishedPlan());
-		vi.advanceTimersByTime(60_000);
-
-		const rendered = renderTodos(mode);
-		// Progress counts every closed task, abandoned included: the walking
-		// viewport hides both, so the counter is the only signal they existed.
-		expect(rendered).toContain("2/3");
-		expect(rendered).toContain("current task");
-	});
-
-	it("keeps an unfinished plan's progress when auto-clear is instant", () => {
-		setTodoClearDelay(0);
-
-		mode.setTodos(unfinishedPlan());
-
-		const rendered = renderTodos(mode);
-		expect(rendered).toContain("2/3");
-		expect(rendered).toContain("current task");
-	});
-
-	it("leaves closed todos visible when auto-clear is disabled", () => {
-		setTodoClearDelay(-1);
-
-		mode.setTodos([{ name: "Implementation", tasks: [{ content: "done task", status: "completed" }] }]);
-
-		expect(renderTodos(mode)).toContain("done task");
-	});
-
-	it("clears closed todos after the configured delay", () => {
-		setTodoClearDelay(1);
-		vi.useFakeTimers();
-
-		mode.setTodos([{ name: "Implementation", tasks: [{ content: "done task", status: "completed" }] }]);
-		expect(renderTodos(mode)).toContain("done task");
-
-		vi.advanceTimersByTime(999);
-		expect(renderTodos(mode)).toContain("done task");
-
-		vi.advanceTimersByTime(1);
-		expect(renderTodos(mode)).not.toContain("done task");
-	});
-
-	it("keeps the anchored todo panel in the live region while visible", () => {
-		setTodoClearDelay(-1);
-
-		mode.setTodos([{ name: "Implementation", tasks: [{ content: "pending task", status: "pending" }] }]);
-		const liveRegion = mode.todoContainer as unknown as NativeScrollbackLiveRegion;
-		expect(liveRegion.getNativeScrollbackLiveRegionStart?.()).toBe(0);
+		// Unboxed, with a bare title; overall progress colors the spine, not the title.
+		expect(lines).not.toContain("─".repeat(80));
+		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
+		// The completed task stays as the active stage's lead row.
+		expect(rowsWith(lines, "I. Foundation", "1/3")).toBe(true);
+		// The test terminal draws no emoji, so one-cell icons render as their fallbacks.
+		const drawn = new ThemeSymbols({ preset: currentTheme().symbols.preset });
+		const second = lines.find(line => line.includes("second task"));
+		expect(second).toContain(drawn.symbol("tree.branch"));
+		expect(second).toContain(drawn.symbol("checkbox.unchecked"));
+		expect(lines.find(line => line.includes("first task"))).toContain(drawn.symbol("checkbox.checked"));
+		expect(rowsWith(lines, "third task")).toBe(true);
+		expect(rowsWith(lines, "II. Verification", "0/1")).toBe(true);
+		expect(rowsWith(lines, "run tests")).toBe(false);
+		expect(rowsWith(lines, "more")).toBe(false);
 
 		mode.setTodos([]);
-		expect(liveRegion.getNativeScrollbackLiveRegionStart?.()).toBeUndefined();
+		expect(todoRows(mode, 80)).toHaveLength(0);
 	});
 
-	it("marks todos complete when subagent reconciliation reports a finished agent", async () => {
-		await replaceMode();
-		setTodoClearDelay(-1);
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
-		session.setTodoPhases([
-			{ name: "Implementation", tasks: [{ content: "Fix review comments", status: "pending" }] },
-		]);
-		mode.setTodos(session.getTodoPhases());
+	it("omits the roman numeral for a lone stage and caps long stage lists with an overflow row", () => {
+		mode.setTodos(todos("Tasks", { alpha: "pending", beta: "pending" }));
+		let lines = todoRows(mode, 80);
+		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
+		expect(rowsWith(lines, "Tasks", "0/2")).toBe(true);
+		expect(rowsWith(lines, "I. Tasks")).toBe(false);
+		expect(rowsWith(lines, "alpha")).toBe(true);
 
-		await mode.init();
-		// Subagent lifecycle changes coalesce behind a 100ms observer UI sync
-		// timer before todo reconciliation runs; flush it deterministically.
-		vi.useFakeTimers();
-		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
-			id: "ReviewFixer",
-			index: 0,
-			agent: "task",
-			description: "Fix review comments",
-			status: "completed",
-			detached: true,
-		});
-		vi.advanceTimersByTime(100);
-
-		expect(session.getTodoPhases()[0]?.tasks[0]?.status).toBe("completed");
+		// The active stage and the four after it render; the rest collapse into one row.
+		const names = ["Discovery", "Two", "Three", "Four", "Five", "Six", "Seven"];
+		mode.setTodos(names.flatMap(name => todos(name, { [`${name} task`]: "pending" })));
+		lines = todoRows(mode, 80);
+		expect(rowsWith(lines, "II. Two")).toBe(true);
+		expect(rowsWith(lines, "V. Five")).toBe(true);
+		expect(rowsWith(lines, "Six")).toBe(false);
+		expect(rowsWith(lines, "2 more stages")).toBe(true);
+		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
 	});
 
-	it("completes a blocked todo when the detached subagent it waits on finishes", async () => {
-		await replaceMode();
-		setTodoClearDelay(-1);
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
-		// A todo blocked while waiting on a detached subagent. Blocked todos are
-		// excluded from the stop reminder, so if reconciliation skipped them this
-		// would strand silently after the subagent completes.
-		session.setTodoPhases([
-			{
-				name: "Implementation",
-				tasks: [{ content: "Fix review comments", status: "blocked", blocker: "waiting on ReviewFixer" }],
-			},
-		]);
-		mode.setTodos(session.getTodoPhases());
-
-		await mode.init();
-		vi.useFakeTimers();
-		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
-			id: "ReviewFixer",
-			index: 0,
-			agent: "task",
-			description: "Fix review comments",
-			status: "completed",
-			detached: true,
-		});
-		vi.advanceTimersByTime(100);
-
-		const task = session.getTodoPhases()[0]?.tasks[0];
-		expect(task?.status).toBe("completed");
-		// The blocker note is dropped with the blocked status — the wait is over.
-		expect(task?.blocker).toBeUndefined();
-	});
-});
-
-describe("InteractiveMode todo HUD anchor", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-
-	beforeAll(async () => {
-		await initTheme();
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-todo-hud-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({
-				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+	it("wraps a row wider than the panel beneath its own content instead of the panel edge", () => {
+		mode.setTodos(
+			todos("A stage whose name is far too long to fit on one sixty column row, stage-end", {
+				finished: "completed",
+				"a branch task described at such length that it has to wrap, branch-end": "in_progress",
+				"the last task, also described at such length that it wraps, last-end": "pending",
 			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({}),
-			modelRegistry,
+		);
+		const term = createTestTerminal(() => ({ main: TodoHud({ model: mode.hud.todo }) }), {
+			columns: 60,
+			rows: 200,
+			theme: currentTheme(),
 		});
-		mode = new InteractiveMode(session, "test");
+		const styled = [...term.rows()];
+		term.dispose();
+		while (styled.length > 0 && Bun.stripANSI(styled.at(-1)!).trim() === "") styled.pop();
+		const rows = styled.map(row => Bun.stripANSI(row).trimEnd());
+		const indexOf = (part: string) => rows.findIndex(row => row.includes(part));
+		const pad = " ".repeat(rows.find(row => row.trim() === "TODO")!.indexOf("TODO"));
+		const symbols = currentTheme().symbols;
+		const [branch, last, vertical] = (["tree.branch", "tree.last", "tree.vertical"] as const).map(name =>
+			symbols.symbol(name),
+		);
+		const spine = `${pad} ${vertical}  `;
+		/** Every continuation row of the logical row from `head` to `end` starts with `prefix`. */
+		const expectHanging = (head: string, end: string, prefix: string) => {
+			const continuations = rows.slice(indexOf(head) + 1, indexOf(end) + 1);
+			expect(continuations.length).toBeGreaterThan(0);
+			for (const row of continuations) expect(row).toMatch(new RegExp(`^${prefix}\\S`));
+		};
+
+		// A stage name hangs beneath itself beside the spine, which keeps the connector's
+		// style instead of inheriting the bold name's weight.
+		expectHanging("A stage whose", "stage-end", spine);
+		const stageRow = indexOf("A stage whose");
+		expect(styled[stageRow + 1]!.split(vertical)[0]).toBe(styled[stageRow]!.split(branch)[0]!);
+		// A task hangs beneath its checkbox; the last task's rail ends while the spine continues.
+		expect(rows[indexOf("a branch task")]).toStartWith(`${spine}${branch} `);
+		expectHanging("a branch task", "branch-end", `${spine}${vertical}  `);
+		expect(rows[indexOf("the last task")]).toStartWith(`${spine}${last} `);
+		expectHanging("the last task", "last-end", `${spine}   `);
 	});
 
-	afterEach(() => {
-		mode.setTodos([]);
-		vi.useRealTimers();
-		vi.restoreAllMocks();
+	it("keeps a wrapped task hanging when a theme switch re-renders the panel", async () => {
+		const long =
+			"a task described at such length that it cannot fit on one row of the panel even at 120 columns, so it wraps";
+		mode.setTodos(todos("Stage", { [long]: "in_progress", short: "pending" }));
+		const before = todoRows(mode);
+		const original = getCurrentThemeName() ?? "dark";
+		try {
+			await setTheme(original === "light" ? "dark" : "light");
+			expect(todoRows(mode)).toEqual(before);
+		} finally {
+			await setTheme(original);
+		}
 	});
 
-	afterAll(async () => {
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
+	it("expands and collapses the complete todo HUD through /todo", async () => {
+		const tasks: Record<string, TodoStatus> = {};
+		for (let i = 1; i <= 8; i++) tasks[`Task ${i}`] = i === 1 ? "in_progress" : "pending";
+		mode.setTodos(todos("Implementation", tasks));
+
+		await mode.handleTodoCommand("expand");
+		await mode.handleTodoCommand("expand");
+		expect(render()).toContain("Task 8");
+		expect(render()).not.toContain("more todo");
+
+		await mode.handleTodoCommand("collapse");
+		await mode.handleTodoCommand("collapse");
+		expect(render()).not.toContain("Task 8");
+		expect(render()).toContain("3 more todos");
 	});
 
-	it("renders a Todos tree: stage progression header, active stage expanded, others collapsed", () => {
-		mode.setTodos([
-			{
-				name: "Foundation",
-				tasks: [
-					{ content: "first task", status: "completed" },
-					{ content: "second task", status: "in_progress" },
-					{ content: "third task", status: "pending" },
-				],
-			},
-			{
-				name: "Verification",
-				tasks: [{ content: "run tests", status: "pending" }],
-			},
-		]);
+	describe("compact todo for small terminal height (< 18 rows)", () => {
+		beforeEach(() => harness.term.start());
 
-		const lines = mode.todoContainer
-			.render(80)
-			.flatMap(line => line.split("\n"))
-			.map(line => Bun.stripANSI(line));
+		async function setTerminalRows(rows: number): Promise<void> {
+			harness.term.resize(120, rows);
+			await harness.term.waitFor(() => mode.shell.size().rows === rows);
+		}
 
-		// Lightened: no boxed top/bottom rules.
-		expect(lines.some(line => line === "─".repeat(80))).toBe(false);
-		// Root header carries overall stage progression (on stage 1 of 2).
-		const root = lines.find(line => line.includes("Todos"));
-		expect(root).toContain("1/2");
-		// Active stage: highlighted header with its own task progress, expanded as a
-		// connector tree; the just-completed task stays as the lead row so progress
-		// is visible while the stage still has open work.
-		expect(lines.some(line => line.includes("I. Foundation") && line.includes("1/3"))).toBe(true);
-		const secondLine = lines.find(line => line.includes("second task"));
-		expect(secondLine).toContain(theme.tree.branch);
-		expect(secondLine).toContain(theme.checkbox.unchecked);
-		expect(lines.some(line => line.includes("third task"))).toBe(true);
-		const firstLine = lines.find(line => line.includes("first task"));
-		expect(firstLine).toContain(theme.checkbox.checked);
-		// Upcoming stage: header with its own progress, but collapsed (no task rows).
-		expect(lines.some(line => line.includes("II. Verification") && line.includes("0/1"))).toBe(true);
-		expect(lines.some(line => line.includes("run tests"))).toBe(false);
-		// No overflow rows — the header/progress counts imply what is hidden.
-		expect(lines.some(line => line.includes("more"))).toBe(false);
-	});
+		it("switches between the tree HUD and a right-aligned status line (a done summary once finished) on resize", async () => {
+			mode.setTodos(
+				todos("Phase 1", { Setup: "completed", "Create API endpoints": "in_progress", Tests: "pending" }),
+			);
+			expect(todoRows(mode, 100).length).toBeGreaterThan(0);
+			expect(statusLine(mode)).toBe("");
 
-	it("renders nothing when there are no todos", () => {
-		mode.setTodos([]);
-		expect(mode.todoContainer.render(80)).toHaveLength(0);
-	});
+			await setTerminalRows(15);
+			expect(todoRows(mode, 100)).toHaveLength(0);
+			const line = statusLine(mode);
+			expect(line).toContain("TODO 1/3");
+			expect(line.trimEnd()).toEndWith("Create API endpoints");
+			expect(line).toStartWith(" ");
+			mode.setTodos(todos("Tasks", { "Task 1": "completed", "Task 2": "completed" }));
+			expect(statusLine(mode)).toContain("TODO 2/2");
+			expect(statusLine(mode)).toContain("done");
 
-	it("omits the stage count and roman numeral for a single-phase list", () => {
-		mode.setTodos([
-			{
-				name: "Tasks",
-				tasks: [
-					{ content: "alpha", status: "pending" },
-					{ content: "beta", status: "pending" },
-				],
-			},
-		]);
-		const lines = mode.todoContainer
-			.render(80)
-			.flatMap(line => line.split("\n"))
-			.map(line => Bun.stripANSI(line));
-		// One stage → no redundant "1/1" stage count on the root.
-		const root = lines.find(line => line.includes("Todos"));
-		expect(root).not.toContain("/");
-		// The stage keeps its task progress; no roman numeral for a lone stage.
-		expect(lines.some(line => line.includes("Tasks") && line.includes("0/2"))).toBe(true);
-		expect(lines.some(line => line.includes("I. Tasks"))).toBe(false);
-		expect(lines.some(line => line.includes("alpha"))).toBe(true);
-	});
+			await setTerminalRows(24);
+			expect(todoRows(mode, 100).length).toBeGreaterThan(0);
+			expect(statusLine(mode)).toBe("");
+		});
 
-	it("caps the visible stage list and leaves the hidden ones to the header count", () => {
-		const stage = (name: string): TodoPhase => ({ name, tasks: [{ content: `${name} task`, status: "pending" }] });
-		mode.setTodos([
-			stage("Discovery"),
-			stage("Two"),
-			stage("Three"),
-			stage("Four"),
-			stage("Five"),
-			stage("Six"),
-			stage("Seven"),
-		]);
-		const lines = mode.todoContainer
-			.render(80)
-			.flatMap(line => line.split("\n"))
-			.map(line => Bun.stripANSI(line));
-		// Active stage + four following stages render; the rest are dropped.
-		expect(lines.some(line => line.includes("II. Two"))).toBe(true);
-		expect(lines.some(line => line.includes("V. Five"))).toBe(true);
-		expect(lines.some(line => line.includes("Six"))).toBe(false);
-		// No overflow row — the header's "1/7" implies the hidden stages.
-		expect(lines.some(line => line.includes("more"))).toBe(false);
-		const root = lines.find(line => line.includes("Todos"));
-		expect(root).toContain("1/7");
-	});
+		it("places compact todo on the right side of the active loader / intent spinner", async () => {
+			await setTerminalRows(14);
+			mode.setTodos(todos("Tasks", { "Inspect server": "in_progress", "Deploy fix": "pending" }));
+			mode.ensureWorkingRow();
+			mode.setWorkingMessage("Reading src/index.ts (esc to interrupt)");
 
-	it("anchors the todo HUD as a native-scrollback live region while populated", () => {
-		// The loader sits below this HUD, so the HUD must report its own seam or
-		// its rows commit to scrollback as stale duplicates on short terminals.
-		const seam = () =>
-			(mode.todoContainer as Partial<NativeScrollbackLiveRegion>).getNativeScrollbackLiveRegionStart?.();
-		expect(seam()).toBeUndefined();
-		mode.setTodos([{ name: "Tasks", tasks: [{ content: "alpha", status: "pending" }] }]);
-		expect(seam()).toBe(0);
-		mode.setTodos([]);
-		expect(seam()).toBeUndefined();
+			expect(todoRows(mode)).toHaveLength(0);
+			const line = statusLine(mode, 120);
+			expect(line).toContain("Inspect server");
+			expect(line.indexOf("Reading src/index.ts")).toBeGreaterThanOrEqual(0);
+			expect(line.indexOf("Reading src/index.ts")).toBeLessThan(line.indexOf("TODO 0/2"));
+		});
 	});
 });

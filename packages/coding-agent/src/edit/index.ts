@@ -1,699 +1,1368 @@
-import { MismatchError as HashlineMismatchError } from "@openpaths/hashline";
-import hashlineGrammar from "@openpaths/hashline/grammar.lark" with { type: "text" };
-import hashlineDescription from "@openpaths/hashline/prompt.md" with { type: "text" };
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@openpaths/agent-core";
-import type { ToolExample } from "@openpaths/ai";
-import { isEnoent, isEnotdir, prompt } from "@openpaths/utils";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type {
+	AgentTool,
+	AgentToolArgStream,
+	AgentToolArgStreamInit,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolApprovalDecision,
+} from "@oh-my-pi/pi-agent-core";
+import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
+import {
+	EditSession,
+	editDescription,
+	editGrammar,
+	editInspect,
+	type EditFileOutcome,
+	type EditFilePreview,
+	type EditInspection,
+	type EditPolicy,
+	type EditPreviewBatch,
+	type EditUrlResolution,
+	type EditWriteRequest,
+	type EditWriteResponse,
+} from "@oh-my-pi/pi-natives";
+import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
+import {
+	extractUriScheme,
+	InternalUrlRouter,
+	posixCksum,
+	RemoteEditConflictError,
+	RemoteEditMissingError,
+	type RemoteEditSource,
+	type RemoteEditTarget,
+	type ResolveContext,
+	sessionResolveContext,
+	sessionWriteContext,
+} from "../internal-urls";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
+import { isRemoteTextWritable, remoteMirrorPath, remoteMirrorUrl, writeRemoteMirror } from "./remote-mirror";
 import { createLspWritethrough, flushLspWritethroughBatch, type WritethroughCallback, writethroughNoop } from "../lsp";
+import { type FileDiagnosticsResult } from "../tools/details/lsp";
+import { notifyWorkspaceWatchedFiles } from "../lsp/client";
+import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
-import applyPatchDescription from "../prompts/tools/apply-patch.md" with { type: "text" };
-import patchDescription from "../prompts/tools/patch.md" with { type: "text" };
-import replaceDescription from "../prompts/tools/replace.md" with { type: "text" };
 import type { ToolSession } from "../tools";
-import { truncateForPrompt } from "../tools/approval";
-import { findUniqueWorkspaceSuffix, isInternalUrlPath } from "../tools/path-utils";
-import { resolvePlanPath } from "../tools/plan-mode-guard";
-import { type EditMode, normalizeEditMode, resolveEditMode } from "../utils/edit-mode";
-import { executeHashlineSingle, hashlineEditParamsSchema } from "./hashline";
-import { type ApplyPatchParams, applyPatchSchema, expandApplyPatchToEntries } from "./modes/apply-patch";
-import applyPatchGrammar from "./modes/apply-patch.lark" with { type: "text" };
-import { executePatchSingle, type PatchEditEntry, type PatchParams, patchEditSchema } from "./modes/patch";
-import { executeReplace, type ReplaceBatchParams, type ReplaceParams, replaceEditSchema } from "./modes/replace";
-import { type EditToolDetails, type EditToolPerFileResult, getLspBatchRequest, type LspBatchRequest } from "./renderer";
-import { pruneOversizedEditSnapshots } from "./snapshot-details";
-import { EDIT_MODE_STRATEGIES } from "./streaming";
+import { routeWriteThroughBridge } from "../tools/acp-bridge";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
+import { approvalTargetKey } from "../tools/approval-targets";
+import { strictestApproval, truncateForPrompt } from "../tools/approval";
+import {
+	deleteFileWithFallback,
+	hasFileWriteFallback,
+	isPermissionDeniedError,
+	writeFileWithFallback,
+} from "../tools/file-write-fallback";
+import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { ToolError } from "../tools/tool-errors";
+import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
+import { type EditMode, getPatchInputMode } from "../tools/details/edit";
+import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
+import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
+import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
+import { createCheckoutNotice } from "./checkout-notice";
+import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
+import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
+import { getLspBatchRequest } from "../lsp/batch";
+import {
+	type EditToolDetails,
+	type EditToolPerFileResult,
+	type Operation,
+	type PerFileDiffPreview,
+} from "../tools/details/edit";
+import {
+	type ApplyPatchParams,
+	applyPatchSchema,
+	type HashlineParams,
+	hashlineEditParamsSchema,
+	type MagicEditParams,
+	magicEditSchema,
+	type PatchParams,
+	patchEditSchema,
+	type ReplaceBatchParams,
+	type ReplaceParams,
+	replaceEditSchema,
+	type SloppyParams,
+	sloppyEditSchema,
+} from "./schemas";
+import { getEditStore } from "./store";
 
-export * from "@openpaths/hashline";
-export { DEFAULT_EDIT_MODE, type EditMode, normalizeEditMode } from "../utils/edit-mode";
-export * from "./apply-patch";
-export * from "./diff";
-export * from "./file-snapshot-store";
-export * from "./hashline";
-export * from "./modes/apply-patch";
-export * from "./modes/patch";
-export * from "./modes/replace";
-export * from "./normalize";
-export * from "./renderer";
-export * from "./snapshot-details";
-export * from "./streaming";
+import {
+	cfgEditBlockAutoGenerated,
+	cfgEditEnforceSeenLines,
+	cfgEditFuzzyMatch,
+	cfgEditFuzzyThreshold,
+} from "./settings";
+import {
+	cfgLspDiagnosticsDeduplicate,
+	cfgLspDiagnosticsOnEdit,
+	cfgLspEnabled,
+	cfgLspFormatOnWrite,
+	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
+} from "../lsp/settings";
+
+export type {
+	EditRenderContext,
+	EditToolDetails,
+	EditToolPerFileResult,
+	Operation,
+	PerFileDiffPreview,
+} from "../tools/details/edit";
+export * from "./schemas";
+export * from "./store";
+export { type EditMode } from "../tools/details/edit";
 
 type TInput =
 	| typeof replaceEditSchema
 	| typeof patchEditSchema
 	| typeof hashlineEditParamsSchema
-	| typeof applyPatchSchema;
+	| typeof applyPatchSchema
+	| typeof sloppyEditSchema
+	| typeof magicEditSchema;
 
-type HashlineParams = typeof hashlineEditParamsSchema.infer;
+type EditParams =
+	| ReplaceParams
+	| ReplaceBatchParams
+	| PatchParams
+	| HashlineParams
+	| ApplyPatchParams
+	| SloppyParams
+	| MagicEditParams;
 
-type EditParams = ReplaceParams | ReplaceBatchParams | PatchParams | HashlineParams | ApplyPatchParams;
+const PATCH_EXAMPLES = [
+	{
+		caption: "Create",
+		call: { path: "hello.txt", edits: [{ op: "create", diff: "Hello\n" }] },
+	},
+	{
+		caption: "Update",
+		call: {
+			path: "src/app.py",
+			edits: [{ op: "update", diff: "@@ def greet():\n def greet():\n-print('Hi')\n+print('Hello')\n" }],
+		},
+	},
+	{
+		caption: "Rename",
+		call: {
+			path: "src/app.py",
+			edits: [{ op: "update", rename: "src/main.py", diff: "@@\n …\n" }],
+		},
+	},
+	{
+		caption: "Delete",
+		call: { path: "obsolete.txt", edits: [{ op: "delete" }] },
+	},
+	{
+		caption: "Multiple entries",
+		note: "All entries in one call apply to the top-level `path`; use separate calls for different files.",
+	},
+] satisfies readonly ToolExample<PatchParams>[];
 
-type EditModeDefinition = {
-	description: (session: ToolSession) => string;
-	parameters: TInput;
-	examples?: readonly ToolExample[];
-	execute: (
-		tool: EditTool,
-		params: EditParams,
-		signal: AbortSignal | undefined,
-		batchRequest: LspBatchRequest | undefined,
-		onUpdate?: (partialResult: AgentToolResult<EditToolDetails, TInput>) => void,
-	) => Promise<AgentToolResult<EditToolDetails, TInput>>;
-};
+const APPLY_PATCH_EXAMPLES = [
+	{
+		caption: "Apply a combined patch file",
+		call: {
+			input: '*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print("Hi")\n+print("Hello, world!")\n*** Delete File: obsolete.txt\n*** End Patch\n',
+		},
+	},
+] satisfies readonly ToolExample<ApplyPatchParams>[];
 
-function resolveConfiguredEditMode(rawEditMode: string): EditMode | undefined {
-	if (!rawEditMode || rawEditMode === "auto") {
-		return undefined;
-	}
-
-	const editMode = normalizeEditMode(rawEditMode);
-	if (!editMode) {
-		throw new Error(`Invalid PI_EDIT_VARIANT: ${rawEditMode}`);
-	}
-
-	return editMode;
-}
-
-async function resolveEditPath(
-	session: ToolSession,
-	authoredPath: string,
-	options: { mustExist: boolean; signal?: AbortSignal },
-): Promise<string> {
-	if (!options.mustExist || isInternalUrlPath(authoredPath)) return authoredPath;
-
-	try {
-		await Bun.file(resolvePlanPath(session, authoredPath)).stat();
-		return authoredPath;
-	} catch (error) {
-		if (!isEnoent(error) && !isEnotdir(error)) throw error;
-	}
-
-	const match = await findUniqueWorkspaceSuffix(authoredPath, session.cwd, options.signal);
-	return match?.displayPath ?? authoredPath;
-}
-
-function resolveAllowFuzzy(session: ToolSession, rawValue: string): boolean {
-	switch (rawValue) {
-		case "true":
-		case "1":
-			return true;
-		case "false":
-		case "0":
-			return false;
-		case "auto":
-			return session.settings.get("edit.fuzzyMatch");
+/**
+ * Compact tool description markdown for `mode`, when one exists. TS-side
+ * source (not the native addon) so PR CI — which tests against the latest
+ * *release* addons — exercises the same rendering production does.
+ */
+export function editDescriptionCompact(mode: EditMode): string | undefined {
+	switch (mode) {
+		case "hashline":
+			return hashlineCompactPrompt;
 		default:
-			throw new Error(`Invalid PI_EDIT_FUZZY: ${rawValue}`);
+			return undefined;
 	}
 }
 
-function resolveFuzzyThreshold(session: ToolSession, rawValue: string): number {
-	if (rawValue === "auto") {
-		return session.settings.get("edit.fuzzyThreshold");
-	}
-
-	const threshold = Number.parseFloat(rawValue);
-	if (Number.isNaN(threshold) || threshold < 0 || threshold > 1) {
-		throw new Error(`Invalid PI_EDIT_FUZZY_THRESHOLD: ${rawValue}`);
-	}
-
-	return threshold;
+/**
+ * Tool description for `mode`, at the density the model's catalog policy
+ * selects (`edit-prompt-variant`). Models without the compact variant — or
+ * modes that have none — keep the full prompt; both renderings preserve every
+ * operation and invariant.
+ */
+export function resolveEditToolDescription(
+	mode: EditMode,
+	model: Pick<Model, "editPromptVariant"> | undefined,
+): string {
+	const source =
+		model?.editPromptVariant === "compact"
+			? (editDescriptionCompact(mode) ?? editDescription(mode))
+			: editDescription(mode);
+	return prompt.render(source);
 }
 
+/** Builds the LSP writethrough from the current `lsp.*` settings; called per write so changes apply immediately. */
 function createEditWritethrough(session: ToolSession): WritethroughCallback {
-	const enableLsp = session.enableLsp ?? true;
-	const enableDiagnostics = enableLsp && session.settings.get("lsp.diagnosticsOnEdit");
-	const enableFormat = enableLsp && session.settings.get("lsp.formatOnWrite");
-	const dedup = enableDiagnostics && session.settings.get("lsp.diagnosticsDeduplicate");
+	const enableLsp = (session.enableLsp ?? true) && cfgLspEnabled.get(session.settings);
+	const enableDiagnostics = enableLsp && cfgLspDiagnosticsOnEdit.get(session.settings);
+	const enableFormat = enableLsp && cfgLspFormatOnWrite.get(session.settings);
+	const deduplicate = enableDiagnostics && cfgLspDiagnosticsDeduplicate.get(session.settings);
 	return enableLsp
 		? createLspWritethrough(session.cwd, {
 				enableFormat,
 				enableDiagnostics,
-				transformDiagnostics: dedup
-					? (path, result) => getDiagnosticsLedger(session).reduce(path, result)
+				transformDiagnostics: deduplicate
+					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
+				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
+				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
 }
 
-/** Run apply_patch file operations and aggregate their multi-file result. */
-async function executeApplyPatchPerFile(
-	fileEntries: {
-		path: string;
-		run: (batchRequest: LspBatchRequest | undefined) => Promise<AgentToolResult<EditToolDetails>>;
-	}[],
-	outerBatchRequest: LspBatchRequest | undefined,
-	cwd: string,
-	signal: AbortSignal | undefined,
-	onUpdate?: (partialResult: AgentToolResult<EditToolDetails, TInput>) => void,
-): Promise<AgentToolResult<EditToolDetails, TInput>> {
-	if (fileEntries.length === 1) {
-		// Single file — just run directly, no wrapping
-		return fileEntries[0].run(outerBatchRequest);
+function operationFromNative(op: string): Operation | undefined {
+	return op === "create" || op === "delete" || op === "update" ? op : undefined;
+}
+
+/**
+ * Narrowest per-line cap, in UTF-8 bytes, at which any tool may have cut a line it displayed: grep's
+ * fixed byte cap or read's `tools.outputMaxColumns` (UTF-16 units, which never exceed UTF-8 bytes).
+ */
+function displayMaxColumns(settings: ToolSession["settings"]): number {
+	const readMaxColumns = resolveOutputMaxColumns(settings);
+	return readMaxColumns > 0 ? Math.min(readMaxColumns, DEFAULT_MAX_COLUMN) : DEFAULT_MAX_COLUMN;
+}
+
+function parseDiagnostics(json: string | undefined): FileDiagnosticsResult | undefined {
+	if (!json) return undefined;
+	try {
+		return JSON.parse(json) as FileDiagnosticsResult;
+	} catch {
+		return undefined;
 	}
+}
 
-	const perFileResults: EditToolPerFileResult[] = [];
-	const contentTexts: string[] = [];
-	let hasError = false;
-
-	for (let i = 0; i < fileEntries.length; i++) {
-		const { path, run } = fileEntries[i];
-		const isLast = i === fileEntries.length - 1;
-		// Per-file writes join the outer LSP write batch; only the last entry
-		// flushes it, so cross-file writes coalesce into a single
-		// format+diagnostics pass. The failure path below flushes explicitly
-		// when the loop stops early.
-		const batchRequest: LspBatchRequest | undefined = outerBatchRequest
-			? { id: outerBatchRequest.id, flush: isLast && outerBatchRequest.flush }
-			: undefined;
-
-		try {
-			const result = await run(batchRequest);
-			const details = result.details;
-			perFileResults.push({
-				path: details?.path ?? path,
-				diff: details?.diff ?? "",
-				firstChangedLine: details?.firstChangedLine,
-				diagnostics: details?.diagnostics,
-				op: details?.op,
-				move: details?.move,
-				sourcePath: details?.sourcePath,
-				meta: details?.meta,
-				oldText: details?.oldText,
-				newText: details?.newText,
-				snapshotsPruned: details?.snapshotsPruned,
-			});
-			const text = result.content?.find(c => c.type === "text")?.text ?? "";
-			if (text) contentTexts.push(text);
-		} catch (err) {
-			const errorText = err instanceof Error ? err.message : String(err);
-			const displayErrorText = err instanceof HashlineMismatchError ? err.displayMessage : undefined;
-			perFileResults.push({ path, diff: "", isError: true, errorText, displayErrorText });
-			contentTexts.push(`Error editing ${path}: ${errorText}`);
-			hasError = true;
-			// Later entries were authored assuming this file's post-state; a
-			// partial cascade after failure typically compounds damage. Stop
-			// here, report applied vs. skipped, and let the caller re-issue
-			// only the failed and unapplied files. Matches
-			// `executeSinglePathEntries` semantics.
-			if (i > 0) {
-				const appliedPaths = fileEntries
-					.slice(0, i)
-					.map(e => e.path)
-					.join(", ");
-				contentTexts.push(`Files already applied: ${appliedPaths}.`);
-			}
-			if (i + 1 < fileEntries.length) {
-				const skippedPaths = fileEntries
-					.slice(i + 1)
-					.map(e => e.path)
-					.join(", ");
-				contentTexts.push(
-					`Files NOT applied: ${skippedPaths}; re-read the affected files and re-issue only the failed and unapplied files.`,
-				);
-			}
-			// Stopping early skips the last-entry flush above; finalize the
-			// already-written files so an intervening failure cannot leave them
-			// sitting in an unfinalized LSP write batch (mirrors the delete-path
-			// flush in executePatchSingle).
-			if (outerBatchRequest?.flush) {
-				await flushLspWritethroughBatch(outerBatchRequest.id, cwd, signal);
-			}
-			break;
-		}
-
-		// Emit partial result after each file so UI shows progressive completion
-		if (!isLast && onUpdate) {
-			onUpdate({
-				content: [{ type: "text", text: contentTexts.join("\n") }],
-				details: {
-					diff: perFileResults
-						.map(r => r.diff)
-						.filter(Boolean)
-						.join("\n"),
-					firstChangedLine: perFileResults.find(r => r.firstChangedLine)?.firstChangedLine,
-					perFileResults: [...perFileResults],
-				},
-			});
-		}
+function mergeDiagnosticsWithWarnings(
+	diagnostics: FileDiagnosticsResult | undefined,
+	warnings: readonly string[],
+): FileDiagnosticsResult | undefined {
+	if (warnings.length === 0) return diagnostics;
+	const warningMessages = warnings.map(warning => `patch: ${warning}`);
+	if (!diagnostics) {
+		return {
+			server: "patch",
+			messages: warningMessages,
+			summary: `Patch warnings: ${warnings.length}`,
+			errored: false,
+		};
 	}
-
 	return {
-		content: [{ type: "text", text: contentTexts.join("\n") }],
-		details: pruneOversizedEditSnapshots({
-			diff: perFileResults
-				.map(r => r.diff)
-				.filter(Boolean)
-				.join("\n"),
-			firstChangedLine: perFileResults.find(r => r.firstChangedLine)?.firstChangedLine,
-			perFileResults,
-		}),
-		// Any per-file failure marks the aggregate result as an error so the
-		// agent loop and renderer take the error branch instead of treating
-		// a mixed partial application as a successful edit.
-		...(hasError ? { isError: true } : {}),
+		...diagnostics,
+		messages: [...warningMessages, ...diagnostics.messages],
+		summary: `${diagnostics.summary}; Patch warnings: ${warnings.length}`,
 	};
 }
 
-async function executeSinglePathEntries(
-	path: string,
-	runs: ((batchRequest: LspBatchRequest | undefined) => Promise<AgentToolResult<EditToolDetails>>)[],
-	outerBatchRequest: LspBatchRequest | undefined,
-	onUpdate: ((partialResult: AgentToolResult<EditToolDetails, TInput>) => void) | undefined,
-	cwd: string,
-	signal: AbortSignal | undefined,
-): Promise<AgentToolResult<EditToolDetails, TInput>> {
-	if (runs.length === 1) {
-		return runs[0](outerBatchRequest);
+function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
+	let diagnostics = parseDiagnostics(file.diagnosticsJson);
+	if (mode === "patch" || mode === "apply_patch") {
+		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
 	}
-
-	const contentTexts: string[] = [];
-	const diffTexts: string[] = [];
-	let firstChangedLine: number | undefined;
-	let hasError = false;
-	let metadataPath: string | undefined;
-	let hasFirstOldText = false;
-	let firstOldText: string | undefined;
-	let hasLastNewText = false;
-	let lastNewText: string | undefined;
-	// Any pruned child invalidates the aggregate snapshot: combining a kept
-	// first-entry oldText with a pruned next entry's newText (or vice-versa)
-	// would describe a transition the file never made. Suppress aggregate
-	// snapshots and stamp the marker so ACP/downstream can degrade cleanly.
-	let snapshotsPruned = false;
-
-	for (let i = 0; i < runs.length; i++) {
-		const isLast = i === runs.length - 1;
-		const batchRequest: LspBatchRequest | undefined = outerBatchRequest
-			? { id: outerBatchRequest.id, flush: isLast && outerBatchRequest.flush }
-			: undefined;
-
-		try {
-			const result = await runs[i](batchRequest);
-			const details = result.details;
-			if (details?.diff) diffTexts.push(details.diff);
-			firstChangedLine ??= details?.firstChangedLine;
-			if (details?.path) {
-				metadataPath ??= details.path;
-			}
-			if (details && "oldText" in details && !hasFirstOldText) {
-				firstOldText = details.oldText;
-				hasFirstOldText = true;
-			}
-			if (details && "newText" in details) {
-				lastNewText = details.newText;
-				hasLastNewText = true;
-			}
-			if (details?.snapshotsPruned) snapshotsPruned = true;
-			const text = result.content?.find(c => c.type === "text")?.text ?? "";
-			if (text) contentTexts.push(text);
-		} catch (err) {
-			const errorText = err instanceof Error ? err.message : String(err);
-			contentTexts.push(`Error editing ${path} (entry ${i + 1} of ${runs.length}): ${errorText}`);
-			if (i > 0) {
-				contentTexts.push(i === 1 ? `Entry 1 was already applied.` : `Entries 1-${i} were already applied.`);
-			}
-			if (i + 1 < runs.length) {
-				contentTexts.push(
-					(i + 2 === runs.length
-						? `Entry ${runs.length} was NOT applied`
-						: `Entries ${i + 2}-${runs.length} were NOT applied`) +
-						`; re-read the file and re-issue only the failed and unapplied entries.`,
-				);
-			}
-			hasError = true;
-			// Stop at the first failure: later entries were authored against
-			// line numbers/content that assumed this entry succeeded, and
-			// applying them after a failure compounds the damage.
-			if (outerBatchRequest?.flush) {
-				await flushLspWritethroughBatch(outerBatchRequest.id, cwd, signal);
-			}
-			break;
-		}
-
-		if (!isLast && onUpdate) {
-			onUpdate({
-				content: [{ type: "text", text: contentTexts.join("\n") }],
-				details: {
-					diff: diffTexts.join("\n"),
-					firstChangedLine,
-				},
-				...(hasError ? { isError: true } : {}),
-			});
-		}
-	}
-
+	const resultPath = file.moveTo ?? file.path;
 	return {
-		content: [{ type: "text", text: contentTexts.join("\n") }],
-		details: pruneOversizedEditSnapshots({
-			diff: diffTexts.join("\n"),
-			firstChangedLine,
-			path: metadataPath ?? path,
-			...(snapshotsPruned
-				? { snapshotsPruned: true as const }
-				: {
-						...(hasFirstOldText ? { oldText: firstOldText } : {}),
-						...(hasLastNewText ? { newText: lastNewText } : {}),
-					}),
-		}),
-		// Any per-entry failure marks the aggregate result as an error so the
-		// renderer takes the error branch instead of falling through to the
-		// streaming-edit preview (which displays the *proposed* diff and looks
-		// indistinguishable from success).
-		...(hasError ? { isError: true } : {}),
+		path: resultPath,
+		checkoutNotice,
+		diff: file.diff,
+		firstChangedLine: file.firstChangedLine,
+		diagnostics,
+		op: operationFromNative(file.op),
+		move: file.moveTo,
+		sourcePath: file.moveTo ? file.path : undefined,
+		oldText: file.oldText,
+		newText: file.newText,
+		snapshotsPruned: file.snapshotsPruned || undefined,
+		meta: outputMeta()
+			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
+			.get(),
 	};
 }
 
-function extractApprovalPath(args: unknown): string {
-	const record = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
-	const input = typeof record.input === "string" ? record.input : undefined;
-	if (input) {
-		const hashlineMatch = /^\[([^#\r\n]+)(?:#[0-9a-fA-F]{4})?\]/m.exec(input);
-		if (hashlineMatch?.[1]) return hashlineMatch[1];
+function mutationKey(sourcePath: string, moveTo?: string): string {
+	return `${sourcePath}\0${moveTo ?? ""}`;
+}
 
-		const applyPatchMatch = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/m.exec(input);
-		if (applyPatchMatch?.[1]) return applyPatchMatch[1].trim();
+function aggregateDetails(
+	files: readonly EditFileOutcome[],
+	mode: EditMode,
+	checkoutNotices: ReadonlyMap<string, string>,
+): EditToolDetails | undefined {
+	if (files.length === 0) return undefined;
+	const perFileResults = files.map(file =>
+		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+	);
+	if (perFileResults.length === 1) {
+		const [file] = perFileResults;
+		return {
+			diff: file.diff,
+			firstChangedLine: file.firstChangedLine,
+			diagnostics: file.diagnostics,
+			op: file.op,
+			move: file.move,
+			sourcePath: file.sourcePath,
+			path: file.path,
+			checkoutNotice: file.checkoutNotice,
+			oldText: file.oldText,
+			newText: file.newText,
+			snapshotsPruned: file.snapshotsPruned,
+			meta: file.meta,
+		};
 	}
-
-	const targetPath = record.path;
-	return typeof targetPath === "string" && targetPath.length > 0 ? targetPath : "(unknown)";
+	return {
+		diff: perFileResults
+			.map(file => file.diff)
+			.filter(Boolean)
+			.join("\n"),
+		firstChangedLine: perFileResults.find(file => file.firstChangedLine !== undefined)?.firstChangedLine,
+		perFileResults: capPerFileSnapshots(perFileResults),
+	};
 }
 
-export class EditTool implements AgentTool<TInput> {
-	readonly approval = (args: unknown) => {
-		const targetPath = extractApprovalPath(args);
-		return targetPath !== "(unknown)" && isInternalUrlPath(targetPath) ? "read" : "write";
-	};
-	readonly formatApprovalDetails = (args: unknown): string[] => [
-		`File: ${truncateForPrompt(extractApprovalPath(args))}`,
-	];
+/**
+ * Combined `oldText` + `newText` character budget shared across a multi-file
+ * result. The engine already prunes each file on its own; this keeps a
+ * many-small-files batch from accumulating unbounded snapshot bytes in the
+ * session JSONL (#3787). Early entries keep their diff visualization; later
+ * ones degrade to text-only.
+ */
+const MAX_EDIT_SNAPSHOT_TEXT_CHARS = 32_768;
+
+function capPerFileSnapshots(entries: EditToolPerFileResult[]): EditToolPerFileResult[] {
+	let remaining = MAX_EDIT_SNAPSHOT_TEXT_CHARS;
+	return entries.map(entry => {
+		const kept = (entry.oldText?.length ?? 0) + (entry.newText?.length ?? 0);
+		if (kept === 0) return entry;
+		if (kept <= remaining) {
+			remaining -= kept;
+			return entry;
+		}
+		const { oldText: _old, newText: _new, ...rest } = entry;
+		return { ...rest, snapshotsPruned: true };
+	});
+}
+
+async function mkdirAllowingFallback(directory: string): Promise<void> {
+	try {
+		await fs.mkdir(directory, { recursive: true });
+	} catch (error) {
+		if (!hasFileWriteFallback() || !isPermissionDeniedError(error)) throw error;
+	}
+}
+
+/**
+ * Permission bits a move carries to its destination, or undefined where they cannot be read:
+ * Windows has no POSIX mode, and a source the process may not stat is moved by the
+ * privileged fallback writer, which keeps the destination's own mode.
+ */
+async function movedFileMode(filePath: string): Promise<number | undefined> {
+	if (process.platform === "win32") return undefined;
+	try {
+		return (await fs.stat(filePath)).mode & 0o7777;
+	} catch (error) {
+		if (isPermissionDeniedError(error)) return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Give a moved file its source's mode. The content is already at the destination, possibly
+ * written by a privileged fallback writer, so a destination that denies mode changes keeps
+ * its own mode instead of failing the move halfway with both files left behind.
+ */
+async function chmodMovedFile(filePath: string, mode: number): Promise<void> {
+	try {
+		await fs.chmod(filePath, mode);
+	} catch (error) {
+		if (!isPermissionDeniedError(error)) throw error;
+	}
+}
+
+/** Memoized native inspection, tagged onto the streamed args object it describes. */
+const kInspection = Symbol("edit.inspection");
+
+interface InspectedArgs {
+	[kInspection]?: { mode: EditMode; inspection: EditInspection };
+}
+
+/** A native edit session paired with the router context its URL targets resolve with. */
+interface OpenEditSession {
+	native: EditSession;
+	resolveContext: ResolveContext;
+	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
+	argsJson: () => string;
+	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
+	finalArgsJson?: string;
+	/** Bumped whenever {@link argsJson} would return something new; keys {@link argsView}. */
+	argsVersion: number;
+	/** {@link argsJson} inspected and parsed once per {@link argsVersion} (`#callArgs`). */
+	argsView?: CallArgsView;
+	/** Set once the call runs (after approval): URL targets resolve from then on, never before. */
+	applying: boolean;
+	/** Remote mirrors this call fetched, by mirror path: the canonical URL and the checksum its write must match. */
+	fetched: Map<string, { url: string; checksum: string }>;
+	/** Remote URLs whose previews were deferred: no mirror existed before the call ran. */
+	deferred: Set<string>;
+}
+
+/** One version of an edit call's arguments, inspected and parsed. */
+interface CallArgsView {
+	version: number;
+	inspection: EditInspection;
+	args: Record<string, unknown> | undefined;
+}
+
+/** An edit call's state that URL resolution and writes consult. */
+type EditCall = Omit<OpenEditSession, "native">;
+
+/**
+ * Longest wait for a throwaway preview pass (`#previewOnce`). It only reads local
+ * files, so this bounds a pass that never reports rather than a slow one.
+ */
+const PREVIEW_PASS_TIMEOUT_MS = 5_000;
+
+/** The refusal that stands in for a remote file's deferred preview; `#settlePreview` turns it into a placeholder. */
+function deferredPreview(url: string): string {
+	return `Preview deferred: ${url} is fetched from the remote host when the edit runs`;
+}
+
+/** What a deferred remote file's preview entry says instead of a diff. */
+const DEFERRED_PREVIEW_NOTICE = "Preview deferred: fetched when the edit runs";
+
+/** A preview entry as emitted: the engine's, or a deferred remote file's notice. */
+type SettledPreviewFile = EditFilePreview | PerFileDiffPreview;
+
+/** A preview batch as emitted, deferred remote files shown as notices. */
+interface SettledPreviewBatch extends Omit<EditPreviewBatch, "files"> {
+	files: SettledPreviewFile[];
+}
+
+/**
+ * The preview entry shown for a deferred remote file. It carries a `notice`, not an
+ * `error`: renderers show it muted and `edit.streamingAbort` never counts it as failed.
+ */
+function deferredPlaceholder(path: string): PerFileDiffPreview {
+	return { path, notice: DEFERRED_PREVIEW_NOTICE };
+}
+
+/** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
+function namesUrl(authored: string, url: string): boolean {
+	const normalized = InternalUrlRouter.instance().normalize(
+		unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, ""),
+	);
+	const authority = (value: string) => value.indexOf("://") + 3;
+	return (
+		normalized.slice(0, authority(normalized)).toLowerCase() === url.slice(0, authority(url)).toLowerCase() &&
+		normalized.slice(authority(normalized)) === url.slice(authority(url))
+	);
+}
+
+/** Tool arguments as an object, or `undefined` while their JSON is still incomplete. */
+function parsePartialArgs(argsJson: string): Record<string, unknown> | undefined {
+	try {
+		const args: unknown = JSON.parse(argsJson);
+		return args !== null && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+// TODO(native): `PATCH_FILE_HEADER`, `patchFileHeaders` and `stripPatchSections` duplicate
+// the native `*** Begin Patch` parser. `editInspect` already reports deletes and moves as
+// `EditFileOpIntent` (crates/natives/src/edit.rs); once a Rust change reports `create` there
+// too, read creates from `inspection.fileOps` and drop this TS copy.
+const PATCH_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
+
+/** The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). */
+function patchFileHeaders(input: string): Array<{ kind: string; path: string }> {
+	if (getPatchInputMode(input) !== "apply_patch") return [];
+	const headers: Array<{ kind: string; path: string }> = [];
+	for (const line of input.split("\n")) {
+		const match = PATCH_FILE_HEADER.exec(line.replace(/\r$/, ""));
+		if (match) headers.push({ kind: match[1], path: match[2] });
+	}
+	return headers;
+}
+
+/** `input` without the file sections whose header path `drop` selects. */
+function stripPatchSections(input: string, drop: (path: string) => boolean): string {
+	const kept: string[] = [];
+	let skipping = false;
+	for (const line of input.split("\n")) {
+		const bare = line.replace(/\r$/, "");
+		const header = PATCH_FILE_HEADER.exec(bare);
+		if (header) skipping = drop(header[2]);
+		else if (bare.startsWith("*** End Patch")) skipping = false;
+		if (!skipping) kept.push(line);
+	}
+	return kept.join("\n");
+}
+
+/** Model-facing refusal of an edit operation other than an in-place update on a remote text URL. */
+function updateOnlyRefusal(scheme: string, operation: string, url: string): string {
+	if (operation === "create") {
+		return `${url} does not exist, and ${scheme}:// files can only be updated in place, so edit cannot create it; use \`write\` to create it.`;
+	}
+	return `${scheme}:// files can only be updated in place, so edit cannot ${operation} ${url}; use \`bash\` with a remote command to ${operation} it.`;
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+	// Zero-copy Buffer view: `equals` is a native memcmp.
+	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
+}
+
+export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
-	readonly #allowFuzzy: boolean;
-	readonly #fuzzyThreshold: number;
-	readonly #writethrough: WritethroughCallback;
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
+	readonly #sessions = new Map<string, OpenEditSession>();
 
-	/**
-	 * `mode` pins the edit variant for this instance, for callers whose protocol
-	 * fixes the shape of an edit. The Cursor `pi_edit` frame carries
-	 * `old_string`/`new_string` args, which only `replace` accepts — under the
-	 * default `hashline` mode those args do not match the schema at all. Left
-	 * unset, the env/settings resolution applies as before.
-	 */
 	constructor(
 		private readonly session: ToolSession,
 		mode?: EditMode,
 	) {
-		const {
-			PI_EDIT_FUZZY: editFuzzy = "auto",
-			PI_EDIT_FUZZY_THRESHOLD: editFuzzyThreshold = "auto",
-			PI_EDIT_VARIANT: envEditVariant = "auto",
-		} = Bun.env;
-
-		this.#editMode = mode ?? resolveConfiguredEditMode(envEditVariant);
-		this.#allowFuzzy = resolveAllowFuzzy(session, editFuzzy);
-		this.#fuzzyThreshold = resolveFuzzyThreshold(session, editFuzzyThreshold);
-		const deduplicateDiagnostics =
-			(session.enableLsp ?? true) &&
-			session.settings.get("lsp.diagnosticsOnEdit") &&
-			session.settings.get("lsp.diagnosticsDeduplicate");
-		this.#deferredDiagnostics = new DeferredDiagnostics(session, deduplicateDiagnostics);
-		this.#writethrough = createEditWritethrough(session);
+		this.#editMode = mode;
+		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
+		// else, and an open native session roots the resolver that captures this tool and its session.
+		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
+		// the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+		});
 	}
 
 	get mode(): EditMode {
-		if (this.#editMode) return this.#editMode;
-		return resolveEditMode(this.session);
+		return this.#editMode ?? resolveEditToolMode(this.session);
+	}
+
+	/**
+	 * `edit.mode: magic`: calls carry described changes, which {@link runMagicEdit} turns
+	 * into one `replace` batch per file before anything reaches the native engine.
+	 */
+	get #magic(): boolean {
+		return this.#editMode === undefined && resolveEditMode(this.session) === "magic";
 	}
 
 	get description(): string {
-		return this.#getModeDefinition().description(this.session);
+		if (this.#magic) return prompt.render(magicEditDescription);
+		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
 	}
 
 	get parameters(): TInput {
-		return this.#getModeDefinition().parameters;
+		if (this.#magic) return magicEditSchema;
+		switch (this.mode) {
+			case "replace":
+				return replaceEditSchema;
+			case "patch":
+				return patchEditSchema;
+			case "apply_patch":
+				return applyPatchSchema;
+			case "hashline":
+				return hashlineEditParamsSchema;
+			case "sloppy":
+				return sloppyEditSchema;
+		}
 	}
 
 	get examples(): readonly ToolExample[] | undefined {
-		return this.#getModeDefinition().examples;
-	}
-
-	/**
-	 * When in `apply_patch` mode, expose the Codex Lark grammar so providers
-	 * that support OpenAI-style custom tools can emit a grammar-constrained
-	 * variant. Providers that don't support custom tools ignore this field
-	 * and fall back to emitting a JSON function tool from `parameters`.
-	 */
-	get customFormat(): { syntax: "lark"; definition: string } | undefined {
-		if (this.mode === "apply_patch") return { syntax: "lark", definition: applyPatchGrammar };
-		if (this.mode === "hashline") return { syntax: "lark", definition: hashlineGrammar };
+		if (this.mode === "patch") return PATCH_EXAMPLES;
+		if (this.mode === "apply_patch") return APPLY_PATCH_EXAMPLES;
 		return undefined;
 	}
 
-	/**
-	 * Wire-level tool name used when the custom-tool variant is active. GPT-5+
-	 * is trained on the literal name `apply_patch`; internally this is just a
-	 * mode of the `edit` tool. The agent-loop dispatcher matches both the
-	 * internal `name` and `customWireName`, so returned calls route correctly.
-	 */
+	get customFormat(): { syntax: "lark"; definition: string } | undefined {
+		if (this.#magic) return MAGIC_EDIT_GRAMMAR;
+		const definition = editGrammar(this.mode);
+		return definition === null ? undefined : { syntax: "lark", definition };
+	}
+
 	get customWireName(): string | undefined {
-		if (this.mode !== "apply_patch") return undefined;
-		return "apply_patch";
+		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
+	readonly effect = "write";
+
 	/**
-	 * Normalize streamed args into the source text this edit introduces, so
-	 * stream matchers (TTSR rules) run against real file content instead of the
-	 * mode-specific patch grammar.
+	 * Strictest write decision ({@link strictestApproval}) over every path the payload writes:
+	 * section targets plus move/rename destinations. "write" while no target is known.
 	 */
+	readonly approval = (args: unknown): ToolApprovalDecision => {
+		const targets = this.#writtenTargets(args);
+		if (targets.length === 0) return "write";
+		const router = InternalUrlRouter.instance();
+		return strictestApproval(targets.map(target => router.writeTier(target, undefined, this.session)));
+	};
+
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const { paths, fileOps } = this.#inspect(args);
+		const lines = paths.map(target => `File: ${truncateForPrompt(target)}`);
+		for (const op of fileOps) {
+			if (op.kind === "move" && op.to !== undefined) {
+				lines.push(`Move: ${truncateForPrompt(op.path)} → ${truncateForPrompt(op.to)}`);
+			}
+		}
+		return lines.length === 0 ? ["File: (unknown)"] : lines;
+	};
+
+	/**
+	 * `always-ask-cached` keys: every file the payload writes — section targets
+	 * plus move/rename destinations, mirroring {@link approval}.
+	 */
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const keys: string[] = [];
+		for (const target of this.#writtenTargets(args)) {
+			const key = approvalTargetKey(this.session.cwd, target);
+			if (key !== undefined) keys.push(key);
+		}
+		return keys.length > 0 ? keys : undefined;
+	};
+
+	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
+	touchedFiles(args: unknown): readonly string[] | undefined {
+		return this.approvalCacheTargets(args);
+	}
+
+	/** Every path the payload writes: section targets plus move/rename destinations. */
+	#writtenTargets(args: unknown): string[] {
+		const { paths, fileOps } = this.#inspect(args);
+		const targets = [...paths];
+		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		return targets;
+	}
+
 	matcherDigest(args: unknown): string | undefined {
-		return EDIT_MODE_STRATEGIES[this.mode].matcherDigest(args);
+		const digest = this.#inspect(args)
+			.entries.map(entry => entry.digest)
+			.filter(Boolean)
+			.join("\n");
+		return digest || undefined;
 	}
 
-	/**
-	 * Project the streamed args onto their target file paths so path-scoped
-	 * stream matchers (e.g. TTSR `tool:edit(*.ts)` globs) match hashline and
-	 * apply_patch edits even though the path lives in the wire payload (a
-	 * section header / envelope marker) rather than a top-level argument.
-	 */
 	matcherPaths(args: unknown): readonly string[] | undefined {
-		return EDIT_MODE_STRATEGIES[this.mode].matcherPaths(args);
+		const inspection = this.#inspect(args);
+		const paths = inspection.entries.length > 0 ? inspection.entries.map(entry => entry.path) : inspection.paths;
+		return paths.length > 0 ? paths : undefined;
 	}
 
-	/**
-	 * Per-file projection of the streamed args, splitting multi-section
-	 * hashline / multi-hunk apply_patch payloads into one (path, digest) entry
-	 * per touched file. Path-scoped stream matchers (TTSR) then evaluate each
-	 * file in isolation, so a `tool:edit(*.ts)` rule never fires on text that
-	 * actually belongs to a sibling Markdown hunk.
-	 */
 	matcherEntries(args: unknown): readonly { path: string; digest: string }[] | undefined {
-		return EDIT_MODE_STRATEGIES[this.mode].matcherEntries(args);
+		const entries = this.#inspect(args).entries;
+		return entries.length > 0 ? entries : undefined;
+	}
+
+	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
+		this.#sessions.get(init.toolCallId)?.native.close();
+		const rawInput = init.customWireName !== undefined;
+		let settled: Promise<void> = Promise.resolve();
+		const startPreview = (raw: boolean): OpenEditSession => {
+			const call = this.#openSession(raw, undefined, (error, batch) => {
+				if (error) {
+					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
+					return;
+				}
+				// Settle batches in order. A failed deferral still emits placeholders so approval never waits on it.
+				settled = settled
+					.then(async () => {
+						if (call !== open) return;
+						let settledBatch: SettledPreviewBatch;
+						try {
+							settledBatch = await this.#settlePreview(batch, call);
+						} catch (settleError) {
+							logger.debug("Edit preview settling failed", { error: String(settleError) });
+							settledBatch = { ...batch, files: this.#markDeferred(batch.files, call) };
+						}
+						if (call === open) init.emit(settledBatch);
+					})
+					.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
+			});
+			return call;
+		};
+		let open = startPreview(rawInput);
+		let streamed = "";
+		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
+		this.#sessions.delete(init.toolCallId);
+		this.#sessions.set(init.toolCallId, open);
+		while (this.#sessions.size > 32) {
+			const oldestId = this.#sessions.keys().next().value;
+			if (oldestId === undefined) break;
+			this.#sessions.get(oldestId)?.native.close();
+			this.#sessions.delete(oldestId);
+		}
+		return {
+			push: delta => {
+				streamed += delta;
+				open.argsVersion++;
+				open.native.push(delta);
+			},
+			end: args => {
+				if (this.#sessions.get(init.toolCallId) !== open) return;
+				const json = JSON.stringify(args);
+				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (!matches) {
+					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
+					if (rawInput) {
+						open.native.close();
+						open = startPreview(false);
+						this.#sessions.set(init.toolCallId, open);
+					}
+					open.native.setArgsJson(json);
+				}
+				open.finalArgsJson = json;
+				open.argsJson = () => json;
+				open.argsVersion++;
+				open.native.finish();
+			},
+			cancel: () => {
+				open.native.close();
+				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
+			},
+		};
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: EditParams,
 		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
+		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		const modeDefinition = this.#getModeDefinition();
-		return modeDefinition.execute(this, params, signal, getLspBatchRequest(context?.toolCall), onUpdate);
+		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
+		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
+		// flush covers their files.
+		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
+		if (earlier) await earlier;
+		if (this.#magic && "input" in params) {
+			return runMagicEdit({
+				session: this.session,
+				input: params.input,
+				signal,
+				apply: (path, edits, rawSnapshot) =>
+					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
+			});
+		}
+		return this.#execute(toolCallId, params, signal, context);
 	}
 
-	#getModeDefinition(): EditModeDefinition {
+	async #execute(
+		toolCallId: string,
+		params: EditParams,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+		rawSnapshot?: string,
+	): Promise<AgentToolResult<EditToolDetails, TInput>> {
+		let open = this.#sessions.get(toolCallId);
+		const argsJson = JSON.stringify(params);
+		if (open && open.finalArgsJson !== argsJson) {
+			open.native.close();
+			this.#sessions.delete(toolCallId);
+			open = undefined;
+		}
+		if (open) {
+			// The streamed session was opened before any signal existed; URL targets
+			// resolved during apply honor this call's abort.
+			open.resolveContext.signal = signal;
+		} else {
+			// No deltas were streamed (non-streaming provider, inline recovery,
+			// Cursor batch frames), or a pre-execution hook revised the arguments:
+			// the parsed args are the whole effective payload.
+			open = this.#openSession(false, signal);
+			open.native.setArgsJson(argsJson);
+			open.native.finish();
+		}
+		open.argsJson = () => argsJson;
+		open.argsVersion++;
+		open.applying = true;
+		const current = open;
+		const editSession = open.native;
+		const batch = getLspBatchRequest(context?.toolCall);
+		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
+		const checkoutNotices = new Map<string, string>();
+		let outcome;
+		try {
+			outcome = await editSession.apply(
+				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
+				async (_error, request) => {
+					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
+						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
+							path: request.path,
+						});
+					}
+					const response = await this.#write(request, current, signal);
+					const notice = resolveCheckoutNotice?.({
+						path: request.path,
+						moveTo: request.moveTo,
+						followSymlinks: request.op !== "delete",
+					});
+					if (notice !== undefined) {
+						checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
+					}
+					return response;
+				},
+			);
+			if (outcome.isError && batch?.flush) {
+				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+			}
+		} catch (error) {
+			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+			throw error;
+		} finally {
+			editSession.close();
+			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
+		}
+
+		if (outcome.isError) {
+			return {
+				content: [{ type: "text", text: outcome.text }],
+				details: { diff: "", errorKind: outcome.errorKind },
+				isError: true,
+			};
+		}
+
+		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		const result: AgentToolResult<EditToolDetails, TInput> = {
+			content: [{ type: "text", text: outcome.text }],
+			...(details ? { details } : {}),
+		};
+		const record = createEditBlackboxRecorder(this.session, this.mode, params);
+		const notes: string[] = [];
+		if (details?.checkoutNotice) notes.push(details.checkoutNotice);
+		for (const file of details?.perFileResults ?? []) {
+			if (file.checkoutNotice) {
+				const label = file.sourcePath
+					? `${path.relative(this.session.cwd, file.sourcePath)} → ${path.relative(this.session.cwd, file.path)}`
+					: path.relative(this.session.cwd, file.path);
+				notes.push(`${file.checkoutNotice} — ${label}`);
+			}
+		}
+		for (const file of outcome.files) {
+			if (!file.parseRegressed || file.oldText === undefined || file.newText === undefined) continue;
+			const snapshot: AppliedEditSnapshot = {
+				path: file.moveTo ?? file.path,
+				prev: file.oldText,
+				next: file.newText,
+			};
+			try {
+				await record?.(snapshot);
+			} catch {
+				// Blackbox recording is diagnostic only.
+			}
+			const display = path.relative(this.session.cwd, snapshot.path) || snapshot.path;
+			let repaired: EditAutoRepairOutcome | undefined;
+			try {
+				repaired = await attemptEditAutoRepair({
+					session: this.session,
+					snapshot,
+					writethrough: createEditWritethrough(this.session),
+					signal,
+				});
+				if (repaired) getEditStore(this.session).invalidate(snapshot.path);
+			} catch (error) {
+				logger.warn("Edit auto-repair failed", {
+					path: snapshot.path,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			if (repaired?.status === "repaired") {
+				notes.push(
+					`Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`,
+				);
+			} else if (repaired?.status === "skipped") {
+				const detail =
+					repaired.reason === "removed"
+						? "was removed from disk"
+						: repaired.reason === "changed"
+							? "changed on disk"
+							: "could not be read from disk";
+				notes.push(
+					`Note: ${display} stopped parsing after this edit, but the file ${detail} while automatic syntax repair ran; the repair was skipped. Re-read the file before making further edits.`,
+				);
+			} else {
+				notes.push(
+					`Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
+				);
+			}
+		}
+		if (notes.length > 0) result.content.push({ type: "text", text: notes.join("\n\n") });
+		return result;
+	}
+
+	/**
+	 * TTSR asks `matcherPaths` and `matcherEntries` (and approval asks again)
+	 * for the same streamed args object on every delta, and the native inspect
+	 * re-parses the whole payload each time; the result is tagged onto the args
+	 * so repeat lookups for one object pay once.
+	 */
+	#inspect(args: unknown): EditInspection {
+		if (this.#magic) {
+			// The payload names its files itself; the native inspectors do not know its syntax.
+			const input = (args as { input?: unknown } | null | undefined)?.input;
+			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
+		}
+		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
+		const cached = tagged?.[kInspection];
+		if (cached?.mode === this.mode) return cached.inspection;
+		let inspection: EditInspection;
+		try {
+			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+		} catch {
+			inspection = { paths: [], entries: [], fileOps: [] };
+		}
+		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
+		if (tagged) {
+			Object.defineProperty(tagged, kInspection, {
+				value: { mode: this.mode, inspection },
+				configurable: true,
+				writable: true,
+			});
+		}
+		return inspection;
+	}
+
+	/**
+	 * Open a native session whose internal-URL targets resolve through the router
+	 * with one {@link ResolveContext} built for the session's lifetime.
+	 */
+	#openSession(
+		rawInput: boolean,
+		signal?: AbortSignal,
+		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
+	): OpenEditSession {
+		const resolveContext = sessionResolveContext(this.session, { signal });
+		const call: EditCall = {
+			resolveContext,
+			argsJson: () => "{}",
+			argsVersion: 0,
+			applying: false,
+			fetched: new Map(),
+			deferred: new Set(),
+		};
+		const native = new EditSession(
+			getEditStore(this.session),
+			this.#policy(rawInput, resolveContext),
+			onPreview,
+			(_error, url) => this.#resolveUrl(url, call),
+		);
+		return Object.assign(call, { native });
+	}
+
+	#policy(rawInput: boolean, context: ResolveContext): EditPolicy {
+		const router = InternalUrlRouter.instance();
+		const specs = router.specs();
+		const urlAliasSchemes: string[] = [];
+		for (const [scheme, spec] of specs) if (spec.singleSlashAlias) urlAliasSchemes.push(scheme);
 		return {
-			patch: {
-				description: () => prompt.render(patchDescription),
-				parameters: patchEditSchema,
-				examples: [
-					{
-						caption: "Create",
-						call: { path: "hello.txt", edits: [{ op: "create", diff: "Hello\n" }] },
-					},
-					{
-						caption: "Update",
-						call: {
-							path: "src/app.py",
-							edits: [
-								{
-									op: "update",
-									diff: "@@ def greet():\n def greet():\n-print('Hi')\n+print('Hello')\n",
-								},
-							],
-						},
-					},
-					{
-						caption: "Rename",
-						call: {
-							path: "src/app.py",
-							edits: [{ op: "update", rename: "src/main.py", diff: "@@\n …\n" }],
-						},
-					},
-					{
-						caption: "Delete",
-						call: { path: "obsolete.txt", edits: [{ op: "delete" }] },
-					},
-					{
-						caption: "Multiple entries",
-						note: "All entries in one call apply to the top-level `path`; use separate calls for different files.",
-					},
-				] satisfies readonly ToolExample<PatchParams>[],
-				execute: async (
-					tool: EditTool,
-					params: EditParams,
-					signal: AbortSignal | undefined,
-					batchRequest: LspBatchRequest | undefined,
-					onUpdate?: (partialResult: AgentToolResult<EditToolDetails, TInput>) => void,
-				) => {
-					const { edits, path } = params as PatchParams;
-					const targetPath = await resolveEditPath(tool.session, path, {
-						mustExist: (edits[0]?.op ?? "update") !== "create",
-						signal,
-					});
-					const runs = (edits as PatchEditEntry[]).map(
-						entry => (br: LspBatchRequest | undefined) =>
-							executePatchSingle({
-								session: tool.session,
-								path: targetPath,
-								params: entry,
-								signal,
-								batchRequest: br,
-								allowFuzzy: tool.#allowFuzzy,
-								fuzzyThreshold: tool.#fuzzyThreshold,
-								// The JSON grammar has no `*** Update File`; its `op: "create"`
-								// doubles as the documented full-file overwrite (patch.md <avoid>).
-								allowCreateOverwrite: true,
-								writethrough: tool.#writethrough,
-								beginDeferredDiagnosticsForPath: p => tool.#deferredDiagnostics.begin(p),
-							}),
-					);
-					return executeSinglePathEntries(targetPath, runs, batchRequest, onUpdate, tool.session.cwd, signal);
-				},
+			cwd: this.session.cwd,
+			mode: this.mode,
+			allowFuzzy: cfgEditFuzzyMatch.get(this.session.settings),
+			fuzzyThreshold: cfgEditFuzzyThreshold.get(this.session.settings),
+			enforceSeenLines: cfgEditEnforceSeenLines.get(this.session.settings),
+			maxColumns: displayMaxColumns(this.session.settings),
+			blockAutoGenerated: cfgEditBlockAutoGenerated.get(this.session.settings),
+			planActive: this.session.getPlanModeState?.()?.enabled ?? false,
+			urlSchemes: [...specs.keys()],
+			urlAliasSchemes,
+			planWritableRoots: router.sandboxRoots(context),
+			homeDir: os.homedir(),
+			rawInput,
+		};
+	}
+
+	/**
+	 * Host answer for one internal-URL edit target: its backing file, or a model-facing refusal.
+	 * Only file-written mutable schemes ({@link InternalUrlRouter.fileWritable}) are editable;
+	 * handler-owned writes (agent:// messages, proc:// stdin, ...) never patch their backing file.
+	 * A line/partial selector is refused ({@link InternalUrlRouter.peelWriteSelector}): edits
+	 * address whole files.
+	 */
+	async #resolveUrl(url: string, call: EditCall): Promise<EditUrlResolution> {
+		const router = InternalUrlRouter.instance();
+		const context = call.resolveContext;
+		try {
+			const target = router.peelWriteSelector(url, "edit");
+			const scheme = extractUriScheme(target);
+			const spec = scheme === undefined ? undefined : router.spec(scheme);
+			if (!spec) return { error: `Unknown internal URL: ${url}`, planWritable: false };
+			const remote = isRemoteTextWritable(spec) ? router.remoteEdit(target) : undefined;
+			if (remote) return await this.#resolveRemote(url, remote, call);
+			if (!router.fileWritable(target)) {
+				const reason = spec.write?.via === "handler" ? "is written through `write`, not edited" : "is read-only";
+				return { error: `${url} ${reason}`, planWritable: false };
+			}
+			const located = await router.locate(target, context, { create: true });
+			return { path: located ?? undefined, planWritable: spec.write?.scope === "sandbox" };
+		} catch (error) {
+			return { error: error instanceof Error ? error.message : String(error), planWritable: false };
+		}
+	}
+
+	/**
+	 * A remote text target (`spec.write.edits`) is patched through a local
+	 * mirror. Before approval (previews) nothing touches the remote host: the mirror an
+	 * earlier `read` wrote serves the preview, and a target without one is deferred.
+	 * Once the call runs, the file is fetched fresh with a checksum `#writeRemote`
+	 * must still match. Operations other than in-place updates are refused in both
+	 * phases, so a batch never writes anything around a refused remote target.
+	 */
+	async #resolveRemote(url: string, remote: RemoteEditTarget, call: EditCall): Promise<EditUrlResolution> {
+		const operation = this.#remoteOperation(url, call);
+		if (operation) return { error: updateOnlyRefusal(remote.scheme, operation, url), planWritable: false };
+		if (!call.applying) {
+			const location = await remote.hooks.locate(remote.url, call.resolveContext, { localOnly: true });
+			const mirror = location === undefined ? undefined : remoteMirrorPath(location);
+			if (mirror === undefined) {
+				// The engine only knows files and refusals: refuse here, and `#settlePreview`
+				// shows the refusal as a notice, so only this file's diff waits for the fetch.
+				call.deferred.add(url);
+				return { error: deferredPreview(url), planWritable: false };
+			}
+			return { path: mirror, planWritable: false };
+		}
+		let source: RemoteEditSource;
+		try {
+			source = await remote.hooks.fetch(remote.url, call.resolveContext);
+		} catch (error) {
+			if (error instanceof RemoteEditMissingError) {
+				return { error: updateOnlyRefusal(remote.scheme, "create", url), planWritable: false };
+			}
+			throw error;
+		}
+		const mirror = await writeRemoteMirror(source, source.content);
+		call.fetched.set(mirror, { url: source.url, checksum: source.checksum });
+		return { path: mirror, planWritable: false };
+	}
+
+	/** The call's current arguments, inspected and parsed once per version (not once per URL resolution). */
+	#callArgs(call: EditCall): CallArgsView {
+		if (call.argsView?.version === call.argsVersion) return call.argsView;
+		const argsJson = call.argsJson();
+		let inspection: EditInspection;
+		try {
+			inspection = editInspect(this.mode, argsJson);
+		} catch {
+			inspection = { paths: [], entries: [], fileOps: [] };
+		}
+		call.argsView = { version: call.argsVersion, inspection, args: parsePartialArgs(argsJson) };
+		return call.argsView;
+	}
+
+	/**
+	 * The operation other than an in-place update that the call's arguments
+	 * (partial while streaming) name for `url`: a delete or move, or an explicit
+	 * create (`*** Add File:`, a patch entry with `op: "create"`).
+	 */
+	#remoteOperation(url: string, call: EditCall): "create" | "delete" | "move" | undefined {
+		const { inspection, args } = this.#callArgs(call);
+		const names = (authored: string) => namesUrl(authored, url);
+		for (const op of inspection.fileOps) {
+			if (op.kind === "delete" && names(op.path)) return "delete";
+			if (op.kind === "move" && (names(op.path) || (op.to !== undefined && names(op.to)))) return "move";
+		}
+		if (typeof args?.input === "string") {
+			for (const header of patchFileHeaders(args.input)) {
+				if (header.kind === "Add" && names(header.path)) return "create";
+			}
+		}
+		if (
+			typeof args?.path === "string" &&
+			names(args.path) &&
+			Array.isArray(args.edits) &&
+			args.edits.some(entry => (entry as { op?: unknown } | null)?.op === "create")
+		) {
+			return "create";
+		}
+		return undefined;
+	}
+
+	/** Whether `error` is the refusal that stands in for one of the call's deferred previews. */
+	#isDeferral(error: string | undefined, call: EditCall): boolean {
+		return error !== undefined && [...call.deferred].some(url => error.includes(deferredPreview(url)));
+	}
+
+	/** `files` with every deferral refusal replaced by its placeholder entry. */
+	#markDeferred(files: readonly EditFilePreview[], call: EditCall): SettledPreviewFile[] {
+		return files.map(file => (this.#isDeferral(file.error, call) ? deferredPlaceholder(file.path) : file));
+	}
+
+	/**
+	 * Show the refusals that stand in for deferred previews (`#resolveRemote`) as
+	 * placeholder entries, so each deferred file stays visible in the approval
+	 * preview without reading as a failed preview under `edit.streamingAbort`.
+	 * `*** Begin Patch` payloads stage atomically, so one deferred section fails the
+	 * whole preview: the final one is computed again without the deferred files'
+	 * sections, and those files get placeholders.
+	 */
+	async #settlePreview(batch: EditPreviewBatch, call: EditCall): Promise<SettledPreviewBatch> {
+		if (call.deferred.size === 0) return batch;
+		const atomic = batch.files.length === 1 && !batch.files[0]?.diff && this.#isDeferral(batch.files[0]?.error, call);
+		const input = this.#callArgs(call).args?.input;
+		if (!atomic || batch.streaming || typeof input !== "string" || patchFileHeaders(input).length === 0) {
+			return { ...batch, files: this.#markDeferred(batch.files, call) };
+		}
+		// Every pass that fails again has deferred one more URL; one that defers nothing new ends.
+		for (;;) {
+			const deferred = new Set(call.deferred);
+			const drop = (path: string) => [...deferred].some(url => namesUrl(path, url));
+			const placeholders = [
+				...new Set(
+					patchFileHeaders(input)
+						.filter(header => drop(header.path))
+						.map(header => header.path),
+				),
+			].map(deferredPlaceholder);
+			const stripped = stripPatchSections(input, drop);
+			if (patchFileHeaders(stripped).length === 0) return { ...batch, files: placeholders };
+			const files = await this.#previewOnce(stripped, call);
+			// The pass failed or never reported: keep the engine's batch, deferrals as placeholders.
+			if (files === undefined) return { ...batch, files: this.#markDeferred(batch.files, call) };
+			const failed = files.length === 1 && !files[0]?.diff && this.#isDeferral(files[0]?.error, call);
+			if (!failed || call.deferred.size === deferred.size) {
+				return { ...batch, files: [...this.#markDeferred(files, call), ...placeholders] };
+			}
+		}
+	}
+
+	/**
+	 * The final preview of `input` alone, in a throwaway session that never contacts a
+	 * remote host; `undefined` when the pass fails or reports nothing within
+	 * {@link PREVIEW_PASS_TIMEOUT_MS}, so a stuck pass never stalls the previews
+	 * chained after it.
+	 */
+	async #previewOnce(input: string, call: EditCall): Promise<EditPreviewBatch["files"] | undefined> {
+		const final = Promise.withResolvers<EditPreviewBatch["files"] | undefined>();
+		const argsJson = JSON.stringify({ input });
+		// Its own arguments: the copied version cache would answer for the outer call's.
+		const previewCall: EditCall = {
+			...call,
+			applying: false,
+			argsJson: () => argsJson,
+			argsVersion: 0,
+			argsView: undefined,
+		};
+		const native = new EditSession(
+			getEditStore(this.session),
+			// The pass is fed JSON (`setArgsJson`), never the raw custom-wire payload.
+			this.#policy(false, call.resolveContext),
+			(error, batch) => {
+				if (error) final.resolve(undefined);
+				else if (!batch.streaming) final.resolve(batch.files);
 			},
-			apply_patch: {
-				description: () => prompt.render(applyPatchDescription),
-				parameters: applyPatchSchema,
-				examples: [
-					{
-						caption: "Apply a combined patch file",
-						call: {
-							input: '*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print("Hi")\n+print("Hello, world!")\n*** Delete File: obsolete.txt\n*** End Patch\n',
-						},
-					},
-				] satisfies readonly ToolExample<ApplyPatchParams>[],
-				execute: (
-					tool: EditTool,
-					params: EditParams,
-					signal: AbortSignal | undefined,
-					batchRequest: LspBatchRequest | undefined,
-					onUpdate?: (partialResult: AgentToolResult<EditToolDetails, TInput>) => void,
-				) => {
-					const entries = expandApplyPatchToEntries(params as ApplyPatchParams);
-					// Resolve each authored path once per patch so paired hunks (e.g. delete
-					// then re-add of the same file) share the same workspace target.
-					const resolvedTargets = new Map<string, Promise<string>>();
-					const resolveOnce = (path: string, mustExist: boolean): Promise<string> => {
-						let pending = resolvedTargets.get(path);
-						if (!pending) {
-							pending = resolveEditPath(tool.session, path, { mustExist, signal });
-							resolvedTargets.set(path, pending);
-						}
-						return pending;
-					};
-					const perFile = entries.map(entry => {
-						const { path, ...patchParams } = entry;
-						return {
-							path,
-							run: async (br: LspBatchRequest | undefined) => {
-								const targetPath = await resolveOnce(path, patchParams.op !== "create");
-								return executePatchSingle({
-									session: tool.session,
-									path: targetPath,
-									params: patchParams,
-									signal,
-									batchRequest: br,
-									allowFuzzy: tool.#allowFuzzy,
-									fuzzyThreshold: tool.#fuzzyThreshold,
-									writethrough: tool.#writethrough,
-									beginDeferredDiagnosticsForPath: p => tool.#deferredDiagnostics.begin(p),
-								});
-							},
-						};
-					});
-					return executeApplyPatchPerFile(perFile, batchRequest, tool.session.cwd, signal, onUpdate);
-				},
+			(_error, url) => this.#resolveUrl(url, previewCall),
+		);
+		const timeout = setTimeout(() => {
+			logger.debug("Edit preview pass timed out", { timeoutMs: PREVIEW_PASS_TIMEOUT_MS });
+			final.resolve(undefined);
+		}, PREVIEW_PASS_TIMEOUT_MS);
+		try {
+			native.setArgsJson(argsJson);
+			native.finish();
+			return await final.promise;
+		} finally {
+			clearTimeout(timeout);
+			native.close();
+		}
+	}
+
+	/**
+	 * Write a patched remote mirror back through its scheme's hooks, only while the
+	 * remote bytes still match what this call fetched.
+	 */
+	async #writeRemote(
+		fetched: { url: string; checksum: string },
+		request: EditWriteRequest,
+		signal?: AbortSignal,
+	): Promise<EditWriteResponse> {
+		const remote = InternalUrlRouter.instance().remoteEdit(fetched.url);
+		if (!remote) throw new ToolError(`${fetched.url} is no longer editable`, { path: request.path });
+		if (request.op !== "update" || request.content === undefined) {
+			throw new ToolError(updateOnlyRefusal(remote.scheme, request.op, fetched.url), { path: request.path });
+		}
+		try {
+			await remote.hooks.update(
+				remote.url,
+				request.content,
+				fetched.checksum,
+				sessionWriteContext(this.session, { signal }),
+			);
+		} catch (error) {
+			if (error instanceof RemoteEditConflictError) {
+				throw new ToolError(`${error.message} Re-read ${fetched.url} and retry the edit.`, { path: request.path });
+			}
+			throw error;
+		}
+		await Bun.write(request.path, request.content);
+		fetched.checksum = posixCksum(new TextEncoder().encode(request.content));
+		return { written: request.content };
+	}
+
+	async #write(request: EditWriteRequest, call: EditCall, signal?: AbortSignal): Promise<EditWriteResponse> {
+		const fetched = call.fetched.get(request.path);
+		if (fetched) return this.#writeRemote(fetched, request, signal);
+		const unfetched = remoteMirrorUrl(request.path);
+		if (unfetched !== undefined) {
+			throw new ToolError(`${unfetched} was not fetched for this edit; re-read it and retry the edit.`, {
+				path: request.path,
+			});
+		}
+		const journaled = this.session.recordFileChange !== undefined;
+		const before = journaled ? await readSnapshot(request.path) : undefined;
+		const journal = (file: string, after: string | null, snapshot: FileSnapshot | undefined = before) => {
+			if (!snapshot) return;
+			this.session.recordFileChange?.({
+				path: file,
+				tool: "edit",
+				before: snapshot.text,
+				after,
+			});
+		};
+		if (request.op === "delete") {
+			await deleteFileWithFallback(request.path, Bun.file(request.path));
+			journal(request.path, null);
+			if (this.session.enableLsp ?? true) {
+				await notifyWorkspaceWatchedFiles(
+					this.session.cwd,
+					[{ filePath: request.path, type: FileChangeType.Deleted }],
+					signal,
+				);
+			}
+			this.session.bumpFileMutationVersion?.(request.path);
+			const diagnostics =
+				request.flushLsp && request.lspBatchId
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					: undefined;
+			return {
+				written: "",
+				diagnosticsJson: diagnostics ? JSON.stringify(diagnostics) : undefined,
+			};
+		}
+
+		if (request.content === undefined) {
+			throw new ToolError(`Native edit ${request.op} request omitted content`, { path: request.path });
+		}
+
+		if (request.op === "move") {
+			if (!request.moveTo) {
+				throw new ToolError("Native edit move request omitted destination", { path: request.path });
+			}
+			const mode = await movedFileMode(request.path);
+			const destination = journaled ? await readSnapshot(request.moveTo) : undefined;
+			await mkdirAllowingFallback(path.dirname(request.moveTo));
+			await writeFileWithFallback(request.moveTo, request.content);
+			if (mode !== undefined) await chmodMovedFile(request.moveTo, mode);
+			await deleteFileWithFallback(request.path, Bun.file(request.path));
+			journal(request.path, null);
+			journal(request.moveTo, request.content, destination);
+			if (this.session.enableLsp ?? true) {
+				await notifyWorkspaceWatchedFiles(
+					this.session.cwd,
+					[
+						{ filePath: request.path, type: FileChangeType.Deleted },
+						{ filePath: request.moveTo, type: FileChangeType.Created },
+					],
+					signal,
+				);
+			}
+			this.session.bumpFileMutationVersion?.(request.path);
+			this.session.bumpFileMutationVersion?.(request.moveTo);
+			const diagnostics =
+				request.flushLsp && request.lspBatchId
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					: undefined;
+			return {
+				written: request.content,
+				diagnosticsJson: diagnostics ? JSON.stringify(diagnostics) : undefined,
+			};
+		}
+
+		const bridge = await routeWriteThroughBridge(
+			this.session,
+			request.displayPath,
+			request.path,
+			request.content,
+			signal,
+		);
+		if (bridge) {
+			journal(request.path, bridge.text);
+			return { written: bridge.text };
+		}
+
+		// The pre-image is the only way to tell "the write never landed" from
+		// "something else rewrote the file"; a stat cannot (coarse mtimes).
+		let preWriteBytes: Uint8Array | undefined;
+		if (request.op === "update") {
+			try {
+				preWriteBytes = await Bun.file(request.path).bytes();
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		} else if (request.op === "create") {
+			await mkdirAllowingFallback(path.dirname(request.path));
+		}
+
+		// `begin()` claims this mutation's version; only bump when the writethrough
+		// never began a deferred fetch for the path (LSP off, unflushed batch).
+		let began = false;
+		const diagnostics = await createEditWritethrough(this.session)(
+			request.path,
+			request.content,
+			signal,
+			Bun.file(request.path),
+			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp } : undefined,
+			destination => {
+				if (destination !== request.path) return undefined;
+				began = true;
+				return this.#deferredDiagnostics.begin(request.path);
 			},
-			hashline: {
-				description: () => prompt.render(hashlineDescription),
-				parameters: hashlineEditParamsSchema,
-				execute: (
-					tool: EditTool,
-					params: EditParams,
-					signal: AbortSignal | undefined,
-					batchRequest: LspBatchRequest | undefined,
-					_onUpdate?: (partialResult: AgentToolResult<EditToolDetails, TInput>) => void,
-				) => {
-					const { input } = params as HashlineParams;
-					return executeHashlineSingle({
-						session: tool.session,
-						input,
-						signal,
-						batchRequest,
-						writethrough: tool.#writethrough,
-						beginDeferredDiagnosticsForPath: p => tool.#deferredDiagnostics.begin(p),
-					});
-				},
-			},
-			replace: {
-				description: () => prompt.render(replaceDescription),
-				parameters: replaceEditSchema,
-				execute: async (
-					tool: EditTool,
-					params: EditParams,
-					signal: AbortSignal | undefined,
-					batchRequest: LspBatchRequest | undefined,
-					onUpdate?: (partialResult: AgentToolResult<EditToolDetails, TInput>) => void,
-				) => {
-					// `edits` is the internal `ReplaceBatchParams` form only the Cursor
-					// exec bridge produces (multi-replacement `pi_edit` frames run as one
-					// lifecycle); model calls always arrive in the single-edit schema shape.
-					const replaceParams = params as ReplaceParams | ReplaceBatchParams;
-					const entries =
-						"edits" in replaceParams
-							? replaceParams.edits
-							: [
-									{
-										old_string: replaceParams.old_string,
-										new_string: replaceParams.new_string,
-										replace_all: replaceParams.replace_all,
-									},
-								];
-					const targetPath = await resolveEditPath(tool.session, replaceParams.path, { mustExist: true, signal });
-					const runs = entries.map(
-						entry => (br: LspBatchRequest | undefined) =>
-							executeReplace({
-								session: tool.session,
-								path: targetPath,
-								params: entry,
-								signal,
-								batchRequest: br,
-								allowFuzzy: tool.#allowFuzzy,
-								fuzzyThreshold: tool.#fuzzyThreshold,
-								writethrough: tool.#writethrough,
-								beginDeferredDiagnosticsForPath: p => tool.#deferredDiagnostics.begin(p),
-							}),
-					);
-					return executeSinglePathEntries(targetPath, runs, batchRequest, onUpdate, tool.session.cwd, signal);
-				},
-			},
-		}[this.mode];
+		);
+
+		if (preWriteBytes !== undefined) {
+			// Fail when a content-changing write left disk at the pre-image. Compare
+			// post vs pre first (native memcmp, usually a length mismatch) so the
+			// expected final content is only encoded when disk really is unchanged.
+			// A formatter may restore the pre-image even though the request changed it.
+			const expectedContent = diagnostics.formatted ? diagnostics.finalContent : request.content;
+			let postWriteBytes: Uint8Array | undefined;
+			try {
+				postWriteBytes = await Bun.file(request.path).bytes();
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+			if (
+				postWriteBytes !== undefined &&
+				bytesEqual(postWriteBytes, preWriteBytes) &&
+				(Buffer.byteLength(expectedContent, "utf8") !== preWriteBytes.byteLength ||
+					!bytesEqual(Buffer.from(expectedContent, "utf8"), preWriteBytes))
+			) {
+				throw new ToolError(
+					`edit appeared successful but file content did not change on disk: ${request.displayPath}`,
+					{ path: request.path },
+				);
+			}
+		}
+
+		if (!began) this.session.bumpFileMutationVersion?.(request.path);
+		journal(request.path, diagnostics.finalContent);
+		return {
+			written: diagnostics.finalContent,
+			diagnosticsJson: diagnostics.diagnostics ? JSON.stringify(diagnostics.diagnostics) : undefined,
+		};
 	}
 }

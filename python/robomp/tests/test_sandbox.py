@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import os
 import platform
+import shlex
+import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +39,7 @@ from robomp.sandbox import (
     _share_git_metadata_with_slots,
     _slot_pids,
     _slot_subprocess_kwargs,
+    _sweep_slot_tmp,
     make_branch,
     rename_workspace_branch,
     workspace_key,
@@ -50,7 +54,7 @@ def _workspace(root: Path) -> Workspace:
     return Workspace(
         root=root,
         repo_dir=root / "repo",
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch="farm/test/topic",
@@ -91,6 +95,7 @@ def upstream_repo(tmp_path: Path) -> Path:
 
 def test_workspace_key_and_branch_shape() -> None:
     assert workspace_key("oven-sh/bun", 30654) == "oven-sh__bun__30654"
+    assert workspace_key("oven-sh/bun", "release") == "oven-sh__bun__release"
     branch = make_branch(issue_number=30654, title="JSON.parse crashes on BOM", seed="oven-sh/bun#30654")
     assert branch.startswith("farm/")
     parts = branch.split("/")
@@ -128,7 +133,7 @@ def test_rename_workspace_branch_renames_local_branch(tmp_path: Path) -> None:
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch=initial,
@@ -156,7 +161,7 @@ def test_rename_workspace_branch_refreshes_shared_metadata(tmp_path: Path, monke
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch=initial,
@@ -191,7 +196,7 @@ def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch=initial,
@@ -230,7 +235,7 @@ def test_rename_workspace_branch_is_idempotent_when_slug_unchanged(tmp_path: Pat
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch=initial,
@@ -276,7 +281,7 @@ def test_rename_workspace_branch_noop_when_pr_open(tmp_path: Path) -> None:
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch=initial,
@@ -316,7 +321,7 @@ def test_rename_workspace_branch_surfaces_git_failure(tmp_path: Path) -> None:
     ws = Workspace(
         root=root,
         repo_dir=repo_dir,
-        session_dir=root / ".op-session",
+        session_dir=root / ".omp-session",
         context_dir=root / "context",
         artifacts_dir=root / "artifacts",
         branch=initial,
@@ -405,6 +410,87 @@ def test_ensure_workspace_creates_worktree(tmp_path: Path, upstream_repo: Path) 
     assert ws.context_dir.is_dir()
     assert ws.repro_dir.is_dir()
     assert ws.artifacts_dir.is_dir()
+
+
+def test_release_workspace_resets_to_remote_main_and_uses_tag_session(
+    tmp_path: Path,
+    upstream_repo: Path,
+) -> None:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    workspace = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.3",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+    assert workspace.branch == "main"
+    assert workspace.issue_number == "release"
+    assert workspace.workspace_key == "octo__widget__release"
+    assert workspace.session_dir.name == ".omp-session-v1.2.3"
+
+    (workspace.repo_dir / "local.txt").write_text("discard me\n", encoding="utf-8")
+    _git(["-C", str(workspace.repo_dir), "add", "local.txt"], cwd=tmp_path)
+    _git(["-C", str(workspace.repo_dir), "commit", "-m", "local crash residue"], cwd=tmp_path)
+    (workspace.repo_dir / "untracked.txt").write_text("discard me too\n", encoding="utf-8")
+
+    seed = tmp_path / "seed"
+    (seed / "remote.txt").write_text("new remote state\n", encoding="utf-8")
+    _git(["-C", str(seed), "add", "remote.txt"], cwd=tmp_path)
+    subprocess.run(
+        ["git", "commit", "-m", "advance remote"],
+        cwd=str(seed),
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        },
+    )
+    _git(["-C", str(seed), "push", "origin", "main"], cwd=tmp_path)
+    remote_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(seed),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    resumed = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.3",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(resumed.repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == remote_head
+    assert not (resumed.repo_dir / "local.txt").exists()
+    assert not (resumed.repo_dir / "untracked.txt").exists()
+    assert (resumed.repo_dir / "remote.txt").read_text(encoding="utf-8") == "new remote state\n"
+
+    next_release = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.4",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+    assert next_release.repo_dir == resumed.repo_dir
+    assert next_release.session_dir.name == ".omp-session-v1.2.4"
 
 
 def test_ensure_workspace_pr_head_uses_detached_pr_ref(tmp_path: Path, upstream_repo: Path) -> None:
@@ -518,7 +604,7 @@ def test_chown_workspace_runs_chown_and_chmod_as_root_on_linux(tmp_path: Path, m
 
     _chown_workspace(tmp_path, 2001)
 
-    # 2001 is the slot-private GID matching the slot UID, not the shared op group.
+    # 2001 is the slot-private GID matching the slot UID, not the shared omp group.
     assert calls == [
         (["chown", "-R", "2001:2001", str(tmp_path)], True),
         (["chmod", "-R", "u=rwX,g=rwX,o=", str(tmp_path)], True),
@@ -625,10 +711,32 @@ def test_reap_slot_kills_slot_uid_on_linux_root(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox._slot_pids", lambda _uid: (111, 222))
     monkeypatch.setattr("robomp.sandbox.os.kill", lambda pid, sig: calls.append((pid, sig)))
+    swept: list[int] = []
+    monkeypatch.setattr("robomp.sandbox._sweep_slot_tmp", swept.append)
 
     _reap_slot(2001)
 
     assert calls == [(111, signal.SIGKILL), (222, signal.SIGKILL)]
+    assert swept == [2001]
+
+
+def test_sweep_slot_tmp_removes_only_owner_entries_without_following_symlinks(tmp_path: Path) -> None:
+    shared_tmp = tmp_path / "tmp"
+    (shared_tmp / "draft-dir").mkdir(parents=True)
+    (shared_tmp / "c.md").write_text("stale draft", encoding="utf-8")
+    (shared_tmp / "draft-dir" / "pr-body.md").write_text("stale body", encoding="utf-8")
+    outside = tmp_path / "workspace"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not in /tmp", encoding="utf-8")
+    (shared_tmp / "escape").symlink_to(outside, target_is_directory=True)
+
+    _sweep_slot_tmp(os.getuid() + 1, shared_tmp)
+    assert sorted(p.name for p in shared_tmp.iterdir()) == ["c.md", "draft-dir", "escape"]
+
+    _sweep_slot_tmp(os.getuid(), shared_tmp)
+    assert shared_tmp.is_dir()
+    assert list(shared_tmp.iterdir()) == []
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "not in /tmp"
 
 
 def test_prepare_slot_tmpdir_mkdirs_without_chown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -640,7 +748,7 @@ def test_prepare_slot_tmpdir_mkdirs_without_chown(tmp_path: Path, monkeypatch: p
 
     tmpdir = _prepare_slot_tmpdir(_workspace(tmp_path), 2001)
 
-    assert tmpdir == tmp_path / ".op-tmp"
+    assert tmpdir == tmp_path / ".omp-tmp"
     assert tmpdir.is_dir()
     assert stat.S_IMODE(tmpdir.stat().st_mode) == 0o700
     assert chowns == []
@@ -649,7 +757,7 @@ def test_prepare_slot_tmpdir_mkdirs_without_chown(tmp_path: Path, monkeypatch: p
 def test_prepare_slot_tmpdir_replaces_symlink_without_touching_target(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
-    tmpdir = tmp_path / ".op-tmp"
+    tmpdir = tmp_path / ".omp-tmp"
     tmpdir.symlink_to(target, target_is_directory=True)
 
     prepared = _prepare_slot_tmpdir(_workspace(tmp_path), None)
@@ -663,7 +771,7 @@ def test_prepare_slot_tmpdir_replaces_symlink_without_touching_target(tmp_path: 
 def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
-    tmpdir = tmp_path / ".op-tmp"
+    tmpdir = tmp_path / ".omp-tmp"
     tmpdir.symlink_to(target, target_is_directory=True)
 
     _provision_runtime_dirs(tmp_path)
@@ -672,10 +780,10 @@ def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp
     assert not tmpdir.is_symlink()
     assert target.is_dir()
     assert stat.S_IMODE(tmpdir.stat().st_mode) == 0o700
-    for base in (tmp_path / ".op-xdg" / "data", tmp_path / ".op-xdg" / "state", tmp_path / ".op-xdg" / "cache"):
+    for base in (tmp_path / ".omp-xdg" / "data", tmp_path / ".omp-xdg" / "state", tmp_path / ".omp-xdg" / "cache"):
         assert base.is_dir()
-        assert (base / "op").is_dir()
-    assert (tmp_path / ".op-xdg" / "cache" / "bun-install").is_dir()
+        assert (base / "omp").is_dir()
+    assert (tmp_path / ".omp-xdg" / "cache" / "bun-install").is_dir()
 
 
 def test_safe_directory_env_scopes_single_repo_path(tmp_path: Path) -> None:
@@ -734,16 +842,16 @@ def test_prepare_slot_runtime_env_returns_workspace_private_paths_without_chown(
     monkeypatch.setattr("robomp.sandbox.subprocess.run", lambda cmd, **_kwargs: calls.append(cmd))
 
     ws = _workspace(tmp_path)
-    bun_cache = ws.root / ".op-xdg" / "cache" / "bun-install"
+    bun_cache = ws.root / ".omp-xdg" / "cache" / "bun-install"
 
     env = _prepare_slot_runtime_env(ws, 2001)
 
-    assert env["TMPDIR"] == str(ws.root / ".op-tmp")
-    assert env["XDG_CACHE_HOME"] == str(ws.root / ".op-xdg" / "cache")
+    assert env["TMPDIR"] == str(ws.root / ".omp-tmp")
+    assert env["XDG_CACHE_HOME"] == str(ws.root / ".omp-xdg" / "cache")
     assert env["BUN_INSTALL_CACHE_DIR"] == str(bun_cache)
-    for base in (ws.root / ".op-xdg" / "data", ws.root / ".op-xdg" / "state", ws.root / ".op-xdg" / "cache"):
+    for base in (ws.root / ".omp-xdg" / "data", ws.root / ".omp-xdg" / "state", ws.root / ".omp-xdg" / "cache"):
         assert base.is_dir()
-        assert (base / "op").is_dir()
+        assert (base / "omp").is_dir()
     assert bun_cache.is_dir()
     assert chowns == []
     assert calls == []
@@ -984,14 +1092,14 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
     def record_chown(ws_root: Path, slot_uid: int | None) -> None:
         assert slot_uid is not None
         paths = [
-            ws_root / ".op-tmp",
-            ws_root / ".op-xdg" / "data",
-            ws_root / ".op-xdg" / "data" / "op",
-            ws_root / ".op-xdg" / "state",
-            ws_root / ".op-xdg" / "state" / "op",
-            ws_root / ".op-xdg" / "cache",
-            ws_root / ".op-xdg" / "cache" / "op",
-            ws_root / ".op-xdg" / "cache" / "bun-install",
+            ws_root / ".omp-tmp",
+            ws_root / ".omp-xdg" / "data",
+            ws_root / ".omp-xdg" / "data" / "omp",
+            ws_root / ".omp-xdg" / "state",
+            ws_root / ".omp-xdg" / "state" / "omp",
+            ws_root / ".omp-xdg" / "cache",
+            ws_root / ".omp-xdg" / "cache" / "omp",
+            ws_root / ".omp-xdg" / "cache" / "bun-install",
         ]
         runtime_paths.extend(paths)
         for path in paths:
@@ -1018,14 +1126,14 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
 
     assert runtime_paths
     assert set(runtime_paths) == {
-        ws.root / ".op-tmp",
-        ws.root / ".op-xdg" / "data",
-        ws.root / ".op-xdg" / "data" / "op",
-        ws.root / ".op-xdg" / "state",
-        ws.root / ".op-xdg" / "state" / "op",
-        ws.root / ".op-xdg" / "cache",
-        ws.root / ".op-xdg" / "cache" / "op",
-        ws.root / ".op-xdg" / "cache" / "bun-install",
+        ws.root / ".omp-tmp",
+        ws.root / ".omp-xdg" / "data",
+        ws.root / ".omp-xdg" / "data" / "omp",
+        ws.root / ".omp-xdg" / "state",
+        ws.root / ".omp-xdg" / "state" / "omp",
+        ws.root / ".omp-xdg" / "cache",
+        ws.root / ".omp-xdg" / "cache" / "omp",
+        ws.root / ".omp-xdg" / "cache" / "bun-install",
     }
     assert set(owned.values()) == {(2001, 2001)}
 
@@ -1432,15 +1540,17 @@ def test_run_git_kills_hung_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     timeout."""
     from robomp.git_ops import GitCommandError, _run_git
 
+    sleep = shutil.which("sleep")
+    assert sleep is not None
+
     fakebin = tmp_path / "bin"
     fakebin.mkdir()
     fake_git = fakebin / "git"
-    # Use `exec /bin/sleep 30` so the kill from `subprocess.run`'s timeout
-    # actually terminates the wait — `sh` with a non-exec `sleep` would
-    # keep the parent alive on SIGTERM, and the absolute path means the
-    # shim doesn't depend on PATH (we point PATH at fakebin so `git`
-    # itself resolves to our shim).
-    fake_git.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+    # Use `exec` with an absolute path so the kill from `subprocess.run`'s
+    # timeout actually terminates the wait — `sh` with a non-exec `sleep`
+    # would keep the parent alive on SIGTERM, and the shim must not depend on
+    # PATH (we point PATH at fakebin so `git` itself resolves to our shim).
+    fake_git.write_text(f"#!/bin/sh\nexec {shlex.quote(sleep)} 30\n")
     fake_git.chmod(0o755)
     monkeypatch.setenv("PATH", str(fakebin))
 
@@ -1451,7 +1561,7 @@ def test_run_git_kills_hung_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 # ---------------------------------------------------------------------------
-# Partial-clone blob backfill (openpaths#1818)
+# Partial-clone blob backfill (oh-my-pi#1818)
 # ---------------------------------------------------------------------------
 
 
@@ -1489,7 +1599,7 @@ def _partial_clone_upstream(tmp_path: Path) -> Path:
 
 def _commit_new_blob_upstream(upstream: Path, tmp_path: Path, *, path: str, content: str, ref: str = "main") -> str:
     """Add a fresh blob upstream and return the new commit SHA."""
-    contrib = tmp_path / f"contrib-{path.replace('/', '_')}"
+    contrib = Path(tempfile.mkdtemp(dir=tmp_path, prefix=f"contrib-{path.replace('/', '_')}-"))
     _git(["clone", f"file://{upstream}", str(contrib)], cwd=tmp_path)
     (contrib / path).write_text(content, encoding="utf-8")
     _git(["-C", str(contrib), "add", path], cwd=tmp_path)
@@ -1516,10 +1626,11 @@ def _commit_new_blob_upstream(upstream: Path, tmp_path: Path, *, path: str, cont
     return sha
 
 
-def _missing_object_oids(repo: Path, rev: str) -> list[str]:
-    """OIDs of promisor-deferred objects reachable from ``rev``."""
+def _missing_object_oids(repo: Path, rev: str, *, history: bool = False) -> list[str]:
+    """OIDs of promisor-deferred objects in ``rev``'s tree (or its whole history)."""
+    depth = [] if history else ["-n1"]
     proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-list", "--objects", "--missing=print", rev],
+        ["git", "-C", str(repo), "rev-list", "--objects", "--missing=print", *depth, rev],
         check=True,
         capture_output=True,
         text=True,
@@ -1528,7 +1639,7 @@ def _missing_object_oids(repo: Path, rev: str) -> list[str]:
 
 
 def test_fetch_ref_backfills_missing_blobs_into_partial_clone(tmp_path: Path) -> None:
-    """Regression for openpaths#1818: ``fetch_ref`` is called immediately before
+    """Regression for oh-my-pi#1818: ``fetch_ref`` is called immediately before
     ``git worktree add origin/<ref>``. On a ``--filter=blob:none`` pool whose
     periodic ``fetch --prune`` inherited that filter, the ref's blobs are
     absent and the worktree-add triggers a promisor lazy fetch that — under
@@ -1549,8 +1660,13 @@ def test_fetch_ref_backfills_missing_blobs_into_partial_clone(tmp_path: Path) ->
         cwd=tmp_path,
     )
 
-    # New upstream commit → fresh blob not yet pulled into the pool.
+    # Two new upstream commits → fresh blobs not yet pulled into the pool; the
+    # first one's blob is history only (the tip replaces it).
+    _commit_new_blob_upstream(upstream, tmp_path, path="payload.txt", content="v1 contents here\n")
     _commit_new_blob_upstream(upstream, tmp_path, path="payload.txt", content="v2 contents here\n")
+    v1_blob = subprocess.run(
+        ["git", "hash-object", "--stdin"], input="v1 contents here\n", check=True, capture_output=True, text=True
+    ).stdout.strip()
 
     # Pool refresh mirrors `SandboxManager.ensure_clone` → inherits filter.
     git_fetch_prune(pool, token=None)
@@ -1564,11 +1680,14 @@ def test_fetch_ref_backfills_missing_blobs_into_partial_clone(tmp_path: Path) ->
     assert "partialclonefilter = blob:none" in cfg_before
     assert "promisor = true" in cfg_before
 
-    # The fix: fetch_ref backfills every reachable blob in a single call.
+    # The fix: fetch_ref backfills the tip tree's blobs in a single call…
     git_fetch_ref(pool, "main", token=None)
 
     missing_after = _missing_object_oids(pool, "origin/main")
     assert missing_after == [], f"fetch_ref left missing objects: {missing_after}"
+    # …and only those: re-downloading history (the old `--refetch`) cost a
+    # full pack of the repo and minutes of index-pack CPU on every task.
+    assert v1_blob in _missing_object_oids(pool, "origin/main", history=True)
 
     # And the partial-clone config is intact — `fetch_prune` stays cheap on
     # the next pool refresh; only the explicit pre-checkout fetch eagerly
@@ -1689,10 +1808,8 @@ def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_
     assert cache.capture("octo/widget", key, native_dir1) is not None
 
     # Second workspace on the same source HEAD: ensure_workspace auto-populates.
-    # We force the same key by pinning TARGET_VARIANT (only relevant on x64;
-    # harmless on arm64) — actually compute_key uses target_triple() at call
-    # time. To make the test platform-independent, override populate to use
-    # the same key explicitly.
+    # compute_key uses target_triple() at call time. To make the test
+    # platform-independent, override populate to use the same key explicitly.
     ws2 = mgr.ensure_workspace(
         repo="octo/widget",
         number=12,
@@ -1708,10 +1825,10 @@ def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_
     assert native_dir2.is_dir(), "populate should have created native/ on hit"
     node_name = f"pi_natives.{triple}.node"
     assert (native_dir2 / node_name).read_bytes() == b"ELFx"
-    # The .node is hardlinked, sharing the cache's inode.
     cached_node = cache.entry_dir("octo/widget", key) / node_name
     ws2_node = native_dir2 / node_name
-    assert cached_node.stat().st_ino == ws2_node.stat().st_ino
+    ws2_node.write_bytes(b"workspace rewrite")
+    assert cached_node.read_bytes() == b"ELFx"
 
 
 def test_ensure_workspace_cache_miss_is_silent_noop(tmp_path: Path, upstream_repo: Path) -> None:
@@ -2322,20 +2439,20 @@ def _seed_reclaimable_workspace(mgr: SandboxManager, repo: str, number: int) -> 
         "repo/node_modules/left-pad",
         "repo/packages/tui/node_modules/dep",
         "repo/src",
-        ".op-session",
-        ".op-xdg/cache/bun-install",
-        ".op-xdg/state/op",
-        ".op-tmp",
+        ".omp-session",
+        ".omp-xdg/cache/bun-install",
+        ".omp-xdg/state/omp",
+        ".omp-tmp",
         "artifacts",
     ):
         (ws_root / rel).mkdir(parents=True)
     (ws_root / "repo/node_modules/left-pad/index.js").write_text("x", encoding="utf-8")
     (ws_root / "repo/packages/tui/node_modules/dep/index.js").write_text("x", encoding="utf-8")
     (ws_root / "repo/src/keep.ts").write_text("keep", encoding="utf-8")
-    (ws_root / ".op-session/session.jsonl").write_text("{}", encoding="utf-8")
-    (ws_root / ".op-xdg/cache/bun-install/pkg.tgz").write_text("x", encoding="utf-8")
-    (ws_root / ".op-xdg/state/op/state.json").write_text("{}", encoding="utf-8")
-    (ws_root / ".op-tmp/scratch").write_text("x", encoding="utf-8")
+    (ws_root / ".omp-session/session.jsonl").write_text("{}", encoding="utf-8")
+    (ws_root / ".omp-xdg/cache/bun-install/pkg.tgz").write_text("x", encoding="utf-8")
+    (ws_root / ".omp-xdg/state/omp/state.json").write_text("{}", encoding="utf-8")
+    (ws_root / ".omp-tmp/scratch").write_text("x", encoding="utf-8")
     (ws_root / "artifacts/run.log").write_text("x", encoding="utf-8")
     return ws_root
 
@@ -2351,11 +2468,11 @@ def test_reclaim_workspace_caches_strips_dep_caches_and_preserves_state(tmp_path
 
     assert not (ws_root / "repo/node_modules").exists()
     assert not (ws_root / "repo/packages/tui/node_modules").exists()
-    assert not (ws_root / ".op-xdg/cache").exists()
-    assert not (ws_root / ".op-tmp").exists()
+    assert not (ws_root / ".omp-xdg/cache").exists()
+    assert not (ws_root / ".omp-tmp").exists()
     assert (ws_root / "repo/src/keep.ts").read_text(encoding="utf-8") == "keep"
-    assert (ws_root / ".op-session/session.jsonl").exists()
-    assert (ws_root / ".op-xdg/state/op/state.json").exists()
+    assert (ws_root / ".omp-session/session.jsonl").exists()
+    assert (ws_root / ".omp-xdg/state/omp/state.json").exists()
     assert (ws_root / "artifacts/run.log").exists()
     assert not list(ws_root.glob(".trash-*"))
 
@@ -2384,7 +2501,7 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
 
     for ws_root in (ws_a, ws_b):
         assert not (ws_root / "repo/node_modules").exists()
-        assert (ws_root / ".op-session/session.jsonl").exists()
+        assert (ws_root / ".omp-session/session.jsonl").exists()
         assert not list(ws_root.glob(".trash-*"))
     assert pool_marker.exists(), "sweep must never touch the shared clone pool"
     assert mgr.reclaim_all_caches() == 0

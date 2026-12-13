@@ -193,7 +193,9 @@ def is_implementation_authorizer(
     return False
 
 
-def _pr_review_pr(pr: Mapping[str, Any], repo: str, action: str, bot_login: str) -> RouteDecision:
+def _pr_review_pr(
+    pr: Mapping[str, Any], repo: str, action: str, bot_login: str, skip_bots: frozenset[str] = frozenset()
+) -> RouteDecision:
     """Build a `review_pr` decision for an incoming PR, or the matching skip."""
     if str(pr.get("state") or "open") != "open":
         return RouteDecision("skip", None, repo, None, "PR not open")
@@ -201,6 +203,8 @@ def _pr_review_pr(pr: Mapping[str, Any], repo: str, action: str, bot_login: str)
         return RouteDecision("skip", None, repo, None, "draft PR")
     if _is_bot_account(pr.get("user") or {}, bot_login):
         return RouteDecision("skip", None, repo, None, "bot-authored PR")
+    if skip_bots and _normalize_bot_login(str((pr.get("user") or {}).get("login") or "")) in skip_bots:
+        return RouteDecision("skip", None, repo, None, "bot-authored PR (skip list)")
     number = pr.get("number")
     if not isinstance(number, int):
         return RouteDecision("skip", None, repo, None, "PR missing number")
@@ -226,6 +230,9 @@ def route(
     reviewer_bots: frozenset[str] = frozenset(),
     resolve_issue_from_pr: PrIssueResolver = None,
     pr_review_enabled: bool = True,
+    pr_review_skip_bots: frozenset[str] = frozenset(),
+    release_sentinel_enabled: bool = False,
+    release_commit_prefix: str = "chore: bump version to ",
 ) -> RouteDecision:
     """Decide whether and how to handle a webhook event.
 
@@ -240,6 +247,31 @@ def route(
         return RouteDecision("skip", None, repo, None, "repo not on allowlist")
 
     action = str(payload.get("action") or "")
+
+    if event_type == "workflow_run":
+        if action != "completed":
+            return RouteDecision("skip", None, repo, None, f"workflow_run.{action} ignored")
+        if not release_sentinel_enabled:
+            return RouteDecision("skip", None, repo, None, "release sentinel disabled")
+        run = payload.get("workflow_run")
+        repository = payload.get("repository")
+        if not isinstance(run, Mapping) or not isinstance(repository, Mapping):
+            return RouteDecision("skip", None, repo, None, "workflow_run payload incomplete")
+        default_branch = str(repository.get("default_branch") or "")
+        head_branch = str(run.get("head_branch") or "")
+        if head_branch != default_branch and re.match(r"^v[0-9]", head_branch) is None:
+            return RouteDecision("skip", None, repo, None, "not a default-branch/tag run")
+        head_commit = run.get("head_commit")
+        message = str(head_commit.get("message") or "") if isinstance(head_commit, Mapping) else ""
+        if not message.startswith(release_commit_prefix):
+            return RouteDecision("skip", None, repo, None, "not a release commit")
+        return RouteDecision(
+            "queue",
+            "handle_release_ci",
+            repo,
+            f"{repo}#release",
+            f"workflow_run {run.get('name') or ''} {run.get('conclusion') or ''}",
+        )
 
     def _resolve_pr_key(pr_number: int) -> str:
         if resolve_issue_from_pr is not None:
@@ -362,7 +394,7 @@ def route(
         if not pr_review_enabled:
             return RouteDecision("skip", None, repo, None, "PR review disabled")
         pr = payload.get("pull_request") or {}
-        return _pr_review_pr(pr, repo, action, bot_login)
+        return _pr_review_pr(pr, repo, action, bot_login, skip_bots=pr_review_skip_bots)
 
     if event_type == "pull_request_review_comment" and action == "created":
         comment = payload.get("comment") or {}

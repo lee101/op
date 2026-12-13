@@ -1,108 +1,36 @@
-/**
- * Regression test for #2935 and #4845: the plugins/marketplace docs advertise
- * `op list` / `op remove` / `op marketplace <sub>` / `op uninstall …` etc.
- * as top-level commands, but only `op install` is registered. Before the fix,
- * `resolveCliArgv(["list"])` rewrote the bare verb to `["launch", "list"]`, so
- * `op list` silently started an interactive agent session with "list" as the
- * initial LLM prompt instead of managing plugins (the real command is
- * `op plugin list`). #4845 extended the same footgun to the multi-word
- * documented grammar: `op marketplace add xyz` leaked the whole argv to the
- * model as a prompt.
- *
- * These tests pin the chosen bugfix: a documented plugin/marketplace verb that
- * is bare, or that follows the documented grammar (a marketplace sub-action or a
- * `name@marketplace` plugin id), yields a helpful hint pointing at the real
- * `op plugin <action>` command rather than leaking to the model — while
- * genuine prose prompts that merely begin with one of these words still fall
- * through to `launch`.
- *
- * Imported via a relative path (not the `@openpaths/coding-agent` alias) so the
- * assertions exercise this checkout's `cli-commands.ts` directly.
- */
-import { describe, expect, test } from "bun:test";
-import { isSubcommand, resolveCliArgv } from "../src/cli-commands";
+import { expect, test } from "bun:test";
+import { resolveCliArgv } from "../src/cli-commands";
 
-describe("documented-but-unregistered plugin verbs do not leak to launch (#2935)", () => {
-	test("bare `op list` hints at `op plugin list` instead of launching with 'list' as the prompt", () => {
-		const result = resolveCliArgv(["list"]);
-		// Must NOT be the old silent-launch behavior.
-		expect(result).not.toEqual({ argv: ["launch", "list"] });
-		expect(result).not.toHaveProperty("argv");
-		// Must point at the real command.
-		expect(result).toHaveProperty("error");
-		expect("error" in result && result.error).toContain("op plugin list");
-	});
+// Documented plugin verbs must not become prompts, but ordinary prose must (#2935, #4845).
+test.each([
+	[["list"], "list"],
+	[["remove"], "uninstall"],
+	[["marketplace"], "marketplace"],
+	[["marketplace", "add", "xyz"], "marketplace"],
+	[["discover"], "discover"],
+	[["upgrade"], "upgrade"],
+	[["uninstall"], "uninstall"],
+	[["enable"], "enable"],
+	[["disable"], "disable"],
+	[["uninstall", "code-review@claude-plugins-official"], "uninstall"],
+	[["enable", "--scope", "project", "code-review@claude-plugins-official"], "enable"],
+] as const)("redirects %j to its documented plugin command", (args, action) => {
+	const result = resolveCliArgv([...args]);
+	expect(result).not.toHaveProperty("argv");
+	expect(result).toMatchObject({ error: expect.stringContaining(`omp plugin ${action}`) });
+});
 
-	test("bare `op remove` hints at `op plugin uninstall` instead of launching with 'remove' as the prompt", () => {
-		const result = resolveCliArgv(["remove"]);
-		expect(result).not.toEqual({ argv: ["launch", "remove"] });
-		expect(result).not.toHaveProperty("argv");
-		expect(result).toHaveProperty("error");
-		expect("error" in result && result.error).toContain("op plugin uninstall");
-	});
+test.each(
+	[
+		["list", "all", "my files"],
+		["remove", "the unused import"],
+		["upgrade", "the deps"],
+		["marketplace", "research", "for me"],
+	].map(args => [args] as const),
+)("preserves prose as launch input: %j", args => {
+	expect(resolveCliArgv(args)).toEqual({ argv: ["launch", ...args] });
+});
 
-	test("genuine multi-word prompts beginning with these verbs still route to launch", () => {
-		// A real prompt that happens to start with `list`/`remove` must not be hijacked.
-		expect(resolveCliArgv(["list", "all", "my", "files"])).toEqual({
-			argv: ["launch", "list", "all", "my", "files"],
-		});
-		expect(resolveCliArgv(["remove", "the", "unused", "import"])).toEqual({
-			argv: ["launch", "remove", "the", "unused", "import"],
-		});
-	});
-
-	test("the hint path does not pretend these are real subcommands", () => {
-		// We surface guidance; we do not invent new top-level commands.
-		expect(isSubcommand("list")).toBe(false);
-		expect(isSubcommand("remove")).toBe(false);
-	});
-
-	test("multi-word `op marketplace add xyz` hints at `op plugin marketplace` instead of leaking to the prompt (#4845)", () => {
-		const result = resolveCliArgv(["marketplace", "add", "xyz"]);
-		expect(result).not.toEqual({ argv: ["launch", "marketplace", "add", "xyz"] });
-		expect(result).not.toHaveProperty("argv");
-		expect(result).toHaveProperty("error");
-		expect("error" in result && result.error).toContain("op plugin marketplace");
-	});
-
-	test("bare marketplace-family verbs hint at their `op plugin` command (#4845)", () => {
-		for (const [verb, hint] of [
-			["marketplace", "op plugin marketplace"],
-			["discover", "op plugin discover"],
-			["upgrade", "op plugin upgrade"],
-			["uninstall", "op plugin uninstall"],
-			["enable", "op plugin enable"],
-			["disable", "op plugin disable"],
-		] as const) {
-			const result = resolveCliArgv([verb]);
-			expect(result).not.toHaveProperty("argv");
-			expect("error" in result && result.error).toContain(hint);
-		}
-	});
-
-	test("`name@marketplace` plugin ids hint instead of launching (#4845)", () => {
-		for (const verb of ["uninstall", "upgrade", "enable", "disable"] as const) {
-			const result = resolveCliArgv([verb, "code-review@claude-plugins-official"]);
-			expect(result).not.toHaveProperty("argv");
-			expect(result).toHaveProperty("error");
-		}
-	});
-
-	test("plugin ids after documented flags hint instead of leaking to launch", () => {
-		for (const verb of ["uninstall", "upgrade", "enable", "disable"] as const) {
-			const result = resolveCliArgv([verb, "--scope", "project", "code-review@claude-plugins-official"]);
-			expect(result).not.toHaveProperty("argv");
-			expect(result).toHaveProperty("error");
-		}
-	});
-
-	test("prose prompts beginning with the new verbs still route to launch (#4845)", () => {
-		expect(resolveCliArgv(["upgrade", "the", "deps"])).toEqual({
-			argv: ["launch", "upgrade", "the", "deps"],
-		});
-		// `marketplace` followed by a non-subcommand word is a genuine prompt.
-		expect(resolveCliArgv(["marketplace", "research", "for", "me"])).toEqual({
-			argv: ["launch", "marketplace", "research", "for", "me"],
-		});
-	});
+test.each([["plugins"], ["plugins", "list"]].map(args => [args] as const))("dispatches the plugins alias: %j", args => {
+	expect(resolveCliArgv(args)).toEqual({ argv: args });
 });

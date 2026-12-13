@@ -1,5 +1,7 @@
 {
   pkgs,
+  bun,
+  bun2nix,
   rustToolchain,
 }:
 let
@@ -13,13 +15,11 @@ let
 in
 pkgs.mkShell (
   {
-    name = "op-dev";
+    name = "omp-dev";
 
     packages =
-      (with pkgs; [
-        bun
-        bun2nix
-        rustToolchain
+      [ bun bun2nix rustToolchain ]
+      ++ (with pkgs; [
         cargo-nextest
         rustPlatform.bindgenHook
         nixfmt
@@ -35,7 +35,6 @@ pkgs.mkShell (
         curl
         fd
         git
-        git-lfs
         imagemagick
         openssh
         ripgrep
@@ -50,7 +49,6 @@ pkgs.mkShell (
         cairo
         giflib
         libjpeg
-        libopus
         librsvg
         openssl
         pango
@@ -59,10 +57,6 @@ pkgs.mkShell (
       ])
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibraries;
 
-    CMAKE_POLICY_VERSION_MINIMUM = "3.5";
-    # Bazel's downloaded host tools assume an FHS loader; Cargo is the
-    # repository's supported local-iteration path inside the Nix shell.
-    OP_NATIVE_BUILD_BACKEND = "cargo";
     PCRE2_SYS_STATIC = "1";
     RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
   }

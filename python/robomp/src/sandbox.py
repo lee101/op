@@ -14,8 +14,8 @@ Permission model
 There are four ownership zones on disk; do not let them blur:
 
 1. **Workspace tree** (`/data/workspaces/<key>/`, including `repo/`,
-   `.op-session/`, `context/`, `artifacts/`, `.op-tmp/`, `.op-xdg`):
-   single-owner. Owned by the active slot UID/GID (`op-N`) when slot
+   `.omp-session/`, `context/`, `artifacts/`, `.omp-tmp/`, `.omp-xdg`):
+   single-owner. Owned by the active slot UID/GID (`omp-N`) when slot
    isolation is enabled, otherwise by the orchestrator's own UID/GID. Modes
    stay `u=rwX,g=rwX,o=` (effectively `0770` dirs / `0660` files). The
    orchestrator (root) reads/writes via uid-0 bypass when it must, and drops
@@ -23,10 +23,10 @@ There are four ownership zones on disk; do not let them blur:
    `ensure_workspace` + `_chown_workspace` are the single point of truth for
    this zone — no other helper sets ownership inside `ws_root`.
 2. **Clone pool** (`/data/workspaces/_pool/<owner>__<repo>/`): genuinely
-   multi-slot. Owned by `root:op` (gid 2000) with setgid `02770`; cross-slot
+   multi-slot. Owned by `root:omp` (gid 2000) with setgid `02770`; cross-slot
    writes are bridged by `_share_git_metadata_with_slots`.
 3. **Language tool caches** (`/data/cache/{cargo,cargo-target,rustup,bun-cache}`):
-   multi-slot. Owned by `root:op` with setgid `02770`; provisioned by
+   multi-slot. Owned by `root:omp` with setgid `02770`; provisioned by
    `entrypoint.sh`.
 4. **Agent HOME template** (`/srv/agent-home`): read-only, `root:root`
    `0755/0644`.
@@ -37,6 +37,7 @@ chmod/utimes its own cache root, which breaks any shared-cache scheme.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -73,7 +74,10 @@ from robomp.git_ops import (
 from robomp.git_ops import (
     push as git_push,
 )
-from robomp.natives_cache import CacheHit, NativesCache
+from robomp.git_ops import (
+    push_release as git_push_release,
+)
+from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
 
 log = logging.getLogger(__name__)
@@ -90,7 +94,7 @@ class Workspace:
     artifacts_dir: Path
     branch: str
     repo_full_name: str
-    issue_number: int
+    issue_number: int | str
 
     @property
     def repro_dir(self) -> Path:
@@ -114,7 +118,7 @@ def _short_hex(seed: str | None = None) -> str:
     return secrets.token_hex(4)
 
 
-def workspace_key(repo: str, number: int) -> str:
+def workspace_key(repo: str, number: int | str) -> str:
     return f"{repo.replace('/', '__')}__{number}"
 
 
@@ -236,7 +240,16 @@ class GitTransport(Protocol):
         """Best-effort `git fetch origin <ref>` to ensure the base branch is local."""
         ...
 
-    def fetch_pr_head(self, *, repo: str, pool_dir: Path, pr_number: int) -> None:
+    def fetch_pr_head(
+        self,
+        *,
+        repo: str,
+        pool_dir: Path,
+        pr_number: int,
+        head_ref: str | None = None,
+        head_sha: str | None = None,
+        same_repo: bool = False,
+    ) -> None:
         """Fetch `refs/pull/<n>/head` into FETCH_HEAD for detached PR review checkouts."""
         ...
 
@@ -251,6 +264,20 @@ class GitTransport(Protocol):
         slot_uid: int | None = None,
     ) -> PushResult:
         """Push `branch` to origin. MUST refuse if HEAD has drifted from `expected_head`."""
+        ...
+
+    def push_release(
+        self,
+        *,
+        repo: str,
+        workspace_key: str,
+        repo_dir: Path,
+        branch: str,
+        tag: str,
+        expected_head: str,
+        slot_uid: int | None = None,
+    ) -> PushResult:
+        """Atomically push a release branch and move its tag."""
         ...
 
 
@@ -279,9 +306,20 @@ class LocalGitTransport:
         del repo
         git_fetch_ref(pool_dir, ref, token=self._token)
 
-    def fetch_pr_head(self, *, repo: str, pool_dir: Path, pr_number: int) -> None:
+    def fetch_pr_head(
+        self,
+        *,
+        repo: str,
+        pool_dir: Path,
+        pr_number: int,
+        head_ref: str | None = None,
+        head_sha: str | None = None,
+        same_repo: bool = False,
+    ) -> None:
         del repo
-        git_fetch_pr_head(pool_dir, pr_number, token=self._token)
+        git_fetch_pr_head(
+            pool_dir, pr_number, token=self._token, head_ref=head_ref, head_sha=head_sha, same_repo=same_repo
+        )
 
     def push_branch(
         self,
@@ -295,6 +333,27 @@ class LocalGitTransport:
     ) -> PushResult:
         del repo, workspace_key
         return git_push(repo_dir, branch=branch, expected_head=expected_head, token=self._token, slot_uid=slot_uid)
+
+    def push_release(
+        self,
+        *,
+        repo: str,
+        workspace_key: str,
+        repo_dir: Path,
+        branch: str,
+        tag: str,
+        expected_head: str,
+        slot_uid: int | None = None,
+    ) -> PushResult:
+        del repo, workspace_key
+        return git_push_release(
+            repo_dir,
+            branch=branch,
+            tag=tag,
+            expected_head=expected_head,
+            token=self._token,
+            slot_uid=slot_uid,
+        )
 
 
 # ---------- low-level helpers retained for callers expecting old shape ----------
@@ -429,10 +488,12 @@ def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...
 
 
 def _reap_slot(slot_uid: int | None) -> None:
-    """Kill any processes still running as a slot UID.
+    """Kill a slot UID's leftover processes, then delete its files in `/tmp`.
 
     Slot UIDs are reused. A previous task's straggler process must not survive
-    long enough to observe or interfere with the next task assigned to that UID.
+    long enough to observe or interfere with the next task assigned to that UID,
+    and its `/tmp` files must not outlive the task (see `_sweep_slot_tmp`).
+    Processes die first so none can recreate files behind the sweep.
     """
     if not _slot_permissions_active(slot_uid):
         return
@@ -444,6 +505,37 @@ def _reap_slot(slot_uid: int | None) -> None:
             continue
         except OSError as exc:
             log.warning("failed to kill slot user %s process %s: %s", slot_uid, pid, exc)
+    _sweep_slot_tmp(slot_uid)
+
+
+def _sweep_slot_tmp(slot_uid: int, tmp_root: Path = Path("/tmp")) -> None:
+    """Delete every entry `slot_uid` owns under the container-wide `/tmp`.
+
+    `TMPDIR` points slots at their workspace's `.omp-tmp`, but agents still
+    write literal `/tmp/<name>` paths. Left behind, such a file is readable by
+    every slot (umask 002) yet not overwritable (sticky `/tmp`), so a later
+    slot reusing the name silently reads the old content: a stale comment
+    draft was posted to the wrong issue exactly that way.
+
+    Walks with directory fds and never follows symlinks, so a running slot
+    cannot redirect this root-run sweep. Slot-owned directories are removed
+    only once empty, leaving other slots' files inside them untouched.
+    """
+    for _, dirnames, filenames, dirfd in os.fwalk(tmp_root, topdown=False, follow_symlinks=False):
+        for name in (*filenames, *dirnames):
+            try:
+                st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                if st.st_uid != slot_uid:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    os.rmdir(name, dir_fd=dirfd)
+                else:
+                    os.unlink(name, dir_fd=dirfd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY:
+                    log.warning("failed to sweep slot user %s tmp entry %s: %s", slot_uid, name, exc)
 
 
 def _prepare_slot_tmpdir(workspace: Workspace, slot_uid: int | None) -> Path:
@@ -452,14 +544,14 @@ def _prepare_slot_tmpdir(workspace: Workspace, slot_uid: int | None) -> Path:
     Ownership/mode is set by ``_chown_workspace`` as part of the workspace's
     single-ownership invariant; this helper only:
 
-    - replaces any non-directory at ``.op-tmp`` (symlink-protection: a user
+    - replaces any non-directory at ``.omp-tmp`` (symlink-protection: a user
       who plants a symlink there could redirect later writes outside the
       workspace regardless of who owns the destination), and
     - ``mkdir(mode=0o700, exist_ok=True)`` as a safety net for callers that
       run before ``ensure_workspace`` (e.g. unit tests with ``slot_uid=None``).
     """
     del slot_uid  # ownership is _chown_workspace's job; kept for call-site parity
-    tmpdir = workspace.root / ".op-tmp"
+    tmpdir = workspace.root / ".omp-tmp"
     try:
         st = tmpdir.lstat()
     except FileNotFoundError:
@@ -495,12 +587,12 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
     tests) or for the case where a runtime dir was deleted mid-process.
 
     Cargo/rustup/target caches live under ``/data/cache/*`` (container ENV)
-    and are group-shared via ``op``. Bun's install cache is explicitly
+    and are group-shared via ``omp``. Bun's install cache is explicitly
     workspace-private because bun chmod/chowns its cache root, which makes a
     cross-slot shared cache a permanent source of permission failures.
     """
     tmpdir = _prepare_slot_tmpdir(workspace, slot_uid)
-    xdg_root = workspace.root / ".op-xdg"
+    xdg_root = workspace.root / ".omp-xdg"
     xdg_data = xdg_root / "data"
     xdg_state = xdg_root / "state"
     xdg_cache = xdg_root / "cache"
@@ -508,7 +600,7 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
 
     for base in (xdg_data, xdg_state, xdg_cache):
         base.mkdir(parents=True, exist_ok=True)
-        (base / "op").mkdir(parents=True, exist_ok=True)
+        (base / "omp").mkdir(parents=True, exist_ok=True)
     bun_cache.mkdir(parents=True, exist_ok=True)
 
     return {
@@ -526,14 +618,14 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
     """Create the runtime dirs that ``_chown_workspace`` will hand to the slot.
 
     Runs immediately before ``_chown_workspace`` so the recursive chown sweep
-    picks up ``.op-tmp`` and the per-workspace XDG tree. Without this,
+    picks up ``.omp-tmp`` and the per-workspace XDG tree. Without this,
     ``_prepare_slot_runtime_env`` would create them later from the orchestrator
     process — leaving root-owned cache roots that bun/biome/cargo cannot
     chmod/utime, the original source of the recurring permission failures.
 
-    Symlink-safe on ``.op-tmp`` (replaces a planted non-directory in place).
+    Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
     """
-    tmpdir = ws_root / ".op-tmp"
+    tmpdir = ws_root / ".omp-tmp"
     try:
         st = tmpdir.lstat()
     except FileNotFoundError:
@@ -543,11 +635,11 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
             tmpdir.unlink()
     tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    xdg_root = ws_root / ".op-xdg"
+    xdg_root = ws_root / ".omp-xdg"
     for sub in ("data", "state", "cache"):
         base = xdg_root / sub
         base.mkdir(parents=True, exist_ok=True)
-        (base / "op").mkdir(parents=True, exist_ok=True)
+        (base / "omp").mkdir(parents=True, exist_ok=True)
     (xdg_root / "cache" / "bun-install").mkdir(parents=True, exist_ok=True)
 
 
@@ -609,8 +701,8 @@ def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None) -> None
 
     The worktree checkout itself is slot-private, but `.git` in a Git worktree
     points back into the shared clone pool. A retry may run as a different
-    `op-N` user, so the pool-side worktree gitdir, refs, reflogs, and object
-    directories must stay writable through the shared `op` group.
+    `omp-N` user, so the pool-side worktree gitdir, refs, reflogs, and object
+    directories must stay writable through the shared `omp` group.
     """
     if not _slot_permissions_active(slot_uid):
         return
@@ -718,8 +810,8 @@ def _stage_workspace_trash(ws_root: Path) -> tuple[Path, ...]:
         return ()
     staged = [p for p in ws_root.iterdir() if p.name.startswith(_TRASH_PREFIX)]
     candidates = [
-        ws_root / ".op-xdg" / "cache",
-        ws_root / ".op-tmp",
+        ws_root / ".omp-xdg" / "cache",
+        ws_root / ".omp-tmp",
         *_find_node_modules(ws_root / "repo"),
     ]
     trash_root: Path | None = None
@@ -784,20 +876,24 @@ class SandboxManager:
     def pool_path(self, repo: str) -> Path:
         return self.pool / repo.replace("/", "__")
 
-    def ensure_clone(self, *, repo: str, clone_url: str, default_branch: str) -> Path:
-        """Idempotent shared clone for `repo`.
+    def ensure_clone(
+        self,
+        *,
+        repo: str,
+        clone_url: str,
+        default_branch: str,
+        refresh: bool = True,
+    ) -> Path:
+        """Create or refresh the shared clone for `repo`.
 
         `clone_url` MUST be a plain `https://github.com/<owner>/<repo>.git`
         (no embedded credentials). Auth is supplied per-call by the transport.
         """
         target = self.pool_path(repo)
         if (target / ".git").exists() or (target / "HEAD").exists():
-            # Idempotent refresh. An older deploy may have baked a
-            # credentialed `https://user:pass@github.com/...` into
-            # `.git/config`; rewrite to the credential-free URL we now own
-            # before fetching so the PAT never persists on disk.
             self._reset_origin_url(target, clone_url)
-            self.transport.fetch_pool(repo=repo, pool_dir=target)
+            if refresh:
+                self.transport.fetch_pool(repo=repo, pool_dir=target)
             return target
         target.mkdir(parents=True, exist_ok=True)
         self.transport.clone_pool(
@@ -830,7 +926,7 @@ class SandboxManager:
         _safe_run(["git", "remote", "set-url", "origin", clone_url], cwd=repo_dir)
 
     # ---- per-issue workspace ----
-    def workspace_root(self, repo: str, number: int) -> Path:
+    def workspace_root(self, repo: str, number: int | str) -> Path:
         return self.root / workspace_key(repo, number)
 
     def ensure_workspace(
@@ -843,6 +939,9 @@ class SandboxManager:
         default_branch: str,
         existing_branch: str | None = None,
         pr_head: int | None = None,
+        pr_head_ref: str | None = None,
+        pr_head_sha: str | None = None,
+        pr_head_same_repo: bool = False,
         author_name: str,
         author_email: str,
         slot_uid: int | None = None,
@@ -854,7 +953,7 @@ class SandboxManager:
             pool = self.ensure_clone(repo=repo, clone_url=clone_url, default_branch=default_branch)
             ws_root = self.workspace_root(repo, number)
             repo_dir = ws_root / "repo"
-            session_dir = ws_root / ".op-session"
+            session_dir = ws_root / ".omp-session"
             context_dir = ws_root / "context"
             artifacts_dir = ws_root / "artifacts"
             for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
@@ -886,7 +985,14 @@ class SandboxManager:
                 workspace_prepared = True
             if not repo_exists:
                 if pr_head is not None:
-                    self.transport.fetch_pr_head(repo=repo, pool_dir=pool, pr_number=pr_head)
+                    self.transport.fetch_pr_head(
+                        repo=repo,
+                        pool_dir=pool,
+                        pr_number=pr_head,
+                        head_ref=pr_head_ref,
+                        head_sha=pr_head_sha,
+                        same_repo=pr_head_same_repo,
+                    )
                     _worktree_add(
                         ["git", "worktree", "add", "--detach", str(repo_dir), "FETCH_HEAD"],
                         pool=pool,
@@ -972,29 +1078,90 @@ class SandboxManager:
                 repo_full_name=repo,
                 issue_number=number,
             )
-            # Best-effort: hardlink pre-built natives in if we've cached this
-            # source state before. Runs AFTER the slot chown so the cache inode
-            # keeps its `root:op` ownership (the slot reads through group `op`);
-            # write-temp + rename in the napi build replaces with a new inode if
-            # the agent rebuilds, so the cached file is never mutated.
+            # Populate independent native artifact copies after workspace ownership is set.
+            self._populate_natives_cache(workspace, slot_uid=slot_uid)
+            return workspace
+
+    def ensure_release_workspace(
+        self,
+        *,
+        repo: str,
+        clone_url: str,
+        default_branch: str,
+        tag: str,
+        author_name: str,
+        author_email: str,
+        slot_uid: int | None = None,
+    ) -> Workspace:
+        """Create or reset the repository's reusable main-branch release worktree."""
+        with self._repo_lock(repo):
+            pool = self.ensure_clone(
+                repo=repo,
+                clone_url=clone_url,
+                default_branch=default_branch,
+                refresh=False,
+            )
+            self.transport.fetch_pool(repo=repo, pool_dir=pool)
+            ws_root = self.workspace_root(repo, "release")
+            repo_dir = ws_root / "repo"
+            session_dir = ws_root / f".omp-session-{tag}"
+            context_dir = ws_root / "context"
+            artifacts_dir = ws_root / "artifacts"
+            for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
+                path.mkdir(parents=True, exist_ok=True)
+
+            detach = ["git", "checkout", "--detach"]
+            detached = _safe_run(detach, cwd=pool)
+            if detached.returncode != 0:
+                raise GitCommandError(detach, detached.returncode, detached.stdout, detached.stderr)
+
+            if not (repo_dir / ".git").exists():
+                _worktree_add(
+                    [
+                        "git",
+                        "worktree",
+                        "add",
+                        "-B",
+                        default_branch,
+                        str(repo_dir),
+                        f"origin/{default_branch}",
+                    ],
+                    pool=pool,
+                    repo_dir=repo_dir,
+                )
+
+            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _provision_runtime_dirs(ws_root)
+            _chown_workspace(ws_root, slot_uid)
+            slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
+            slot_git_env = _git_env_for_repo(repo_dir)
+            commands = (
+                ["git", "checkout", "-B", default_branch, f"origin/{default_branch}"],
+                ["git", "reset", "--hard", f"origin/{default_branch}"],
+                ["git", "clean", "-fd"],
+                ["git", "config", "user.email", author_email],
+                ["git", "config", "user.name", author_name],
+            )
+            for command in commands:
+                proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
+                if proc.returncode != 0:
+                    raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
+            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            workspace = Workspace(
+                root=ws_root,
+                repo_dir=repo_dir,
+                session_dir=session_dir,
+                context_dir=context_dir,
+                artifacts_dir=artifacts_dir,
+                branch=default_branch,
+                repo_full_name=repo,
+                issue_number="release",
+            )
             self._populate_natives_cache(workspace, slot_uid=slot_uid)
             return workspace
 
     def _populate_natives_cache(self, workspace: Workspace, *, slot_uid: int | None = None) -> None:
-        """Try to hardlink cached pi-natives artifacts into the worktree.
-
-        Best-effort: any failure (no cache configured, non-git worktree,
-        cache miss, link error) is logged at debug and swallowed. The agent
-        falls back to a fresh napi build, exactly as it would without the
-        cache.
-
-        Post-populate, the populated `packages/natives/native/` directory
-        and the COPIED companion files are chowned to the slot so the slot
-        can rebuild via temp + rename in that directory. The hardlinked
-        `.node` files are LEFT at `root:op` ownership — chowning them
-        would chown the cache file too (shared inode), breaking the
-        cross-slot sharing model. The slot reads them via group `op`.
-        """
+        """Copy cached native artifacts into the worktree on a cache hit."""
         cache = self.natives_cache
         if cache is None:
             return
@@ -1013,16 +1180,14 @@ class SandboxManager:
             )
             return
         try:
-            hit = cache.populate_workspace(workspace.repo_full_name, key, native_dir)
+            owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
+            hit = cache.populate_workspace(workspace.repo_full_name, key, native_dir, owner=owner)
         except OSError as exc:
             log.warning(
                 "natives_cache populate failed",
                 extra={"workspace": workspace.workspace_key, "key": key, "err": str(exc)},
             )
             return
-        if hit is not None and _slot_permissions_active(slot_uid):
-            assert slot_uid is not None
-            self._chown_natives_for_slot(native_dir, hit, slot_uid=slot_uid)
         log.info(
             "natives_cache",
             extra={
@@ -1034,35 +1199,7 @@ class SandboxManager:
             },
         )
 
-    @staticmethod
-    def _chown_natives_for_slot(native_dir: Path, hit: CacheHit, *, slot_uid: int) -> None:
-        """Hand the populated native dir to the slot WITHOUT touching the
-        hardlinked `.node` inodes (those are shared with the cache).
-
-        Files whose names match a cached `.node` are skipped — they are
-        hardlinks back into the root:op cache and the slot reads them via
-        group `op`. Everything else (the directory itself, copied
-        companions) is chowned to the slot so the slot can rebuild via
-        temp + rename.
-        """
-        try:
-            os.chown(native_dir, slot_uid, slot_uid)
-        except OSError as exc:
-            log.warning("natives_cache chown dir failed", extra={"err": str(exc)})
-            return
-        node_basenames = {p.name for p in hit.files if p.name.endswith(".node")}
-        for child in native_dir.iterdir():
-            if child.name in node_basenames:
-                continue  # hardlink to cache — must not chown
-            try:
-                os.chown(child, slot_uid, slot_uid, follow_symlinks=False)
-            except OSError as exc:
-                log.warning(
-                    "natives_cache chown companion failed",
-                    extra={"file": str(child), "err": str(exc)},
-                )
-
-    def remove_workspace(self, *, repo: str, number: int) -> None:
+    def remove_workspace(self, *, repo: str, number: int | str) -> None:
         with self._repo_lock(repo):
             ws_root = self.workspace_root(repo, number)
             repo_dir = ws_root / "repo"
@@ -1101,7 +1238,7 @@ class SandboxManager:
             if ws_root.exists():
                 shutil.rmtree(ws_root, ignore_errors=True)
 
-    def reclaim_workspace_caches(self, *, repo: str, number: int) -> bool:
+    def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         """Strip re-creatable dependency caches from an idle workspace.
 
         Every task run reinstalls ``node_modules`` (see

@@ -1,17 +1,14 @@
 import type { SessionEntry } from "../session/session-entries";
-import { inferMetricUnitFromName, isBetter } from "./helpers";
+import { inferMetricUnitFromName } from "./helpers";
+import { currentResults, findBaselineMetric, isBetter } from "./results-data";
 import type { RunRow, SessionRow } from "./storage";
 import type {
 	AutoresearchControlEntryData,
 	AutoresearchRuntime,
-	ExperimentResult,
-	ExperimentState,
-	MetricDef,
-	MetricDirection,
-	NumericMetricMap,
 	ReconstructedControlState,
 	RuntimeStore,
 } from "./types";
+import type { ExperimentResult, ExperimentState, MetricDef, MetricDirection, NumericMetricMap } from "./tool-details";
 
 export function createExperimentState(): ExperimentState {
 	return {
@@ -53,40 +50,6 @@ export function createSessionRuntime(): AutoresearchRuntime {
 	};
 }
 
-export function cloneExperimentState(state: ExperimentState): ExperimentState {
-	return {
-		...state,
-		results: state.results.map(cloneResult),
-		secondaryMetrics: state.secondaryMetrics.map(metric => ({ ...metric })),
-		scopePaths: [...state.scopePaths],
-		offLimits: [...state.offLimits],
-		constraints: [...state.constraints],
-	};
-}
-
-function cloneResult(result: ExperimentResult): ExperimentResult {
-	return {
-		...result,
-		metrics: { ...result.metrics },
-		asi: result.asi ? structuredClone(result.asi) : undefined,
-		modifiedPaths: [...result.modifiedPaths],
-		scopeDeviations: [...result.scopeDeviations],
-	};
-}
-
-export function currentResults(results: ExperimentResult[], segment: number): ExperimentResult[] {
-	return results.filter(result => result.segment === segment);
-}
-
-export function findBaselineResult(results: ExperimentResult[], segment: number): ExperimentResult | null {
-	return currentResults(results, segment).find(result => result.status === "keep" && !result.flagged) ?? null;
-}
-
-export function findBaselineMetric(results: ExperimentResult[], segment: number): number | null {
-	const baseline = findBaselineResult(results, segment);
-	return baseline ? baseline.metric : null;
-}
-
 export function findBestKeptMetric(
 	results: ExperimentResult[],
 	segment: number,
@@ -100,35 +63,6 @@ export function findBestKeptMetric(
 		}
 	}
 	return best;
-}
-
-export function findBaselineRunNumber(results: ExperimentResult[], segment: number): number | null {
-	const baseline = findBaselineResult(results, segment);
-	if (!baseline) return null;
-	if (baseline.runNumber !== null) return baseline.runNumber;
-	const index = results.indexOf(baseline);
-	return index >= 0 ? index + 1 : null;
-}
-
-export function findBaselineSecondary(
-	results: ExperimentResult[],
-	segment: number,
-	knownMetrics: MetricDef[],
-): NumericMetricMap {
-	const baseline = findBaselineResult(results, segment);
-	const values: NumericMetricMap = baseline ? { ...baseline.metrics } : {};
-	for (const metric of knownMetrics) {
-		if (values[metric.name] !== undefined) continue;
-		for (const result of currentResults(results, segment)) {
-			if (result.flagged) continue;
-			const value = result.metrics[metric.name];
-			if (value !== undefined) {
-				values[metric.name] = value;
-				break;
-			}
-		}
-	}
-	return values;
 }
 
 export function sortedMedian(values: number[]): number {

@@ -1,8 +1,6 @@
-import { fetchAntigravityDiscoveryModels } from "../discovery/antigravity";
 import { fetchGeminiModels } from "../discovery/gemini";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl } from "../types";
-import { GEMINI_CLI_VARIANT_COLLAPSE_TABLE } from "../variant-collapse";
 
 export interface GoogleModelManagerConfig {
 	apiKey?: string;
@@ -17,19 +15,8 @@ export interface GoogleVertexModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
-export interface GoogleAntigravityModelManagerConfig {
-	oauthToken?: string;
-	endpoint?: string;
-	fetch?: FetchImpl;
-}
-
-export interface GoogleGeminiCliModelManagerConfig {
-	oauthToken?: string;
-	endpoint?: string;
-	fetch?: FetchImpl;
-}
-
-const CLOUD_CODE_ASSIST_ENDPOINT = "https://cloudcode-pa.googleapis.com";
+/** Rows whose cached effort ladder predates the native `minimal` drop (#10543). */
+const GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS = ["gemini-3.7-flash", "gemini-3.8-flash"] as const;
 
 function toDiscoveryFetch(fetchImpl: FetchImpl | undefined): typeof fetch | undefined {
 	if (!fetchImpl) {
@@ -47,6 +34,7 @@ export function googleModelManagerOptions(
 	const apiKey = config?.apiKey;
 	return {
 		providerId: "google",
+		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 		...(apiKey
 			? { fetchDynamicModels: () => fetchGeminiModels({ apiKey, fetch: toDiscoveryFetch(config?.fetch) }) }
 			: undefined),
@@ -54,54 +42,8 @@ export function googleModelManagerOptions(
 }
 
 export function googleVertexModelManagerOptions(_config?: GoogleVertexModelManagerConfig): ModelManagerOptions {
-	return { providerId: "google-vertex" };
-}
-
-export function googleAntigravityModelManagerOptions(
-	config?: GoogleAntigravityModelManagerConfig,
-): ModelManagerOptions<"google-gemini-cli"> {
-	const token = config?.oauthToken;
 	return {
-		providerId: "google-antigravity",
-		...(token
-			? {
-					fetchDynamicModels: () =>
-						fetchAntigravityDiscoveryModels({
-							token,
-							endpoint: config?.endpoint,
-							fetcher: toDiscoveryFetch(config?.fetch),
-						}),
-				}
-			: undefined),
-	};
-}
-
-export function googleGeminiCliModelManagerOptions(
-	config?: GoogleGeminiCliModelManagerConfig,
-): ModelManagerOptions<"google-gemini-cli"> {
-	const token = config?.oauthToken;
-	const endpoint = config?.endpoint ?? CLOUD_CODE_ASSIST_ENDPOINT;
-	return {
-		providerId: "google-gemini-cli",
-		...(token
-			? {
-					fetchDynamicModels: async () => {
-						const models = await fetchAntigravityDiscoveryModels({
-							token,
-							endpoint,
-							fetcher: toDiscoveryFetch(config?.fetch),
-							collapseTable: GEMINI_CLI_VARIANT_COLLAPSE_TABLE,
-						});
-						if (models === null) {
-							return null;
-						}
-						return models.map(m => ({
-							...m,
-							provider: "google-gemini-cli" as const,
-							baseUrl: endpoint,
-						}));
-					},
-				}
-			: undefined),
+		providerId: "google-vertex",
+		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 	};
 }

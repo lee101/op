@@ -3,10 +3,10 @@ import * as path from "node:path";
 import {
 	discoverGitLabDuoWorkflowRuntimeNamespace,
 	type GitLabDuoWorkflowNamespaceSelection,
-} from "@openpaths/catalog/discovery/gitlab-duo-workflow";
+} from "@oh-my-pi/pi-catalog/discovery/gitlab-duo-workflow";
 import * as AIError from "../error";
+import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	FetchImpl,
@@ -25,6 +25,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { toolWireSchema } from "../utils/schema/wire";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
+import { createInitialAssistantMessage } from "./assistant-stream";
 
 export const GITLAB_DUO_WORKFLOW_PROVIDER_ID = "gitlab-duo-agent";
 export const GITLAB_DUO_WORKFLOW_API = "gitlab-duo-agent";
@@ -41,7 +42,7 @@ const DEFAULT_GITLAB_DUO_WORKFLOW_TRACE_FILE = path.resolve(
 const GITLAB_DUO_WORKFLOW_CLIENT_TYPE = "node-websocket";
 /**
  * Idle deadline for the workflow WebSocket. The socket has no server-side
- * keepalive contract OP can rely on, so a connection silently going half-open
+ * keepalive contract OMP can rely on, so a connection silently going half-open
  * (proxy/LB drops the TCP link without delivering FIN/RST) would otherwise leave
  * `runGitLabDuoWorkflowSocket` waiting forever. If no frame arrives within this
  * window — before open or between checkpoints — the socket is aborted and the
@@ -64,7 +65,7 @@ const GITLAB_DUO_WORKFLOW_IDLE_TIMEOUT_MS = 90_000;
 const GITLAB_DUO_WORKFLOW_REST_TIMEOUT_MS = 30_000;
 /**
  * How many times a single stream may restart on a FRESH workflow after the server
- * reports its per-workflow step (graph-recursion) limit. Long OP tool-call loops
+ * reports its per-workflow step (graph-recursion) limit. Long OMP tool-call loops
  * legitimately overrun the cap; each restart resets the budget. Bounded so a task
  * that perpetually overruns degrades to a graceful stop instead of looping on quota.
  */
@@ -133,7 +134,7 @@ function buildGitLabDuoWorkflowGoalOverflowMessage(goalBytes: number): string {
 	return `prompt is too long: ${goalBytes} bytes exceeds the GitLab Duo Agent goal byte budget (soft ${GITLAB_DUO_WORKFLOW_GOAL_SOFT_OVERFLOW_BYTES}, hard ${GITLAB_DUO_WORKFLOW_GOAL_HARD_OVERFLOW_BYTES})`;
 }
 const GITLAB_DUO_WORKFLOW_LANGUAGE_SERVER_VERSION = "8.104.0";
-const GITLAB_DUO_WORKFLOW_AVAILABLE_MODELS_QUERY = `query op_gitlabDuoWorkflowAvailableModels($rootNamespaceId: GroupID!) {
+const GITLAB_DUO_WORKFLOW_AVAILABLE_MODELS_QUERY = `query omp_gitlabDuoWorkflowAvailableModels($rootNamespaceId: GroupID!) {
   aiChatAvailableModels(rootNamespaceId: $rootNamespaceId) {
     defaultModel { name ref }
     selectableModels { name ref }
@@ -149,8 +150,8 @@ export const GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES = [
 	"tool_call_approval",
 ] as const;
 
-const GITLAB_DUO_WORKFLOW_INLINE_AGENT_NAME = "op_agent";
-const GITLAB_DUO_WORKFLOW_INLINE_PROMPT_ID = "op_inline_prompt";
+const GITLAB_DUO_WORKFLOW_INLINE_AGENT_NAME = "omp_agent";
+const GITLAB_DUO_WORKFLOW_INLINE_PROMPT_ID = "omp_inline_prompt";
 // `on_agent_reasoning` is what makes the server tag an agent's pre-tool-call
 // commentary as `message_sub_type: "reasoning"` — the chain-of-thought the
 // official Duo CLI surfaces. An inline flow must opt in explicitly.
@@ -426,7 +427,7 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	options: GitLabDuoWorkflowOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const output = createAssistantMessage(model);
+	const output = createInitialAssistantMessage(model.api, model.provider, model.id);
 	stream.push({ type: "start", partial: output });
 	const state: GitLabDuoWorkflowStreamState = { stream, output, started: true };
 
@@ -556,7 +557,7 @@ export function buildGitLabDuoWorkflowStartRequest(
 
 // Build the inline ambient flow sent over the wire (Path B / `flowConfig`). The
 // server constructs the whole flow from this struct: a single agent component
-// whose system slot carries OP's own authoritative system prompt (no GitLab jinja
+// whose system slot carries OMP's own authoritative system prompt (no GitLab jinja
 // wrapper / project metadata) and `on_agent_reasoning` so pre-tool-call commentary
 // streams back as reasoning. `toolset: []` because MCP tools auto-attach from
 // `startRequest.mcpTools` when the workflow's `mcp_enabled` is true. The user slot
@@ -582,10 +583,72 @@ export function buildGitLabDuoWorkflowInlineFlowConfig(systemPrompt: string): Gi
 				name: GITLAB_DUO_WORKFLOW_INLINE_PROMPT_ID,
 				prompt_id: GITLAB_DUO_WORKFLOW_INLINE_PROMPT_ID,
 				unit_primitives: ["duo_agent_platform"],
-				prompt_template: { system: systemPrompt, user: "{{goal}}", placeholder: "history" },
+				prompt_template: {
+					system: sanitizeGitLabDuoWorkflowFlowPrompt(systemPrompt),
+					user: "{{goal}}",
+					placeholder: "history",
+				},
 			},
 		],
 	};
+}
+
+const GITLAB_DUO_WORKFLOW_MARKDOWN_COMMENT =
+	/(^|\\n|\n)\s*\[(?:\/\/|comment)\]:\s*(?:<[^>]*>|#|\S*)\s*\((?:[^)\\]|\\.)*\)/gi;
+// Python `\s` on `str` patterns also covers \x1c-\x1f and \x85; `re.IGNORECASE` folds ſ→s and ı/İ→i.
+const GITLAB_DUO_WORKFLOW_TAG_WS = String.raw`[\s\x1c-\x1f\x85]`;
+const GITLAB_DUO_WORKFLOW_DANGEROUS_TAGS = ["goal", "system", "truncated_tool_output", "truncation_notice"] as const;
+const GITLAB_DUO_WORKFLOW_TAG_PATTERNS = GITLAB_DUO_WORKFLOW_DANGEROUS_TAGS.map(tag => {
+	const name = tag.replace(/s/g, "[sſ]").replace(/i/g, "[iıİ]");
+	return {
+		tag,
+		plain: new RegExp(
+			String.raw`<${GITLAB_DUO_WORKFLOW_TAG_WS}*(\/?)${GITLAB_DUO_WORKFLOW_TAG_WS}*${name}${GITLAB_DUO_WORKFLOW_TAG_WS}*>`,
+			"giu",
+		),
+		escaped: new RegExp(
+			String.raw`\\{1,2}u003c${GITLAB_DUO_WORKFLOW_TAG_WS}*(\/?)${GITLAB_DUO_WORKFLOW_TAG_WS}*${name}${GITLAB_DUO_WORKFLOW_TAG_WS}*\\{1,2}u003e`,
+			"giu",
+		),
+	};
+});
+
+/**
+ * The Duo Workflow Service refuses an inline flow whose prompt text its
+ * `flow_config_prompts` sanitizers would change (ai-assist
+ * `duo_workflow_service/workflows/registry.py` runs `PromptSecurity` validate-only):
+ * the WebSocket closes with 4400 "Flow configuration failed security validation".
+ * The system prompt carries context files verbatim, so one HTML comment in an
+ * AGENTS.md fails every request — and any `<!--` also switches on a bleach pass that
+ * would escape every other tag in the prompt. Apply the service's rewrites first
+ * (removals before tag encoding, iterated to a fixed point) so its validator finds
+ * nothing to change.
+ */
+function sanitizeGitLabDuoWorkflowFlowPrompt(prompt: string): string {
+	let text = prompt.toWellFormed();
+	const maxPasses = text.length + 2;
+	for (let pass = 0; pass < maxPasses; pass++) {
+		let next = text
+			// Unicode tag characters (U+E0000–U+E007F) and Variation Selectors Supplement (U+E0100–U+E01EF), as UTF-16 surrogate pairs.
+			.replace(/\uDB40[\uDC00-\uDC7F\uDD00-\uDDEF]/g, "")
+			.replace(/\\udb40\\ud[c-f][0-9a-f]{2}/gi, "")
+			.replace(/<!--[\s\S]*?-->/g, "")
+			.replace(/\\+u003c!--|<!--/gi, "&lt;!--");
+		if (/\[(?:\/\/|comment)\]:/i.test(next)) {
+			// A marker left mid-line still makes the service decode `\u003c` escapes; a
+			// zero-width space keeps it readable but out of the service's pattern.
+			next = next
+				.replace(GITLAB_DUO_WORKFLOW_MARKDOWN_COMMENT, "$1")
+				.replace(/\[(\/\/|comment)\]:/gi, "[$1]\u200b:");
+		}
+		for (const { tag, plain, escaped } of GITLAB_DUO_WORKFLOW_TAG_PATTERNS) {
+			next = next.replace(plain, (_m, slash: string) => `&lt;${slash}${tag}&gt;`);
+			next = next.replace(escaped, (_m, slash: string) => `&lt;${slash}${tag}&gt;`);
+		}
+		if (next === text) return text;
+		text = next;
+	}
+	throw new Error("GitLab Duo flow prompt sanitization did not converge");
 }
 
 function buildGitLabDuoWorkflowStartMetadata(
@@ -785,14 +848,8 @@ function mapGitLabDuoWorkflowMcpToolCall(args: Record<string, unknown>): {
 function parseGitLabDuoWorkflowMcpArguments(value: unknown): Record<string, unknown> {
 	if (value === undefined) return {};
 	if (typeof value === "string") {
-		try {
-			const parsed = JSON.parse(value) as unknown;
-			return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-				? (parsed as Record<string, unknown>)
-				: {};
-		} catch {
-			return {};
-		}
+		const parsed = parseToolCallArguments(value);
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
 	}
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
@@ -810,7 +867,7 @@ function createGitLabDuoWorkflowProviderSessionState(): GitLabDuoWorkflowProvide
 		close: () => {
 			// Stop the server-side workflow before tearing down the socket. The session
 			// is being reset/disposed, so no resume will return the result; without this
-			// PATCH a workflow the server is still running on OP would be stranded.
+			// PATCH a workflow the server is still running on OMP would be stranded.
 			try {
 				state.active?.stop?.();
 			} catch {
@@ -915,12 +972,12 @@ function markGitLabDuoWorkflowSettingsEnsured(apiKey: string, baseUrl: string, c
 function hasGitLabDuoWorkflowExplicitNamespace(options: GitLabDuoWorkflowOptions): boolean {
 	return Boolean(
 		nonEmptyString(options.rootNamespaceId) ??
-			nonEmptyString(options.namespaceId) ??
-			nonEmptyString(Bun.env.GITLAB_DUO_NAMESPACE_ID) ??
-			nonEmptyString(options.projectId) ??
-			nonEmptyString(options.projectPath) ??
-			nonEmptyString(Bun.env.GITLAB_DUO_PROJECT_ID) ??
-			nonEmptyString(Bun.env.GITLAB_DUO_PROJECT_PATH),
+		nonEmptyString(options.namespaceId) ??
+		nonEmptyString(Bun.env.GITLAB_DUO_NAMESPACE_ID) ??
+		nonEmptyString(options.projectId) ??
+		nonEmptyString(options.projectPath) ??
+		nonEmptyString(Bun.env.GITLAB_DUO_PROJECT_ID) ??
+		nonEmptyString(Bun.env.GITLAB_DUO_PROJECT_PATH),
 	);
 }
 
@@ -1106,7 +1163,7 @@ async function runGitLabDuoWorkflow(
 				markGitLabDuoWorkflowSettingsEnsured(apiKey, baseUrl, options.cwd);
 			}
 		}
-		// The inline `ambient` flow fails server-side without a project, and OP has
+		// The inline `ambient` flow fails server-side without a project, and OMP has
 		// no project of its own, so auto-discover one when nothing is configured. Prefer
 		// the project the namespace was resolved from (the workspace git remote or an
 		// explicit project), so a group with multiple projects scopes to the actual
@@ -1296,6 +1353,21 @@ async function runGitLabDuoWorkflow(
 	let genericErrorRetries = 0;
 	let stallRestarts = 0;
 	let settledNormally = false;
+	/** Stop the current server-side workflow and continue on a fresh one (new id, no checkpoint replay). */
+	const restartOnFreshWorkflow = async (): Promise<void> => {
+		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+		workflowId = await createGitLabDuoWorkflow(
+			fetchImpl,
+			baseUrl,
+			apiKey,
+			createNamespaceId,
+			goal,
+			restProjectId,
+			workflowDefinition,
+			options.signal,
+		);
+		startPayload = { ...startPayload, workflowID: workflowId };
+	};
 	try {
 		for (let attempt = 0; attempt < 12; attempt++) {
 			const ws = openGitLabDuoWorkflowSocket(workflowConnection.baseUrl ?? baseUrl, {
@@ -1346,22 +1418,11 @@ async function runGitLabDuoWorkflow(
 			if (lastSocketResult === "timeout" && !timeoutReconnected) {
 				timeoutReconnected = true;
 				traceGitLabDuoWorkflow("websocket.idle_restart", { workflowId });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server caps each workflow at a fixed step (graph-recursion) limit.
-			// A long but healthy OP tool-call loop legitimately overruns it; that is
+			// A long but healthy OMP tool-call loop legitimately overruns it; that is
 			// not a real failure. Stop the exhausted run and create a FRESH workflow
 			// (a new id resets the step budget — unlike the timeout case, resending on
 			// the same id would not), then reopen the socket. The conversation so far
@@ -1374,18 +1435,7 @@ async function runGitLabDuoWorkflow(
 				stepLimitRestarts++;
 				state.stepLimitRequested = false;
 				traceGitLabDuoWorkflow("websocket.step_limit_restart", { workflowId, restart: stepLimitRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server emitted a fresh tool-call boundary whose `ui_chat_log` total did
@@ -1401,18 +1451,7 @@ async function runGitLabDuoWorkflow(
 				stallRestarts++;
 				state.stalledRequested = false;
 				traceGitLabDuoWorkflow("websocket.stall_restart", { workflowId, restart: stallRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server returned its de-identified catch-all FAILED — a wrapper over a
@@ -1429,18 +1468,7 @@ async function runGitLabDuoWorkflow(
 				// Clear the stashed message: it only surfaces if the retry also fails.
 				state.output.errorMessage = undefined;
 				traceGitLabDuoWorkflow("websocket.generic_error_retry", { workflowId, retry: genericErrorRetries });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// A retryable error that exhausted its retries must surface as a real error;
@@ -1583,7 +1611,7 @@ interface GitLabDuoWorkflowDiscoveredProject {
 	path: string;
 }
 
-// OP has no GitLab project of its own, but the inline `ambient` flow fails
+// OMP has no GitLab project of its own, but the inline `ambient` flow fails
 // server-side without a project context. When the caller did not configure a
 // project, discover one the credential can access: prefer a project inside the
 // resolved namespace group, then fall back to any membership project. Returns
@@ -1846,12 +1874,10 @@ function defaultGitLabDuoWorkflowWebSocketFactory(
 	url: string,
 	options: GitLabDuoWorkflowWebSocketFactoryOptions,
 ): GitLabDuoWorkflowWebSocketLike {
-	return new (
-		WebSocket as unknown as new (
-			url: string,
-			options: Bun.WebSocketOptions,
-		) => GitLabDuoWorkflowWebSocketLike
-	)(url, { headers: options.headers });
+	return new (WebSocket as unknown as new (
+		url: string,
+		options: Bun.WebSocketOptions,
+	) => GitLabDuoWorkflowWebSocketLike)(url, { headers: options.headers });
 }
 
 export function runGitLabDuoWorkflowSocket(
@@ -1951,6 +1977,25 @@ export function runGitLabDuoWorkflowSocket(
 	};
 	ws.onclose = event => {
 		traceGitLabDuoWorkflow("websocket.close", { code: event.code, reason: event.reason });
+		// GitLab closes with 4000 + an HTTP-like status when it rejects the session
+		// (4400 "Flow configuration failed security validation"); without this the
+		// rejection ended the turn as an empty stop and the agent retried it blindly.
+		if (event.code >= 4000 && event.code < 5000) {
+			const httpStatus = event.code - 4000;
+			const reasonSuffix = event.reason ? `: ${event.reason}` : "";
+			const error =
+				httpStatus >= 100 && httpStatus <= 599
+					? new AIError.ProviderHttpError(
+							`GitLab Duo Workflow closed the session with HTTP ${httpStatus} (WebSocket ${event.code})${reasonSuffix}`,
+							httpStatus,
+						)
+					: new AIError.ProviderResponseError(
+							`GitLab Duo Workflow closed the session (WebSocket ${event.code})${reasonSuffix}`,
+							{ provider: "gitlab-duo-agent", kind: "runtime" },
+						);
+			settle("closed", error);
+			return;
+		}
 		settle(state.lastApprovalStatus ? "approval" : "closed");
 	};
 	ws.onmessage = event => {
@@ -1992,7 +2037,7 @@ export function runGitLabDuoWorkflowSocket(
 				}
 				if (!handleSocketResult(result, data, pending)) {
 					// An `action` result stops the replay loop to hand the tool call back
-					// to OP. Clear the pause flag first: the live `onmessage` handler must
+					// to OMP. Clear the pause flag first: the live `onmessage` handler must
 					// process the resume continuation directly instead of buffering it
 					// (a buffered continuation would idle the turn until timeout).
 					if (active) active.paused = false;
@@ -2115,7 +2160,7 @@ async function handleGitLabDuoWorkflowSocketMessage(
 			getRecordString(event, "error") ?? getRecordString(event, "message") ?? status,
 		);
 		// The server caps each workflow at a fixed graph-recursion limit (DWS
-		// RECURSION_LIMIT). A long but healthy OP tool-call loop legitimately hits
+		// RECURSION_LIMIT). A long but healthy OMP tool-call loop legitimately hits
 		// it and surfaces as FAILED with this message. That is not a real failure —
 		// resume by starting a fresh workflow that continues the same conversation
 		// (the accumulated context/tool results replay via the goal envelope).
@@ -2224,39 +2269,19 @@ function buildGitLabMcpToolDefinition(tool: Tool): GitLabMcpToolDefinition {
 	// Register the tool under its BARE name (no `mcp__omp__` prefix). The server does
 	// not strip prefixes — it registers `_executable_tools` and binds the model schema
 	// under exactly the wire `name` (sanitize_llm_name only replaces illegal chars), so
-	// the name the model sees, the toolset key it is matched against, and OP's own
+	// the name the model sees, the toolset key it is matched against, and OMP's own
 	// tool docs must all be the same bare name. A prefixed wire name only forced the
-	// model to learn `mcp__omp__read` while OP docs say `read`, with no upside.
+	// model to learn `mcp__omp__read` while OMP docs say `read`, with no upside.
 	// `originalToolName`/`serverName` stay as MCP metadata; they are not the match key.
 	return {
 		name: tool.name,
 		originalToolName: tool.name,
-		serverName: "op",
+		serverName: "omp",
 		description: tool.description || "",
 		inputSchema: JSON.stringify(
 			schema && typeof schema === "object" ? schema : { type: "object", properties: {}, required: [] },
 		),
 		isApproved: true,
-	};
-}
-
-function createAssistantMessage(model: Model<Api>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
 	};
 }
 
@@ -2317,8 +2342,11 @@ function emitGitLabDuoWorkflowCheckpoint(
 		const contentByKey = state.checkpointAgentContentByKey ?? {};
 		const contentSignatures = state.checkpointAgentContentSignatures ?? {};
 		const previousContent = contentByKey[entry.messageKey];
-		const contentSignature = `${turnIndex}\u0000${entry.kind}\u0000${entry.content}`;
-		const contentOnlySignature = `${turnIndex}\u0000content\u0000${entry.content}`;
+		// Keyed by a content hash: every frame is a full snapshot, so keying on the
+		// text itself kept two copies of each message prefix seen per stream.
+		const contentHash = Bun.hash(entry.content).toString(36);
+		const contentSignature = `${turnIndex}\u0000${entry.kind}\u0000${contentHash}`;
+		const contentOnlySignature = `${turnIndex}\u0000content\u0000${contentHash}`;
 		const duplicateContent =
 			previousContent === undefined &&
 			(contentSignatures[contentSignature] === true || contentSignatures[contentOnlySignature] === true);
@@ -2552,9 +2580,9 @@ interface GitLabDuoWorkflowReplayMessage {
 // markers are a historical record, not a syntax to emit.
 const GITLAB_DUO_WORKFLOW_CHATML_HISTORY_NOTE = chatmlHistoryNote.trim();
 
-// The OP system prompt that rides the inline flow's `prompt_template.system` slot.
+// The OMP system prompt that rides the inline flow's `prompt_template.system` slot.
 // DWS wraps it in its own gateway boilerplate, but the slot content is delivered to
-// the model verbatim, so OP's authoritative rules go here directly — no redirect
+// the model verbatim, so OMP's authoritative rules go here directly — no redirect
 // preamble and no embedding inside the goal. When the goal is a multi-turn ChatML
 // transcript (not a lone bare-text prompt), append the history-note so the model does
 // not mimic the transcript's `<|im_start|>`/`<ran …>` markers as its own tool-call
@@ -2640,7 +2668,7 @@ function renderGitLabDuoWorkflowChatMlToolCall(toolCall: GitLabDuoWorkflowReplay
 	// context, so `<`/`>` need no escaping. Render as a past-tense `<ran NAME>` record:
 	// the tag names the tool, the body is just the arguments JSON (the `{name,arguments}`
 	// wrapper is dropped — it was the exact shape the model copied as a would-be live
-	// call). The call id is OP-internal wiring the model never reads (call→result pair
+	// call). The call id is OMP-internal wiring the model never reads (call→result pair
 	// by adjacency), so it is omitted to save bytes. `arguments` carries the `i` (intent)
 	// key only at live dispatch; on replay it is stripped (see gitLabDuoWorkflowAssistantToolCalls).
 	const args = JSON.stringify(toolCall.arguments) ?? "null";
@@ -2698,7 +2726,7 @@ function gitLabDuoWorkflowAssistantToolCalls(message: AssistantMessage): GitLabD
 	return toolCalls;
 }
 
-// The `i` key is OP's per-call intent narration (e.g. "Reading kernel smoke body").
+// The `i` key is OMP's per-call intent narration (e.g. "Reading kernel smoke body").
 // It is UI-time metadata describing the call as it is made; on replay the tool name
 // plus arguments already say what the call did, so the intent is dead transcript
 // weight. Drop it from the rendered history. (Live dispatch never reads the replayed
@@ -2901,7 +2929,7 @@ function resolveGitLabDuoWorkflowDefinition(
 	return configured;
 }
 
-// Every workflow definition OP ships is the inline ambient flow (Path B /
+// Every workflow definition OMP ships is the inline ambient flow (Path B /
 // `flowConfig`); the predicate is kept as a seam for future server-side flows.
 function isGitLabDuoWorkflowInlineFlow(workflowDefinition: GitLabDuoWorkflowDefinition): boolean {
 	void workflowDefinition;

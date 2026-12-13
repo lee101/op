@@ -1,52 +1,50 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { Model } from "@openpaths/ai/types";
-import { buildModel } from "@openpaths/catalog/build";
-import { readModelCache, writeModelCache } from "@openpaths/catalog/model-cache";
-import { removeWithRetries } from "../../utils/src/temp";
+import type { Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { testModel } from "./helpers/uai7";
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 
 function createModel(id: string, name: string): Model<"openai-completions"> {
-	return buildModel({
+	return testModel({
 		id,
 		name,
 		api: "openai-completions",
 		provider: "ollama-cloud",
 		baseUrl: "https://ollama.com/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-		},
 		contextWindow: 4096,
 		maxTokens: 1024,
 	});
 }
 
+function syntheticModel(id: string): ModelSpec<"openai-completions"> {
+	return {
+		id,
+		name: id,
+		api: "openai-completions",
+		provider: "synthetic",
+		baseUrl: "https://api.synthetic.new/openai/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	};
+}
+
+let tempDir: TempDir;
+let dbPath: string;
+
+beforeEach(async () => {
+	tempDir = await TempDir.create();
+	dbPath = tempDir.join("models.db");
+});
+afterEach(() => tempDir.remove());
+
 describe("model cache migrations", () => {
-	let tempDir = "";
-	let dbPath = "";
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-model-cache-"));
-		dbPath = path.join(tempDir, "models.db");
-	});
-
-	afterEach(async () => {
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-			tempDir = "";
-			dbPath = "";
-		}
-	});
-
 	it("invalidates and scrubs pre-v10 header-bearing cache rows", async () => {
 		const legacyModel = {
 			...createModel("legacy-cloud-model", "Legacy Cloud Model"),
@@ -70,7 +68,7 @@ describe("model cache migrations", () => {
 
 		const migrated = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, Date.now, dbPath);
 		expect(migrated).toBeNull();
-		expect((await fs.readFile(dbPath)).includes("legacy-cached-secret")).toBe(false);
+		expect((await Bun.file(dbPath).text()).includes("legacy-cached-secret")).toBe(false);
 
 		const replacementModel = createModel("fresh-cloud-model", "Fresh Cloud Model");
 		writeModelCache("ollama-cloud", Date.now(), [replacementModel], true, "static-v3", dbPath);
@@ -81,15 +79,12 @@ describe("model cache migrations", () => {
 	});
 
 	it("omits every model header before persisting (#5780)", () => {
-		const model = buildModel({
+		const model = testModel({
 			id: "gated-model",
 			name: "Gated Model",
 			api: "openai-completions",
 			provider: "runtime-ext",
 			baseUrl: "https://ext.example.com/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 4096,
 			maxTokens: 1024,
 			headers: {
@@ -117,5 +112,49 @@ describe("model cache migrations", () => {
 		expect(cached?.models[0]?.headers).toBeUndefined();
 		expect(cached?.headerOmittedModelIds).toEqual(["gated-model"]);
 		expect(cached?.unrestorableHeaderModelIds).toEqual(["gated-model"]);
+	});
+
+	it("fails closed and deletes corrupt header provenance", () => {
+		const model = createModel("corrupt-provenance", "Corrupt Provenance");
+		writeModelCache("runtime-ext", Date.now(), [model], true, "static-v1", dbPath);
+
+		const db = new Database(dbPath);
+		db.run("UPDATE model_cache SET header_omitted_model_ids = ? WHERE provider_id = ?", [
+			JSON.stringify({ invalid: "not-an-id-list" }),
+			"runtime-ext",
+		]);
+		db.close();
+
+		expect(readModelCache("runtime-ext", TTL_MS, Date.now, dbPath)).toBeNull();
+		const verified = new Database(dbPath, { readonly: true });
+		const row = verified
+			.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM model_cache WHERE provider_id = 'runtime-ext'")
+			.get();
+		verified.close();
+		expect(row?.count).toBe(0);
+	});
+});
+
+describe("model cache with authoritative provider discovery", () => {
+	it("prunes static-only models when provider discovery is authoritative", async () => {
+		const deprecatedModel = syntheticModel("hf:moonshotai/Kimi-K2.5");
+		const supportedModel = syntheticModel("hf:zai-org/GLM-5.1");
+
+		const result = await resolveProviderModels(
+			{
+				providerId: "synthetic",
+				staticModels: [deprecatedModel],
+				dynamicModelsAuthoritative: true,
+				fetchDynamicModels: async () => [supportedModel],
+				cacheDbPath: dbPath,
+			},
+			"online",
+		);
+
+		expect(result.stale).toBe(false);
+		expect(result.models.map(model => model.id)).toEqual(["hf:zai-org/GLM-5.1"]);
+		expect(readModelCache("synthetic", TTL_MS, Date.now, dbPath)?.models.map(model => model.id)).toEqual([
+			"hf:zai-org/GLM-5.1",
+		]);
 	});
 });

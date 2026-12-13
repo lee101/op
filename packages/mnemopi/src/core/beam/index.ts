@@ -4,6 +4,7 @@ import { ftsWeight, importanceWeight, maxEpisodeChars, proactiveLinkingEnabled, 
 import { closeQuietly, openDatabase } from "../../db";
 import { AnnotationStore } from "../annotations";
 import { EpisodicGraph } from "../episodic-graph";
+import type { VeracityConsolidator } from "../veracity-consolidation";
 import { hasPendingMigration, migrate as migrateTriplestoreSplit } from "../migrations/e6-triplestore-split";
 import {
 	consolidateToEpisodic,
@@ -28,6 +29,7 @@ import {
 	getContext,
 	getGlobalWorkingStats,
 	getWorkingStats,
+	compactGraphLinks,
 	importFromDict,
 	invalidate,
 	remember,
@@ -56,8 +58,12 @@ import type {
 	SleepResult,
 } from "./types";
 
+export { clipRecallContent } from "./recall";
 export { initBeam } from "./schema";
 export type * from "./types";
+
+/** Link cleanup budget after a sleep: consolidation is already the bank's maintenance step, so it takes a larger slice. */
+const SLEEP_LINK_COMPACTION_MS = 250;
 
 const DEFAULT_CONFIG: BeamConfig = {
 	workingMemoryLimit: 1000,
@@ -71,6 +77,20 @@ const DEFAULT_CONFIG: BeamConfig = {
 	maxEpisodeChars: 100_000,
 	proactiveLinking: false,
 };
+
+/** Adapts an {@link AnnotationStore} on `db` to the beam annotations surface; the default when callers inject none. */
+export function buildBeamAnnotations(db: Database, dbPath: string | undefined): BeamMemoryState["annotations"] {
+	const annotationStore = new AnnotationStore({ db, dbPath });
+	return {
+		add: (memoryId, kind, value, writeOptions) =>
+			annotationStore.add(memoryId, kind, value, writeOptions?.source, writeOptions?.confidence),
+		addMany: (memoryId, kind, values, writeOptions) =>
+			annotationStore.addMany(memoryId, kind, values, writeOptions?.source, writeOptions?.confidence),
+		queryByMemory: (memoryId, kind) => annotationStore.queryByMemory(memoryId, kind),
+		queryByKind: (kind, value) => annotationStore.queryByKind(kind, { value }),
+		getDistinctValues: kind => annotationStore.getDistinctValues(kind),
+	};
+}
 
 function normalizeConfig(options: BeamMemoryOptions): BeamConfig {
 	const configured = options.config ?? {};
@@ -87,6 +107,10 @@ function normalizeConfig(options: BeamMemoryOptions): BeamConfig {
 		localLlmEnabled: configured.localLlmEnabled ?? DEFAULT_CONFIG.localLlmEnabled,
 		maxEpisodeChars: configured.maxEpisodeChars ?? maxEpisodeChars(),
 		proactiveLinking,
+		// Left `undefined` when unset so the process-wide default (`configureRecallFeatures`)
+		// is consulted at recall time; the env vars still win over both.
+		polyphonicRecall: options.polyphonicRecall ?? configured.polyphonicRecall,
+		enhancedRecall: options.enhancedRecall ?? configured.enhancedRecall,
 	};
 }
 function autoMigrateAnnotations(db: Database, dbPath: string | undefined): void {
@@ -119,7 +143,8 @@ export class BeamMemory implements BeamMemoryState {
 	readonly annotations: BeamMemoryState["annotations"];
 	readonly triples: BeamMemoryState["triples"];
 	readonly episodicGraph: unknown | null;
-	readonly veracityConsolidator: unknown | null;
+	/** Created on first polyphonic use (see `ensureVeracityConsolidator`); `null` until then. */
+	veracityConsolidator: VeracityConsolidator | null = null;
 	readonly caches: BeamCaches;
 	readonly config: BeamConfig;
 	readonly pendingExtractions: Set<Promise<void>> = new Set();
@@ -171,20 +196,12 @@ export class BeamMemory implements BeamMemoryState {
 		if (options.annotations !== undefined) {
 			this.annotations = options.annotations;
 		} else {
-			const annotationStore = new AnnotationStore({ db: this.db, dbPath: this.dbPath });
-			this.annotations = {
-				add: (memoryId, kind, value, writeOptions) =>
-					annotationStore.add(memoryId, kind, value, writeOptions?.source, writeOptions?.confidence),
-				addMany: (memoryId, kind, values, writeOptions) =>
-					annotationStore.addMany(memoryId, kind, values, writeOptions?.source, writeOptions?.confidence),
-				queryByMemory: (memoryId, kind) => annotationStore.queryByMemory(memoryId, kind),
-				queryByKind: (kind, value) => annotationStore.queryByKind(kind, { value }),
-				getDistinctValues: kind => annotationStore.getDistinctValues(kind),
-			};
+			this.annotations = buildBeamAnnotations(this.db, this.dbPath);
 		}
 		this.triples = options.triples ?? null;
 		this.episodicGraph = new EpisodicGraph({ db: this.db, dbPath: this.dbPath });
-		this.veracityConsolidator = null;
+		// `veracityConsolidator` stays null: its tables are only created once polyphonic
+		// recall is used, so the default path does no extra DDL or writes.
 		this.caches = {
 			timestampParse: new Map<string, Date>(),
 			extractionBuffer: [],
@@ -201,7 +218,7 @@ export class BeamMemory implements BeamMemoryState {
 
 	async flushExtractions(): Promise<void> {
 		while (this.pendingExtractions.size > 0) {
-			await Promise.allSettled([...this.pendingExtractions]);
+			await Promise.allSettled(this.pendingExtractions);
 		}
 	}
 
@@ -323,11 +340,15 @@ export class BeamMemory implements BeamMemoryState {
 	}
 
 	sleep(dryRun = false): SleepResult {
-		return sleep(this, dryRun);
+		const result = sleep(this, dryRun);
+		if (!dryRun) compactGraphLinks(this, SLEEP_LINK_COMPACTION_MS);
+		return result;
 	}
 
 	sleepAllSessions(dryRun = false): SleepResult {
-		return sleepAllSessions(this, dryRun);
+		const result = sleepAllSessions(this, dryRun);
+		if (!dryRun) compactGraphLinks(this, SLEEP_LINK_COMPACTION_MS);
+		return result;
 	}
 
 	getConsolidationLog(limit = 10): unknown[] {

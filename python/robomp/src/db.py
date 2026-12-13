@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -29,6 +29,8 @@ IssueState = Literal[
     "abandoned",
 ]
 
+ReleaseState = Literal["awaiting_ci", "fixing", "green", "failed", "superseded"]
+
 SCHEMA = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -47,7 +49,9 @@ CREATE TABLE IF NOT EXISTS events (
   last_error    TEXT,
   started_at    TEXT,
   finished_at   TEXT,
-  model         TEXT
+  model         TEXT,
+  crash_count   INTEGER NOT NULL DEFAULT 0,
+  resume_on_start INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS events_state_received
@@ -67,6 +71,23 @@ CREATE TABLE IF NOT EXISTS issues (
   classification TEXT,         -- bug|enhancement|question|proposal|documentation|wontfix|invalid|duplicate
   updated_at     TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS releases (
+  key             TEXT PRIMARY KEY,
+  repo            TEXT NOT NULL,
+  tag             TEXT NOT NULL,
+  version         TEXT NOT NULL,
+  state           TEXT NOT NULL
+    CHECK (state IN ('awaiting_ci','fixing','green','failed','superseded')),
+  current_sha     TEXT NOT NULL,
+  last_failed_sha TEXT,
+  rounds          INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT,
+  session_dir     TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS releases_repo ON releases(repo, updated_at);
 
 CREATE TABLE IF NOT EXISTS tool_calls (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -206,6 +227,24 @@ class IssueRow:
 
 
 @dataclass(slots=True, frozen=True)
+class ReleaseRow:
+    """Durable state for one release tag's CI repair loop."""
+
+    key: str
+    repo: str
+    tag: str
+    version: str
+    state: ReleaseState
+    current_sha: str
+    last_failed_sha: str | None
+    rounds: int
+    last_error: str | None
+    session_dir: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True, frozen=True)
 class StagedReviewComment:
     id: int
     issue_key: str
@@ -229,6 +268,23 @@ def _event_row_from_db_row(row: sqlite3.Row) -> EventRow:
         state=row["state"],
         attempts=int(row["attempts"]),
         last_error=row["last_error"],
+    )
+
+
+def _release_row_from_db_row(row: sqlite3.Row) -> ReleaseRow:
+    return ReleaseRow(
+        key=row["key"],
+        repo=row["repo"],
+        tag=row["tag"],
+        version=row["version"],
+        state=row["state"],
+        current_sha=row["current_sha"],
+        last_failed_sha=row["last_failed_sha"],
+        rounds=int(row["rounds"]),
+        last_error=row["last_error"],
+        session_dir=row["session_dir"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
     )
 
 
@@ -286,6 +342,7 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA)
+        with self._txn():
             self._migrate()
 
     def _migrate(self) -> None:
@@ -298,6 +355,13 @@ class Database:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
         if "available_at" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN available_at TEXT")
+        if "crash_count" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN crash_count INTEGER NOT NULL DEFAULT 0")
+        if "resume_on_start" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN resume_on_start INTEGER NOT NULL DEFAULT 0")
+            # Older versions could leave either kind of interruption running.
+            # Give those deliveries one immediate resume to preserve upgrades.
+            self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
 
     def close(self) -> None:
         with self._lock:
@@ -381,7 +445,8 @@ class Database:
             if row is None:
                 return None
             conn.execute(
-                "UPDATE events SET state='running', attempts=attempts+1, started_at=? WHERE delivery_id=?",
+                "UPDATE events SET state='running', attempts=attempts+1, resume_on_start=0, started_at=? "
+                "WHERE delivery_id=?",
                 (now, row["delivery_id"]),
             )
             return EventRow(
@@ -415,13 +480,37 @@ class Database:
                 (model, delivery_id),
             )
 
-    def reset_stuck_running(self) -> int:
-        """Recover events that were running at shutdown."""
+    def mark_event_for_resume(self, delivery_id: str) -> None:
+        """Allow a deliberately interrupted running delivery to resume without backoff."""
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE events SET state='queued', available_at=NULL WHERE state='running'",
+            self._conn.execute(
+                "UPDATE events SET resume_on_start=1 WHERE delivery_id=? AND state='running'",
+                (delivery_id,),
             )
-            return cur.rowcount
+
+    def reset_stuck_running(self, *, max_retries: int, retry_delay_seconds: Callable[[int], float]) -> int:
+        """Resolve running deliveries at boot, budgeting only abrupt orchestrator exits."""
+        with self._txn() as conn:
+            resumed = conn.execute(
+                "UPDATE events SET state='queued', available_at=NULL, resume_on_start=0 "
+                "WHERE state='running' AND resume_on_start=1"
+            ).rowcount
+            crashed = conn.execute("SELECT delivery_id, crash_count FROM events WHERE state='running'").fetchall()
+            for row in crashed:
+                crash_count = row["crash_count"] + 1
+                error = f"Orchestrator exited while the event was running (crash {crash_count})"
+                if crash_count <= max_retries:
+                    state, available_at, finished_at = "queued", _utc_after(retry_delay_seconds(crash_count)), None
+                    error += "; retry scheduled"
+                else:
+                    state, available_at, finished_at = "failed", None, _utcnow()
+                    error += "; crash retry budget exhausted"
+                conn.execute(
+                    "UPDATE events SET state=?, crash_count=?, last_error=?, available_at=?, finished_at=? "
+                    "WHERE delivery_id=?",
+                    (state, crash_count, error, available_at, finished_at, row["delivery_id"]),
+                )
+            return resumed + len(crashed)
 
     def list_events(self, *, limit: int = 50) -> list[EventRow]:
         with self._lock:
@@ -593,7 +682,7 @@ class Database:
         """Snapshot of currently-running events.
 
         Returns elapsed-time inputs (`started_at`) plus per-run telemetry:
-        - `model`: the op model the worker picked for this run, set after
+        - `model`: the omp model the worker picked for this run, set after
           `pick_model()` so it reflects the actual pool selection.
         - `last_tool` / `last_tool_ts`: the most recent host-tool call audited
           on the same `issue_key` since `started_at`. Scoping by start time
@@ -723,6 +812,108 @@ class Database:
             )
             return cur.rowcount > 0
 
+    # ---- releases ----
+    def upsert_release(
+        self,
+        *,
+        repo: str,
+        tag: str,
+        version: str,
+        current_sha: str,
+        session_dir: str | None,
+    ) -> ReleaseRow:
+        """Create release state once and preserve later lifecycle transitions."""
+        key = f"{repo}#{tag}"
+        now = _utcnow()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO releases
+                  (key, repo, tag, version, state, current_sha, session_dir, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'awaiting_ci', ?, ?, ?, ?)
+                """,
+                (key, repo, tag, version, current_sha, session_dir, now, now),
+            )
+        row = self.get_release(key)
+        assert row is not None
+        return row
+
+    def get_release(self, key: str) -> ReleaseRow | None:
+        """Return state for one repository tag."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
+                       rounds, last_error, session_dir, created_at, updated_at
+                FROM releases
+                WHERE key=?
+                """,
+                (key,),
+            ).fetchone()
+        return _release_row_from_db_row(row) if row is not None else None
+
+    def get_active_release(self, repo: str) -> ReleaseRow | None:
+        """Return the newest release still awaiting or repairing CI."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
+                       rounds, last_error, session_dir, created_at, updated_at
+                FROM releases
+                WHERE repo=? AND state IN ('awaiting_ci','fixing')
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (repo,),
+            ).fetchone()
+        return _release_row_from_db_row(row) if row is not None else None
+
+    def set_release_state(self, key: str, state: ReleaseState, *, error: str | None = None) -> None:
+        """Transition a release and replace its surfaced error."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE releases SET state=?, last_error=?, updated_at=? WHERE key=?",
+                (state, error, _utcnow(), key),
+            )
+
+    def set_release_sha(self, key: str, sha: str) -> None:
+        """Record the tag's current authoritative commit."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE releases SET current_sha=?, updated_at=? WHERE key=?",
+                (sha, _utcnow(), key),
+            )
+
+    def bump_release_round(self, key: str, *, failed_sha: str) -> ReleaseRow:
+        """Start another fix round for a failing release commit."""
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE releases
+                SET rounds=rounds+1, last_failed_sha=?, state='fixing', last_error=NULL, updated_at=?
+                WHERE key=?
+                """,
+                (failed_sha, _utcnow(), key),
+            )
+        row = self.get_release(key)
+        assert row is not None
+        return row
+
+    def list_releases(self, limit: int = 50) -> list[ReleaseRow]:
+        """List recently updated releases."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT key, repo, tag, version, state, current_sha, last_failed_sha,
+                       rounds, last_error, session_dir, created_at, updated_at
+                FROM releases
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [_release_row_from_db_row(row) for row in rows]
+
     # ---- issues ----
     def upsert_issue(
         self,
@@ -768,7 +959,8 @@ class Database:
                 (pr_number, _utcnow(), key),
             )
 
-    def set_issue_classification(self, key: str, classification: str) -> None:
+    def set_issue_classification(self, key: str, classification: str | None) -> None:
+        """Record the triage primary type; `None` clears it so the next triage starts fresh."""
         with self._lock:
             self._conn.execute(
                 "UPDATE issues SET classification=?, updated_at=? WHERE key=?",
@@ -1266,8 +1458,10 @@ class Database:
         author: str | None = None,
         limit: int = 10,
     ) -> list[IssueIndexEntry]:
-        """Query the local index. Keywords go through FTS5 (bm25-ranked, AND
-        semantics); the remaining filters are exact. With no keywords, results
+        """Query the local index. Keywords go through FTS5 with OR semantics,
+        bm25-ranked with title hits weighted 3x, so rows matching more and
+        rarer terms come first and one absent synonym never empties the
+        result; the remaining filters are exact. With no keywords, results
         order by `updated_at` descending.
         """
         conds = ["i.repo = ?"]
@@ -1291,11 +1485,11 @@ class Database:
         with self._lock:
             if terms:
                 # Quote every term so reporter text can never inject FTS5 syntax.
-                match = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
                 sql = (
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {' AND '.join(conds)} "
-                    "ORDER BY bm25(issue_index_fts) LIMIT ?"
+                    "ORDER BY bm25(issue_index_fts, 3.0, 1.0) LIMIT ?"
                 )
                 rows = self._conn.execute(sql, (match, *params, limit)).fetchall()
             else:

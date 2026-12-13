@@ -1,22 +1,35 @@
-import { type } from "@openpaths/optype";
+import { type } from "@oh-my-pi/omptype";
+import { revisionAtLeast } from "../compat/revision";
+import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { FetchImpl, Model, ModelSpec } from "../types";
+import {
+	type FetchImpl,
+	type Model,
+	type ModelSpec,
+	SAMPLING_PARAMETER_NAMES,
+	STANDARD_SAMPLING_PARAMETERS,
+} from "../types";
 import { discoveryFetch } from "../utils";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_MAX_PAGES = 25;
 
+// Hoisted: constructing type("string")/type("number") per property per row
+// builds a fresh schema (~2 closures + 13 slots) on a discovery hot path.
+const stringSchema = type("string");
+const numberSchema = type("number");
+
 const resilientString = type("unknown").pipe(val => {
 	if (val === undefined) return undefined;
-	const out = type("string")(val);
+	const out = stringSchema(val);
 	return out instanceof type.errors ? undefined : out;
 });
 
 const resilientNumber = type("unknown").pipe(val => {
 	if (val === undefined) return undefined;
-	const out = type("number")(val);
+	const out = numberSchema(val);
 	return out instanceof type.errors ? undefined : out;
 });
 
@@ -26,6 +39,7 @@ const geminiModelListItemSchema = type({
 	"supportedGenerationMethods?": "string[]",
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
+	"topK?": resilientNumber,
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -192,6 +206,12 @@ function normalizeModel(
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
 	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
 	const name = normalizeModelName(item.displayName, reference?.name ?? id);
+	// The ListModels contract disallows a top-k override when the model has no topK default.
+	const compat = {
+		...reference?.compat,
+		samplingParameters:
+			item.topK !== undefined && item.topK > 0 ? SAMPLING_PARAMETER_NAMES : STANDARD_SAMPLING_PARAMETERS,
+	};
 
 	if (reference) {
 		return {
@@ -201,6 +221,7 @@ function normalizeModel(
 			baseUrl,
 			contextWindow,
 			maxTokens,
+			compat,
 		};
 	}
 	return {
@@ -209,11 +230,12 @@ function normalizeModel(
 		api: "google-generative-ai",
 		provider: "google",
 		baseUrl,
-		reasoning: inferReasoningFromGeminiId(id),
-		input: inferInputFromGeminiId(id),
+		reasoning: inferReasoningFromIdentity(id),
+		input: inferInputFromIdentity(id),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
 		maxTokens,
+		compat,
 	};
 }
 
@@ -240,21 +262,19 @@ function supportsTextGeneration(methods: string[] | undefined): boolean {
 	return methods.some(method => method === "generateContent");
 }
 
-function inferReasoningFromGeminiId(id: string): boolean {
-	const normalized = id.toLowerCase();
-	if (normalized.includes("thinking")) {
-		return true;
-	}
-	if (normalized.includes("pro") || normalized.includes("2.5")) {
-		return true;
-	}
-	return false;
+// Rows without a bundled reference carry no capability metadata, so these seeds
+// come from the classified identity; `-thinking` stays a token check because the
+// experimental `*-thinking-exp` ids carry it mid-name, where the collapse
+// vocabulary's thinking suffix does not reach.
+function inferReasoningFromIdentity(id: string): boolean {
+	if (id.toLowerCase().includes("thinking")) return true;
+	const identity = classifyModel("google", id, { lenient: true });
+	return identity.class === "gemini" && (identity.family === "pro" || revisionAtLeast(identity.revision, "2.5"));
 }
 
-function inferInputFromGeminiId(id: string): ("text" | "image")[] {
+function inferInputFromIdentity(id: string): ("text" | "image")[] {
+	if (classifyModel("google", id, { lenient: true }).class === "gemini") return ["text", "image"];
+	// residue: non-Gemini rows only name image input as a capability token.
 	const normalized = id.toLowerCase();
-	if (normalized.includes("vision") || normalized.includes("image") || normalized.includes("gemini")) {
-		return ["text", "image"];
-	}
-	return ["text"];
+	return normalized.includes("vision") || normalized.includes("image") ? ["text", "image"] : ["text"];
 }

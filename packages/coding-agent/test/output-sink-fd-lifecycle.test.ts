@@ -1,133 +1,206 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { OutputSink } from "@openpaths/coding-agent/session/streaming-output";
-import { removeWithRetries } from "@openpaths/utils";
+import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
+import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
+import { flush } from "./helpers/fake-clock";
+import { spillTo } from "./helpers/spill";
+import { toolText } from "./helpers/tool-text";
 
-const createdTempDirs: string[] = [];
+afterEach(() => vi.restoreAllMocks());
 
-async function createTempDir(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "output-sink-fd-"));
-	createdTempDirs.push(dir);
-	return dir;
+type SinkOptions = ConstructorParameters<typeof OutputSink>[0];
+const CHUNK = `${"x".repeat(64)}\n`;
+const INCOMPLETE = "not saved completely";
+const LINK = /local:\/\/\d+\.log/;
+
+function outputSink(path: string, id: string, options: SinkOptions = {}) {
+	return new OutputSink({ allocateArtifact: spillTo(path, id), spillThreshold: 4, ...options });
 }
 
-afterEach(async () => {
-	vi.restoreAllMocks();
-	for (const dir of createdTempDirs.splice(0)) {
-		await removeWithRetries(dir);
-	}
-});
+function artifactNotice(summary: OutputSummary) {
+	return formatOutputNotice(outputMeta().truncationFromSummary(summary, { direction: "tail" }).get());
+}
 
-// Force a spill on the first push: a tiny threshold plus a chunk larger than it
-// kicks off the async artifact `Bun.FileSink` creation. dump()/dispose() both
-// await that in-flight creation internally, so no wall-clock wait is needed to
-// observe the fd being opened and then closed.
-function spill(sink: OutputSink): void {
-	sink.push(`${"x".repeat(64)}\n`);
+/** Sink spilling to `<tmp>/<id>.txt` whose artifact writer is spied, retaining real file/descriptor behavior. */
+function instrumented(id: string, options: SinkOptions = {}) {
+	const temp = TempDir.createSync("output-sink-fd-");
+	const artifactPath = temp.join(`${id}.txt`);
+	const file = Bun.file(artifactPath);
+	const writer = file.writer();
+	vi.spyOn(file, "writer").mockReturnValue(writer);
+	const realFile = Bun.file.bind(Bun);
+	vi.spyOn(Bun, "file").mockImplementation((source, opts) =>
+		source === artifactPath ? file : realFile(source as string, opts),
+	);
+	const write = writer.write.bind(writer);
+	const close = writer.end.bind(writer);
+	const end = vi.spyOn(writer, "end");
+	return {
+		temp,
+		writer,
+		write,
+		close,
+		end,
+		sink: outputSink(artifactPath, id, options),
+		text: () => realFile(artifactPath).text(),
+		[Symbol.dispose]: () => temp[Symbol.dispose](),
+	};
+}
+
+/** The artifact failed: no recovery id, and the notice says so without a link. */
+function expectLost(summary: OutputSummary, error: OutputSummary["artifactError"]) {
+	expect(summary.artifactError).toBe(error);
+	expect(summary.artifactId).toBeUndefined();
+	const notice = artifactNotice(summary);
+	expect(notice).toContain(INCOMPLETE);
+	expect(notice).not.toMatch(LINK);
+	return notice;
 }
 
 describe("OutputSink fd lifecycle", () => {
 	test("dispose() releases the spill descriptor on error/abort paths that skip dump()", async () => {
-		const dir = await createTempDir();
-		const skill = path.join(dir, "SKILL.md");
+		using temp = TempDir.createSync("output-sink-fd-");
+		const skill = temp.join("SKILL.md");
 		await Bun.write(skill, "# skill\n");
-
-		// Cross the 64-descriptor limit used by the leak repro. More iterations do
-		// not strengthen that boundary and only multiply serial file I/O.
+		// Cross the 64-descriptor limit used by the leak repro.
 		for (let i = 0; i < 72; i++) {
-			const artifactPath = path.join(dir, `spill-${i}.txt`);
-			const sink = new OutputSink({ artifactPath, artifactId: `art-${i}`, spillThreshold: 16 });
-			spill(sink);
-			// Error/abort path: bail without dump().
+			const artifactPath = temp.join(`spill-${i}.txt`);
+			const sink = outputSink(artifactPath, `art-${i}`, { spillThreshold: 16 });
+			sink.push(CHUNK);
 			await sink.dispose();
-			// Descriptor released → the artifact is closed, complete, and readable,
-			// and the unrelated skill read never hits EMFILE.
-			const content = await Bun.file(artifactPath).text();
-			expect(content).toContain("x".repeat(64));
+			// Descriptor released → artifact complete and readable; the skill read never hits EMFILE.
+			expect(await Bun.file(artifactPath).text()).toContain("x".repeat(64));
 			await Bun.file(skill).text();
 		}
 	});
 
-	test("dump() then dispose() closes the sink exactly once", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "spill.txt");
-		const sink = new OutputSink({ artifactPath, artifactId: "once", spillThreshold: 16 });
-		spill(sink);
+	test.each([false, true])("closes once and drops late chunks (dump first: %s)", async dumpFirst => {
+		using h = instrumented("spill", { spillThreshold: 16 });
+		h.sink.push(CHUNK);
+		if (dumpFirst) expect(await h.sink.dump()).toMatchObject({ artifactId: "spill", truncated: true });
+		await h.sink.dispose();
+		h.sink.push("late chunk");
+		await h.sink.dispose();
+		expect(h.end).toHaveBeenCalledTimes(1);
+		expect(await h.text()).toBe(CHUNK);
+	});
 
+	test("dispose() preserves cancellation cleanup when capped tail replay fails", async () => {
+		using h = instrumented("capped", { spillThreshold: 16, artifactMaxBytes: 40, artifactHeadBytes: 20 });
+		vi.spyOn(h.writer, "write").mockImplementation(chunk => {
+			if (typeof chunk === "string" && chunk.includes("[ARTIFACT TRUNCATED")) throw new Error("disk write failure");
+			return h.write(chunk);
+		});
+		h.sink.push("h".repeat(30));
+		h.sink.push("t".repeat(60));
+		await h.sink.dispose();
+		await h.sink.dispose();
+		h.sink.push("late callback");
+
+		const summary = await h.sink.dump();
+		expect(summary.output).toBe("t".repeat(16));
+		expectLost(summary, "flush");
+		expect(h.end).toHaveBeenCalledTimes(1);
+		expect(await h.text()).toBe("h".repeat(20));
+	});
+
+	test("an artifact open failure is terminal even when its target becomes writable", async () => {
+		using temp = TempDir.createSync("output-sink-fd-");
+		const artifactPath = temp.join("blocked");
+		await fs.mkdir(artifactPath);
+		const sink = outputSink(artifactPath, "incomplete");
+		sink.push("lost-before-failure");
+		// Let the spill claim settle so the open fails before the target changes.
+		await flush();
+		await fs.rmdir(artifactPath);
+		sink.push("tail");
 		const summary = await sink.dump();
-		expect(summary.artifactId).toBe("once");
-		expect(summary.truncated).toBe(true);
-
-		// dispose() after dump() must be a harmless idempotent no-op — no throw
-		// from double-closing the underlying FileSink.
-		await sink.dispose();
-
-		const content = await Bun.file(artifactPath).text();
-		expect(content).toContain("x".repeat(64));
+		expect(summary.output).toBe("tail");
+		expectLost(summary, "open");
+		expect(await Bun.file(artifactPath).exists()).toBe(false);
 	});
 
-	test("push() after finalize is dropped and never resurrects the descriptor", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "spill.txt");
-		const sink = new OutputSink({ artifactPath, artifactId: "drop", spillThreshold: 16 });
-		spill(sink);
-		await sink.dispose();
-
-		// A late chunk (e.g. a native callback firing after the error path tore
-		// down) must not reopen a fresh spill sink.
-		sink.push(`${"y".repeat(64)}\n`);
-		await sink.dispose();
-
-		const content = await Bun.file(artifactPath).text();
-		expect(content).not.toContain("y".repeat(64));
+	test("a write failure preserves bounded output and stops subsequent capture writes", async () => {
+		using h = instrumented("write");
+		h.sink.push("prefix");
+		// Let the spill claim settle so "prefix" reaches the real writer.
+		await flush();
+		const write = vi.spyOn(h.writer, "write").mockImplementation(() => {
+			throw new Error("write failed");
+		});
+		h.sink.push("failed");
+		h.sink.push("tail");
+		const summary = await h.sink.dump();
+		await h.sink.dispose();
+		expect(summary).toMatchObject({ output: "tail", totalBytes: 16 });
+		expectLost(summary, "write");
+		expect(write).toHaveBeenCalledTimes(1);
+		expect(h.end).toHaveBeenCalledTimes(1);
+		expect(await h.text()).toBe("prefix");
 	});
 
-	test("dispose() closes the descriptor even when the capped tail replay write throws", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "capped.txt");
+	test("dump waits for rejected asynchronous writes before reporting recovery availability", async () => {
+		using h = instrumented("async");
+		const pendingWrite = Promise.withResolvers<number>();
+		vi.spyOn(h.writer, "write").mockReturnValue(pendingWrite.promise);
+		h.sink.push("prefix");
+		const dumping = h.sink.dump();
+		pendingWrite.reject(new Error("asynchronous write failed"));
+		const summary = await dumping;
+		expect(summary.output).toBe("efix");
+		expectLost(summary, "write");
+		expect(h.end).toHaveBeenCalledTimes(1);
+	});
 
-		let ended = false;
-		// Mock FileSink: head bytes ("h") write fine; the tail replay (the
-		// `[ARTIFACT TRUNCATED …]` notice + "t" ring) throws, mirroring a disk
-		// write error while closing a capped artifact. Cast to the sink type — a
-		// full FileSink has methods OutputSink never calls.
-		const fakeSink = {
-			write(chunk: string): number {
-				if (chunk.includes("[ARTIFACT TRUNCATED") || chunk.includes("t")) {
-					throw new Error("simulated disk write failure");
-				}
-				return Buffer.byteLength(chunk, "utf-8");
-			},
-			end(): Promise<number> {
-				ended = true;
-				return Promise.resolve(0);
-			},
-		} as unknown as Bun.FileSink;
-		const fakeFile = { writer: () => fakeSink } as unknown as Bun.BunFile;
-
-		const realFile = Bun.file.bind(Bun);
-		vi.spyOn(Bun, "file").mockImplementation((source, options) => {
-			if (source === artifactPath) return fakeFile;
-			return realFile(source as string, options);
+	test("flush failure still closes the writer and is surfaced without a recovery link", async () => {
+		using h = instrumented("flush");
+		vi.spyOn(h.writer, "flush").mockImplementation(() => {
+			throw new Error("flush failed");
 		});
+		h.sink.push("prefix");
+		const summary = await h.sink.dump();
+		await h.sink.dispose();
+		expectLost(summary, "flush");
+		expect(h.end).toHaveBeenCalledTimes(1);
+	});
 
-		// Small on-disk cap so head fills, the rest overflows into the tail ring,
-		// and #flushArtifactTailIfCapped replays a truncation notice on close.
-		const sink = new OutputSink({
-			artifactPath,
-			artifactId: "capped",
-			spillThreshold: 16,
-			artifactMaxBytes: 40,
-			artifactHeadBytes: 20,
+	test("concurrent finalization waits for end failure even after output was minimized", async () => {
+		using h = instrumented("end");
+		const closing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		h.end.mockImplementation(async () => {
+			await h.close();
+			closing.resolve();
+			await release.promise;
+			throw new Error("end failed");
 		});
-		sink.push("h".repeat(30));
-		sink.push("t".repeat(60));
+		h.sink.push("prefix");
+		h.sink.replace("ok");
+		const disposing = h.sink.dispose();
+		await closing.promise;
+		const dumping = h.sink.dump();
+		release.resolve();
+		await disposing;
+		const summary = await dumping;
+		await h.sink.dispose();
 
-		// The tail replay throws, but dispose() must still close the sink and must
-		// not surface the replay error (it would mask the original tool error).
-		await expect(sink.dispose()).resolves.toBeUndefined();
-		expect(ended).toBe(true);
+		expect(summary).toMatchObject({ output: "ok", truncated: false });
+		const notice = expectLost(summary, "end");
+		expect(h.end).toHaveBeenCalledTimes(1);
+		expect(await h.text()).toBe("prefix");
+		const meta = outputMeta().truncationFromSummary(summary, { direction: "tail" }).get();
+		const rendered = sanitizeText(
+			toolText({
+				name: "bash",
+				args: { command: "printf ok" },
+				result: { content: [{ type: "text", text: summary.output + notice }], details: { meta }, isError: false },
+				expanded: true,
+				width: 160,
+			}),
+		);
+		expect(rendered).toContain(INCOMPLETE);
+		expect(rendered).not.toMatch(LINK);
 	});
 });

@@ -1,15 +1,17 @@
 /**
- * HTTP loopback bridge that lets the Python kernel synchronously invoke
- * host-side tools by name, mirroring the JS worker's `tool.<name>(args)` proxy.
+ * HTTP loopback bridge that lets the Python kernel invoke host-side tools and
+ * enabled eval-prelude capabilities, mirroring the JavaScript worker bridge.
  *
- * The Python prelude builds a `tool` proxy that POSTs to `/v1/tool` over a
- * 127.0.0.1 loopback socket; the host resolves the request against the
- * `ToolSession` registered for the current execution and forwards to the same
- * `callSessionTool` implementation the JS bridge uses.
+ * The Python prelude POSTs to `/v1/tool` over a 127.0.0.1 loopback socket; the
+ * host resolves the request against the `ToolSession` registered for the
+ * current execution and forwards to the same `callSessionTool` implementation
+ * the JavaScript bridge uses.
  */
-import { logger } from "@openpaths/utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
+import type { FileChange } from "../../tools/file-changes";
 import { callSessionTool, type JsStatusEvent } from "../js/tool-bridge";
+import type { CellTouchLog } from "../touch-log";
 
 export interface PyToolBridgeEntry {
 	toolSession: ToolSession;
@@ -18,6 +20,9 @@ export interface PyToolBridgeEntry {
 	 * delegated work — above all the subagents `agent()` spawns — stops at once.
 	 */
 	signal?: AbortSignal;
+	parentToolCallId?: string;
+	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
+	cellTimeoutMs?: number;
 	/**
 	 * Kernel-side abort, held back while a critical `agent()` phase (isolation
 	 * worktree setup, merge/cherry-pick) is in flight. Decides only when the host
@@ -27,6 +32,14 @@ export interface PyToolBridgeEntry {
 	 */
 	shieldedSignal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** Shows the user `out://` replies of bridged calls (`ToolBridgeOptions.onReply`). */
+	onReply?: (text: string) => void;
+	/** Appends to the cell's output while a bridged call runs (`ToolBridgeOptions.onText`). */
+	onText?: (chunk: string) => void;
+	/** Each file bridged `sh()` and `write()` calls change (`ToolBridgeOptions.onFileChange`). */
+	onFileChange?: (change: FileChange) => void;
+	/** Cell collector used by bridged writes and mid-cell journal reads. */
+	touchLog?: CellTouchLog;
 	abortRequested?: () => boolean;
 }
 
@@ -43,6 +56,16 @@ interface BridgeServer {
 const registrations = new Map<string, PyToolBridgeEntry>();
 let serverPromise: Promise<BridgeServer> | null = null;
 
+function markExpectedBridgeShutdownError(error: unknown): error is Error {
+	if (!(error instanceof Error)) return false;
+	const expected =
+		error.name === "AbortError" ||
+		("code" in error &&
+			(error.code === "ERR_SOCKET_CLOSED" || error.code === "ECONNRESET" || error.code === "EPIPE"));
+	if (expected) postmortem.markExpectedCleanupError(error);
+	return expected;
+}
+
 /**
  * Forward a bridge call to {@link callSessionTool}, failing fast once the cell
  * has been interrupted.
@@ -57,11 +80,10 @@ let serverPromise: Promise<BridgeServer> | null = null;
  *   It is deferred across a critical `agent()` phase, so a cancel landing
  *   mid-merge cannot return early and let the cell settle while an
  *   abort-insensitive cherry-pick is still rewriting the repo.
- *
- * Calls arriving after an abort are rejected before starting. Otherwise the
- * usual path is that the tool observes its own abort and rejects; the race only
- * matters for tools that ignore the signal, keeping the kernel unwinding
- * promptly instead of being hard-killed.
+ * Calls arriving after an abort are rejected before starting. The usual path
+ * is that the tool observes its own abort and rejects; the race only matters
+ * for tools that ignore the signal, keeping the kernel unwinding promptly
+ * instead of being hard-killed.
  */
 async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: PyToolBridgeEntry): Promise<unknown> {
 	if (entry.abortRequested?.()) {
@@ -69,8 +91,14 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 	}
 	const call = callSessionTool(name, args, {
 		session: entry.toolSession,
+		parentToolCallId: entry.parentToolCallId,
 		signal: entry.signal,
+		cellTimeoutMs: entry.cellTimeoutMs,
 		emitStatus: entry.emitStatus,
+		onReply: entry.onReply,
+		onText: entry.onText,
+		onFileChange: entry.onFileChange,
+		touchLog: entry.touchLog,
 	});
 	const signal = entry.shieldedSignal ?? entry.signal;
 	if (!signal) return await call;
@@ -107,7 +135,12 @@ async function startServer(): Promise<BridgeServer> {
 
 			let body: { session?: unknown; run?: unknown; name?: unknown; args?: unknown };
 			try {
-				body = (await req.json()) as { session?: unknown; run?: unknown; name?: unknown; args?: unknown };
+				body = (await req.json()) as {
+					session?: unknown;
+					run?: unknown;
+					name?: unknown;
+					args?: unknown;
+				};
 			} catch {
 				return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
 			}
@@ -136,6 +169,16 @@ async function startServer(): Promise<BridgeServer> {
 				});
 			}
 		},
+		error(err) {
+			if (markExpectedBridgeShutdownError(err)) {
+				logger.debug("Python tool bridge connection closed during shutdown", { error: err.message });
+			} else {
+				logger.error("Python tool bridge request failed", { error: err });
+			}
+			// Bun requires an error response even when the peer has already gone.
+			// An empty body minimizes further writes to a closing socket.
+			return new Response(null, { status: 500 });
+		},
 	});
 
 	const info: PyToolBridgeInfo = {
@@ -143,11 +186,18 @@ async function startServer(): Promise<BridgeServer> {
 		token,
 	};
 	logger.debug("Python tool bridge listening", { url: info.url });
+	let stopPromise: Promise<void> | null = null;
 
 	return {
 		info,
-		stop: async () => {
-			await server.stop(true);
+		stop: () => {
+			stopPromise ??= Promise.try(() => server.stop(true)).catch(error => {
+				if (!markExpectedBridgeShutdownError(error)) throw error;
+				logger.debug("Python tool bridge stopped after its socket closed", {
+					error: error.message,
+				});
+			});
+			return stopPromise;
 		},
 	};
 }

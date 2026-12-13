@@ -2,11 +2,18 @@
  * Root command for the coding agent CLI.
  */
 
-import { Command } from "@openpaths/utils/cli";
+import { Command } from "@oh-my-pi/pi-utils/cli";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { type Args as ParsedArgs, parseArgs, reportCliUsageError } from "../cli/args";
-import { runRootCommand } from "../main";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { launchHelp } from "./launch-help";
+
+/** Load the session/runtime graph only after the launch command has accepted its argv. */
+async function loadRunRootCommand() {
+	// Startup boundary: a static import makes command construction evaluate the
+	// provider, browser-prelude, codec, and interactive-mode graphs.
+	return (await import("../main")).runRootCommand;
+}
 
 export default class Index extends Command {
 	static description = launchHelp.description;
@@ -29,6 +36,17 @@ export default class Index extends Command {
 			}
 			throw error;
 		}
-		await runRootCommand(parsed, args);
+		if (process.env.PI_TIMING) logger.startTiming();
+		const runRootCommand = await logger.time("loadRootCommand", loadRunRootCommand);
+		try {
+			await runRootCommand(parsed, args);
+		} catch (error) {
+			// Usage errors found after startup (e.g. `--tools` checked against the
+			// discovered registry) may leave live handles; exit instead of draining.
+			if (reportCliUsageError(error)) {
+				process.exit(2);
+			}
+			throw error;
+		}
 	}
 }

@@ -5,9 +5,9 @@
  * Eliminates ~2-3s CLI startup overhead per task by creating sessions
  * in-process and sharing auth/model infrastructure across tasks.
  */
-import type { AgentEvent, AgentMessage, ResolvedThinkingLevel, ThinkingLevel } from "@openpaths/agent-core";
-import type { Model, ToolExample } from "@openpaths/ai";
-import type { AgentSession, AgentSessionEvent, AuthStorage, SessionStats } from "@openpaths/coding-agent";
+import type { AgentEvent, AgentMessage, ResolvedThinkingLevel, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
+import type { AgentSession, AgentSessionEvent, AuthStorage, SessionStats } from "@oh-my-pi/pi-coding-agent";
 import {
 	AgentRegistry,
 	type CreateAgentSessionResult,
@@ -16,7 +16,7 @@ import {
 	ModelRegistry,
 	SessionManager,
 	Settings,
-} from "@openpaths/coding-agent";
+} from "@oh-my-pi/pi-coding-agent";
 
 export type InProcessEventListener = (event: AgentEvent) => void;
 
@@ -46,27 +46,27 @@ export interface DiscoverSharedInfraOptions {
 	editVariant?: string;
 	editFuzzy?: boolean | "auto";
 	editFuzzyThreshold?: number | "auto";
+	/** Extra Settings overrides keyed by setting id; the edit options above win over these. */
+	settings?: Readonly<Record<string, unknown>>;
 }
 
 /** Discover shared infrastructure once for the entire benchmark run. */
 export async function discoverSharedInfra(options: DiscoverSharedInfraOptions = {}): Promise<SharedInfra> {
-	const authStorage = await discoverAuthStorage();
+	// Initialize global Settings singleton (required by code paths that use the global `settings` proxy)
+	const overrides: Record<string, unknown> = { ...options.settings };
+	if (options.editVariant && options.editVariant !== "auto") {
+		overrides["edit.mode"] = options.editVariant;
+	}
+	if (options.editFuzzy !== undefined && options.editFuzzy !== "auto") {
+		overrides["edit.fuzzyMatch"] = options.editFuzzy;
+	}
+	if (options.editFuzzyThreshold !== undefined && options.editFuzzyThreshold !== "auto") {
+		overrides["edit.fuzzyThreshold"] = options.editFuzzyThreshold;
+	}
+	const settings = await Settings.init({ cwd: options.cwd, overrides });
+	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
-
-		// Initialize global Settings singleton (required by code paths that use the global `settings` proxy)
-		const overrides: Record<string, unknown> = {};
-		if (options.editVariant && options.editVariant !== "auto") {
-			overrides["edit.mode"] = options.editVariant;
-		}
-		if (options.editFuzzy !== undefined && options.editFuzzy !== "auto") {
-			overrides["edit.fuzzyMatch"] = options.editFuzzy;
-		}
-		if (options.editFuzzyThreshold !== undefined && options.editFuzzyThreshold !== "auto") {
-			overrides["edit.fuzzyThreshold"] = options.editFuzzyThreshold;
-		}
-		await Settings.init({ cwd: options.cwd, overrides });
-
 		return { authStorage, modelRegistry };
 	} catch (error) {
 		authStorage.close();
@@ -224,6 +224,8 @@ const AGENT_EVENT_TYPES = new Set([
 	"tool_execution_end",
 ]);
 
-function isAgentEvent(event: AgentSessionEvent): event is AgentEvent {
+// `queue_changed` is an internal Agent signal that AgentSession turns into
+// `queue_update`; it never reaches session subscribers.
+function isAgentEvent(event: AgentSessionEvent): event is Exclude<AgentEvent, { type: "queue_changed" }> {
 	return AGENT_EVENT_TYPES.has(event.type);
 }

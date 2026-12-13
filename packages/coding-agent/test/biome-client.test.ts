@@ -1,21 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { BiomeClient } from "../src/lsp/clients/biome-client";
-import type { ServerConfig } from "../src/lsp/types";
+import { writeFakeExecutable } from "./helpers/fake-executable";
 
-const tempDirs: string[] = [];
-const tempRoots: string[] = [];
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 
-function resolveRepoBiome(): string {
+function resolveRepoBiome(): string | null {
 	const platformPackages: Partial<Record<NodeJS.Platform, Partial<Record<NodeJS.Architecture, string[]>>>> = {
 		darwin: { arm64: ["cli-darwin-arm64"], x64: ["cli-darwin-x64"] },
-		linux: {
-			arm64: ["cli-linux-arm64", "cli-linux-arm64-musl"],
-			x64: ["cli-linux-x64", "cli-linux-x64-musl"],
-		},
+		linux: { arm64: ["cli-linux-arm64", "cli-linux-arm64-musl"], x64: ["cli-linux-x64", "cli-linux-x64-musl"] },
 		win32: { arm64: ["cli-win32-arm64"], x64: ["cli-win32-x64"] },
 	};
 	const executable = process.platform === "win32" ? "biome.exe" : "biome";
@@ -24,150 +19,85 @@ function resolveRepoBiome(): string {
 			return Bun.resolveSync(`@biomejs/${packageName}/${executable}`, repoRoot);
 		} catch {}
 	}
-	throw new Error(`No repository Biome binary for ${process.platform}/${process.arch}`);
+	return Bun.which("biome");
 }
 
 const repoBiome = resolveRepoBiome();
+let tmp: TempDir;
+let dir: string;
 
-afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { force: true, recursive: true })));
-	await Promise.all(tempRoots.splice(0).map(dir => fs.rm(dir, { force: true, recursive: true })));
+beforeEach(() => {
+	tmp = TempDir.createSync("omp-biome-client-test-");
+	dir = fs.realpathSync(tmp.path());
 });
+afterEach(() => tmp.remove());
 
-async function makeTempDir(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "op-biome-client-test-"));
-	tempDirs.push(dir);
-	return dir;
-}
-
-async function createFakeBiomeCommand(
-	tempDir: string,
-	expectedInput: string,
-	formattedOutput: string,
-): Promise<string> {
-	const command = path.join(tempDir, "biome");
-	const expectedInputPath = path.join(tempDir, "expected-input.ts");
-	const formattedOutputPath = path.join(tempDir, "formatted-output.ts");
-	await Bun.write(expectedInputPath, expectedInput);
-	await Bun.write(formattedOutputPath, formattedOutput);
-	await Bun.write(
-		command,
-		`#!/bin/sh
-test "$1" = "format" || exit 7
-test "$2" = "--write" || exit 8
-test "$3" = "${path.join(tempDir, "example.ts")}" || exit 10
-cmp -s "$3" "${expectedInputPath}" || exit 9
-cp "${formattedOutputPath}" "$3"
-exit 0
-`,
-	);
-	await fs.chmod(command, 0o755);
-	return command;
-}
-
-function biomeConfig(command: string): ServerConfig {
-	return {
-		command: "biome",
-		fileTypes: [".ts"],
-		rootMarkers: [],
-		resolvedCommand: command,
-	};
-}
+const client = (command: string) =>
+	new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, dir);
 
 describe("BiomeClient format", () => {
 	test("formats the supplied content instead of stale on-disk content", async () => {
-		const tempDir = await makeTempDir();
-		const targetFile = path.join(tempDir, "example.ts");
+		const target = path.join(dir, "example.ts");
 		const unformatted = "export const value:number=1\n";
 		const formatted = "export const value: number = 1;\n";
-		await Bun.write(targetFile, "export const stale = true;\n");
-		const command = await createFakeBiomeCommand(tempDir, unformatted, formatted);
-		const result = await new BiomeClient(biomeConfig(command), tempDir).format(targetFile, unformatted);
-
-		expect(result).toBe(formatted);
-		expect(await Bun.file(targetFile).text()).toBe(formatted);
-	});
-
-	test("formats configured TypeScript with the repository Biome", async () => {
-		const scratchDir = await fs.mkdtemp(
-			path.join(repoRoot, "packages", "coding-agent", "src", "__biome_client_test__-"),
+		await Bun.write(target, "export const stale = true;\n");
+		const command = writeFakeExecutable(
+			dir,
+			"biome",
+			`import * as fs from "node:fs";
+const [command, flag, target] = process.argv.slice(2);
+if (command !== "format" || flag !== "--write" || target !== ${JSON.stringify(target)}) process.exit(7);
+if (fs.readFileSync(target, "utf8") !== ${JSON.stringify(unformatted)}) process.exit(9);
+fs.writeFileSync(target, ${JSON.stringify(formatted)});
+`,
 		);
-		tempDirs.push(scratchDir);
-		const targetFile = path.join(scratchDir, "configured.ts");
-		const unformatted = "export const configured:number=1\n";
-		await Bun.write(targetFile, unformatted);
-
-		const result = await new BiomeClient(biomeConfig(repoBiome), repoRoot).format(targetFile, unformatted);
-
-		expect(result).toBe("export const configured: number = 1;\n");
-	});
-
-	test("leaves config-excluded content unchanged with the repository Biome", async () => {
-		const excludedRoot = path.join(repoRoot, ".perf");
-		const createdRoot = await fs.mkdir(excludedRoot, { recursive: true });
-		if (createdRoot) tempRoots.push(excludedRoot);
-		const scratchDir = await fs.mkdtemp(path.join(excludedRoot, "biome-client-test-"));
-		tempDirs.push(scratchDir);
-		const targetFile = path.join(scratchDir, "excluded.ts");
-		const unformatted = "export const excluded:number=1\n";
-		await Bun.write(targetFile, unformatted);
-
-		const result = await new BiomeClient(biomeConfig(repoBiome), repoRoot).format(targetFile, unformatted);
-
-		expect(result).toBe(unformatted);
+		expect(await client(command).format(target, unformatted)).toBe(formatted);
+		expect(await Bun.file(target).text()).toBe(formatted);
 	});
 
 	test("returns the original content when Biome fails", async () => {
-		const tempDir = await makeTempDir();
-		const command = path.join(tempDir, "biome-failure");
-		await Bun.write(command, "#!/bin/sh\ncat >/dev/null\nexit 1\n");
-		await fs.chmod(command, 0o755);
-		const targetFile = path.join(tempDir, "example.ts");
+		const command = writeFakeExecutable(dir, "biome-failure", "process.exit(1);\n");
 		const content = "export const value = 1;\n";
+		expect(await client(command).format(path.join(dir, "example.ts"), content)).toBe(content);
+	});
 
-		const result = await new BiomeClient(biomeConfig(command), tempDir).format(targetFile, content);
-
-		expect(result).toBe(content);
+	test.skipIf(repoBiome === null)("honors config includes with a real Biome", async () => {
+		await Bun.write(
+			path.join(dir, "biome.json"),
+			JSON.stringify({ formatter: { enabled: true }, files: { includes: ["src/**/*.ts"] } }),
+		);
+		const results: string[] = [];
+		for (const file of ["src/configured.ts", "excluded/excluded.ts"]) {
+			await Bun.write(path.join(dir, file), "export const v:number=1\n");
+			results.push(await client(repoBiome!).format(path.join(dir, file), "export const v:number=1\n"));
+		}
+		expect(results).toEqual(["export const v: number = 1;\n", "export const v:number=1\n"]);
 	});
 });
 
 describe("BiomeClient lint", () => {
-	test("surfaces Biome 2.x --reporter=json diagnostics", async () => {
-		const tempDir = await makeTempDir();
+	test("cancels a hung Biome process when diagnostics are aborted", async () => {
+		const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+		const started = Date.now();
+		await expect(client(command).lint(path.join(dir, "example.ts"), AbortSignal.timeout(50))).rejects.toBeDefined();
+		expect(Date.now() - started).toBeLessThan(2_000);
+	}, 5_000);
+
+	test.skipIf(repoBiome === null)("maps Biome 2.x --reporter=json diagnostics to 0-indexed LSP ranges", async () => {
 		await Bun.write(
-			path.join(tempDir, "biome.json"),
-			`${JSON.stringify({ linter: { enabled: true, rules: { recommended: true } } })}\n`,
+			path.join(dir, "biome.json"),
+			JSON.stringify({ linter: { enabled: true, rules: { recommended: true } } }),
 		);
-		const targetFile = path.join(tempDir, "lint-me.ts");
-		// `x == 2` triggers lint/suspicious/noDoubleEquals (a recommended rule).
-		await Bun.write(targetFile, "const x: number = 1;\nif (x == 2) {\n}\n");
+		await Bun.write(path.join(dir, "lint-me.ts"), "const x: number = 1;\nif (x == 2) {\n}\n");
+		await Bun.write(path.join(dir, "clean.ts"), "export const value = 1;\n");
 
-		const diagnostics = await new BiomeClient(biomeConfig(repoBiome), tempDir).lint(targetFile);
-
-		const doubleEquals = diagnostics.find(d => d.code === "lint/suspicious/noDoubleEquals");
-		expect(doubleEquals).toBeDefined();
-		expect(doubleEquals?.source).toBe("biome");
-		expect(doubleEquals?.severity).toBe(1);
-		expect(doubleEquals?.message).toContain("==");
-		// Biome reports `==` at line 2, columns 7-9 (1-indexed); LSP ranges are
-		// 0-indexed, so the mapping must land on line 1, characters 6-8.
-		expect(doubleEquals?.range).toEqual({
-			start: { line: 1, character: 6 },
-			end: { line: 1, character: 8 },
+		const diagnostics = await client(repoBiome!).lint(path.join(dir, "lint-me.ts"));
+		expect(diagnostics.find(d => d.code === "lint/suspicious/noDoubleEquals")).toMatchObject({
+			source: "biome",
+			severity: 1,
+			message: expect.stringContaining("=="),
+			range: { start: { line: 1, character: 6 }, end: { line: 1, character: 8 } },
 		});
-	});
-
-	test("returns no diagnostics for a clean file", async () => {
-		const tempDir = await makeTempDir();
-		await Bun.write(
-			path.join(tempDir, "biome.json"),
-			`${JSON.stringify({ linter: { enabled: true, rules: { recommended: true } } })}\n`,
-		);
-		const targetFile = path.join(tempDir, "clean.ts");
-		await Bun.write(targetFile, "export const value = 1;\n");
-
-		const diagnostics = await new BiomeClient(biomeConfig(repoBiome), tempDir).lint(targetFile);
-
-		expect(diagnostics).toEqual([]);
+		expect(await client(repoBiome!).lint(path.join(dir, "clean.ts"))).toEqual([]);
 	});
 });

@@ -1,26 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import * as AIError from "@openpaths/ai/error";
-import { streamOllama } from "@openpaths/ai/providers/ollama";
-import type { Context, Model } from "@openpaths/ai/types";
-import { buildModel } from "@openpaths/catalog/build";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import type { Context, Model } from "@oh-my-pi/pi-ai/types";
+import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { modelFixture, ndjson, userContext } from "./helpers/uai9";
 
-const model: Model<"ollama-chat"> = buildModel({
+const model: Model<"ollama-chat"> = modelFixture({
 	id: "qwen3.6-coder:27b",
 	name: "Qwen 3.6 Coder 27B",
 	api: "ollama-chat",
 	provider: "ollama",
 	baseUrl: "http://127.0.0.1:11434",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 131_072,
-	maxTokens: 8192,
 });
 
-const context: Context = {
-	messages: [{ role: "user", content: "Use bash to run a Python command.", timestamp: 0 }],
-};
+const context: Context = userContext("Use bash to run a Python command.");
 
 const llamaToolParseFailure = JSON.stringify({
 	error: {
@@ -32,6 +27,25 @@ const llamaToolParseFailure = JSON.stringify({
 
 describe("Ollama malformed tool-call JSON errors", () => {
 	afterEach(() => vi.restoreAllMocks());
+	it.each([true, false])("refuses truncated arguments with done=%s", async done => {
+		const raw = '{"path":"repaired.txt","content":"hello';
+		const result = await streamOllama(model, context, {
+			apiKey: "ollama",
+			fetch: async () =>
+				ndjson({
+					message: { role: "assistant", tool_calls: [{ function: { name: "write", arguments: raw } }] },
+					done,
+					done_reason: "tool_calls",
+				}),
+		}).result();
+		expect(result.stopReason).toBe("toolUse");
+		const call = result.content.find(block => block.type === "toolCall");
+		if (!call) throw new Error("Expected tool call");
+		expect(call.arguments).toEqual({ __parseError: expect.any(String), __rawJson: raw });
+		expect(() =>
+			validateToolArguments({ name: "write", description: "", parameters: { type: "object" } }, call),
+		).toThrow("Tool call arguments are not valid JSON");
+	});
 
 	it("does not retry deterministic llama.cpp tool argument parse failures", async () => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
@@ -51,17 +65,6 @@ describe("Ollama malformed tool-call JSON errors", () => {
 		expect(result.errorStatus).toBe(500);
 		expect(result.errorMessage).toContain("Local Ollama model emitted malformed tool-call JSON");
 		expect(result.errorMessage).toContain("reload the model");
-	});
-
-	it("strips Transient so agent-level auto-retry will not replay the deterministic failure", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const fetchMock = async () => new Response(llamaToolParseFailure, { status: 500 });
-
-		const result = await streamOllama(model, context, {
-			apiKey: "ollama",
-			fetch: fetchMock,
-		}).result();
-
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(false);
 		expect(AIError.retriable(result.errorId)).toBe(false);
 	});

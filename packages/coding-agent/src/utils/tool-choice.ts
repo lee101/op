@@ -1,4 +1,5 @@
-import type { Api, Model, ToolChoice } from "@openpaths/ai";
+import type { Api, Model, ToolChoice } from "@oh-my-pi/pi-ai";
+import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 
 /**
  * Build a provider-aware tool choice that targets one specific tool when supported.
@@ -6,17 +7,20 @@ import type { Api, Model, ToolChoice } from "@openpaths/ai";
  * narrowing their request tool list before transport.
  */
 export function buildNamedToolChoice(toolName: string, model?: Model<Api>): ToolChoice | undefined {
-	if (!model) return undefined;
+	if (!model || !allowsForcedToolChoice(model)) return undefined;
 
 	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
 		return { type: "tool", name: toolName };
 	}
 
+	// openrouter streams through the openai-responses or openai-completions path
+	// (stream.ts), both of which map a named function choice onto the wire.
 	if (
 		model.api === "openai-codex-responses" ||
 		model.api === "openai-responses" ||
 		model.api === "openai-completions" ||
-		model.api === "azure-openai-responses"
+		model.api === "azure-openai-responses" ||
+		model.api === "openrouter"
 	) {
 		return { type: "function", name: toolName };
 	}
@@ -25,7 +29,7 @@ export function buildNamedToolChoice(toolName: string, model?: Model<Api>): Tool
 		return { type: "function", name: toolName };
 	}
 
-	if (model.api === "google-generative-ai" || model.api === "google-gemini-cli" || model.api === "google-vertex") {
+	if (model.api === "google-generative-ai" || model.api === "google-vertex") {
 		return "required";
 	}
 

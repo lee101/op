@@ -1,38 +1,40 @@
 import { describe, expect, it } from "bun:test";
-import { Effort } from "@openpaths/ai";
-import { buildModel } from "@openpaths/catalog/build";
+import { Effort } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	resolveAgentModelPatterns,
 	resolveAgentModelSelection,
 	resolveModelOverride,
-} from "@openpaths/coding-agent/config/model-resolver";
-import { Settings } from "@openpaths/coding-agent/config/settings";
-import { getBundledAgent } from "@openpaths/coding-agent/task/agents";
-import { AUTO_THINKING } from "@openpaths/coding-agent/thinking";
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 
 describe("bundled agent parsing", () => {
-	it("lets reviewer inherit thinking effort from its model role", () => {
-		const reviewer = getBundledAgent("reviewer");
+	it("accepts security-reviewer findings with optional remediation metadata", () => {
+		const securityReviewer = getBundledAgent("security-reviewer");
+		const findingValidator = buildOutputValidator(securityReviewer?.output).validator?.validateSection.get(
+			"findings",
+		);
 
-		expect(reviewer).toBeDefined();
-		expect(reviewer?.source).toBe("bundled");
-		expect(reviewer?.model).toEqual(["@slow"]);
-		expect(reviewer?.thinkingLevel).toBeUndefined();
+		expect(
+			findingValidator?.({
+				rule_id: "command-injection",
+				title: "Unsanitized command input",
+				summary: "User input reaches a shell command",
+				severity: "high",
+				confidence: "high",
+				category: "injection",
+				locations: [{ path: "src/run.ts", start_line: 10 }],
+				cwe: ["CWE-78"],
+				evidence: [{ label: "data flow", explanation: "Input reaches exec" }],
+				anchor: "run",
+				remediation: "Pass arguments without a shell",
+			}).success,
+		).toBe(true);
 	});
 
-	it("defaults the task agent to the auto thinking selector", () => {
-		const task = getBundledAgent("task");
-
-		expect(task).toBeDefined();
-		expect(task?.model).toEqual(["@task"]);
-		expect(task?.thinkingLevel).toBe(AUTO_THINKING);
-	});
-
-	// Issue #4761: with `modelRoles.slow: ...:xhigh`, the role's explicit effort
-	// suffix must survive agent-pattern expansion and model resolution for the
-	// bundled agents routed at that role. The executor prefers an explicit
-	// resolved suffix over the agent-definition default (task/executor.ts), so
-	// the resolved level below is what the subagent runs at.
+	// #4761: the configured role effort must survive alias expansion and model resolution.
 	it("resolves the configured slow-role effort suffix for reviewer", () => {
 		const gpt55 = buildModel({
 			id: "gpt-5.5",
@@ -53,7 +55,6 @@ describe("bundled agent parsing", () => {
 		const registry = { getAvailable: () => [gpt55] } as Parameters<typeof resolveModelOverride>[1];
 
 		const agent = getBundledAgent("reviewer");
-		expect(agent?.thinkingLevel).toBeUndefined();
 		const patterns = resolveAgentModelPatterns({ agentModel: agent?.model, settings });
 		const resolved = resolveModelOverride(patterns, registry, settings);
 		expect(resolved.model?.provider).toBe("openai-codex");
@@ -62,10 +63,7 @@ describe("bundled agent parsing", () => {
 		expect(resolved.explicitThinkingLevel).toBe(true);
 	});
 
-	// The alias is expanded before it reaches the executor, so the role identity
-	// only survives as the `role` half of the selection. A subagent's inherited
-	// `retry.fallbackChains` entry is keyed off it — lose it and every bundled
-	// agent silently retries on the `default` role's chain.
+	// Retry fallback chains are keyed by role after its alias is expanded.
 	it("keeps the role identity of every alias-routed bundled agent through expansion", () => {
 		const settings = Settings.isolated({
 			modelRoles: {
@@ -73,7 +71,6 @@ describe("bundled agent parsing", () => {
 				task: "anthropic/sonnet",
 				smol: "fast/hy3",
 				slow: "codex/sol",
-				designer: "anthropic/opus",
 			},
 		});
 
@@ -82,7 +79,6 @@ describe("bundled agent parsing", () => {
 			["sonic", "smol", "fast/hy3"],
 			["scout", "smol", "fast/hy3"],
 			["reviewer", "slow", "codex/sol"],
-			["designer", "designer", "anthropic/opus"],
 		] as const) {
 			const agent = getBundledAgent(name);
 			expect(resolveAgentModelSelection({ agentModel: agent?.model, settings })).toEqual({

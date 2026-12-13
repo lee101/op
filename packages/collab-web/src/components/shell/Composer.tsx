@@ -1,11 +1,20 @@
+import type { CollabUiRequest } from "@oh-my-pi/pi-wire";
 import { SendHorizontal, Square } from "lucide-react";
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { GuestClient, GuestSnapshot } from "../../lib/client";
+import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
+import type { ConnectionPhase, GuestClient } from "../../lib/client";
+import { AskOptions } from "./AskOptions";
 
 export interface ComposerProps {
 	client: GuestClient;
-	snapshot: GuestSnapshot;
+	phase: ConnectionPhase;
+	readOnly: boolean;
+	/** Pending host-side UI request this guest can answer. */
+	uiRequest: CollabUiRequest | null;
+	/** Host agent turn in flight. */
+	working: boolean;
+	/** Prompts queued behind the running turn. */
+	queuedMessageCount: number;
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -108,17 +117,23 @@ function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
 	);
 }
 
-export function Composer({ client, snapshot }: ComposerProps): ReactNode {
+/** Memoized on its snapshot fields, so streaming frames that leave them untouched skip it. */
+export const Composer = memo(function Composer({
+	client,
+	phase,
+	readOnly,
+	uiRequest,
+	working,
+	queuedMessageCount,
+}: ComposerProps): ReactNode {
 	const [text, setText] = useState("");
 	const taRef = useRef<HTMLTextAreaElement | null>(null);
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
 
-	const live = snapshot.phase === "live";
-	const readOnly = snapshot.readOnly;
-	const uiRequest = snapshot.uiRequest;
+	const live = phase === "live";
 	const canPrompt = live && !readOnly;
-	const busy = snapshot.working;
-	const queued = snapshot.state?.queuedMessageCount ?? 0;
+	const busy = working;
+	const queued = queuedMessageCount;
 	const canSend = canPrompt && text.trim().length > 0;
 
 	useLayoutEffect(() => {
@@ -144,30 +159,7 @@ export function Composer({ client, snapshot }: ComposerProps): ReactNode {
 			<div className="sh-composer sh-composer-ask">
 				<div className="sh-ask-title">{uiRequest.title}</div>
 				{uiRequest.kind === "select" ? (
-					<div className="sh-ask-options">
-						{uiRequest.options.map((option, index) => {
-							const label = typeof option === "string" ? option : option.label;
-							const checked = uiRequest.checkedIndices?.includes(index) ?? false;
-							return (
-								<button
-									key={`${uiRequest.reqId}-${index}-${label}`}
-									type="button"
-									className={`sh-ask-option${checked ? " sh-ask-option-checked" : ""}`}
-									onClick={() => client.sendUiResponse(uiRequest.reqId, label)}
-								>
-									<span className="sh-ask-option-marker">
-										{uiRequest.selectionMarker === "checkbox" ? (checked ? "☑" : "☐") : checked ? "◉" : "○"}
-									</span>
-									<span className="sh-ask-option-copy">
-										<span className="sh-ask-option-label">{label}</span>
-										{typeof option !== "string" && option.description && (
-											<span className="sh-ask-option-description">{option.description}</span>
-										)}
-									</span>
-								</button>
-							);
-						})}
-					</div>
+					<AskOptions request={uiRequest} onPick={label => client.sendUiResponse(uiRequest.reqId, label)} />
 				) : (
 					<AskEditor
 						key={uiRequest.reqId}
@@ -208,10 +200,10 @@ export function Composer({ client, snapshot }: ComposerProps): ReactNode {
 					onCompositionEnd={onCompositionEnd}
 					placeholder={
 						readOnly
-							? "read-only session — watching only"
+							? "Read-only session — watching only"
 							: live
-								? "prompt the host agent…"
-								: "waiting for session…"
+								? "Prompt the host agent…"
+								: "Waiting for the session…"
 					}
 					disabled={!canPrompt}
 					rows={1}
@@ -247,4 +239,4 @@ export function Composer({ client, snapshot }: ComposerProps): ReactNode {
 			</div>
 		</div>
 	);
-}
+});

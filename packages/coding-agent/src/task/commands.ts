@@ -4,7 +4,7 @@
  * Commands are embedded at build time via Bun's import with { type: "text" }.
  */
 import * as path from "node:path";
-import { parseFrontmatter, prompt } from "@openpaths/utils";
+import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import { loadCapability } from "../discovery";
 // Embed command markdown files at build time
@@ -65,7 +65,7 @@ export function loadBundledCommands(): WorkflowCommand[] {
 /**
  * Discover all available commands.
  *
- * Precedence (highest wins): .op > .pi > .claude (project before user), then bundled
+ * Precedence (highest wins): .omp > .pi > .claude (project before user), then bundled
  */
 export async function discoverCommands(cwd: string): Promise<WorkflowCommand[]> {
 	const resolvedCwd = path.resolve(cwd);
@@ -122,11 +122,4 @@ export function getCommand(commands: WorkflowCommand[], name: string): WorkflowC
 export function expandCommand(command: WorkflowCommand, input: string): string {
 	// Function replacement so `$`-patterns in user input ($$, $&, ...) stay literal.
 	return command.instructions.replace(/\$@/g, () => input);
-}
-
-/**
- * Clear the bundled commands cache (for testing).
- */
-export function clearBundledCommandsCache(): void {
-	bundledCommandsCache = null;
 }

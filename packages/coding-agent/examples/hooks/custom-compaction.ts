@@ -10,11 +10,13 @@
  * which can be cheaper/faster than the main conversation model.
  *
  * Usage:
- *   op --hook examples/hooks/custom-compaction.ts
+ *   omp --hook examples/hooks/custom-compaction.ts
  */
-import { complete, getModel } from "@openpaths/ai";
-import type { HookAPI } from "@openpaths/coding-agent";
-import { convertToLlm, serializeConversation } from "@openpaths/coding-agent";
+import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
+import { complete } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent";
+import type { HookAPI } from "@oh-my-pi/pi-coding-agent/extensibility/hooks";
 
 export default function (pi: HookAPI) {
 	pi.on("session_before_compact", async (event, ctx) => {
@@ -24,7 +26,7 @@ export default function (pi: HookAPI) {
 		const { messagesToSummarize, turnPrefixMessages, tokensBefore, firstKeptEntryId, previousSummary } = preparation;
 
 		// Use Gemini Flash for summarization (cheaper/faster than most conversation models)
-		const model = getModel("google", "gemini-2.5-flash");
+		const model = ctx.modelRegistry.find("google", "gemini-2.5-flash");
 		if (!model) {
 			ctx.ui.notify(`Could not find Gemini Flash model, using default compaction`, "warning");
 			return;
@@ -86,10 +88,7 @@ ${conversationText}
 			// Pass signal to honor abort requests (e.g., user cancels compaction)
 			const response = await complete(model, { messages: summaryMessages }, { apiKey, maxTokens: 8192, signal });
 
-			const summary = response.content
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map(c => c.text)
-				.join("\n");
+			const summary = joinTextContent(response.content);
 
 			if (!summary.trim()) {
 				if (!signal.aborted) ctx.ui.notify("Compaction summary was empty, using default compaction", "warning");

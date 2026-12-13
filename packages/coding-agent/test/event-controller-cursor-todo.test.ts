@@ -1,220 +1,228 @@
-import { afterAll, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@openpaths/coding-agent/config/settings";
-import { EventController } from "@openpaths/coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@openpaths/coding-agent/modes/theme/theme";
-import type { InteractiveModeContext } from "@openpaths/coding-agent/modes/types";
-import type { AgentSessionEvent } from "@openpaths/coding-agent/session/agent-session";
-import { TRUNCATE_LENGTHS } from "@openpaths/coding-agent/tools/render-utils";
+import { describe, expect, it, vi } from "bun:test";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { isSettled } from "@oh-my-pi/pi-tui";
+import type { TranscriptBlock } from "../src/ui/shell";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { sessionEvent, useEventControllerEnv } from "./helpers/t-coding-agen-1";
+import { blockText } from "./helpers/transcript-text";
 
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-	await initTheme();
-});
+type Phases = { name: string; tasks: { content: string; status: string }[] }[];
 
-afterAll(() => {
-	resetSettingsForTest();
-});
+const PHASES: Phases = [{ name: "Tasks", tasks: [{ content: "step one", status: "completed" }] }];
 
-interface Fixture {
-	ctx: InteractiveModeContext;
-	controller: EventController;
-	showWarning: Mock<InteractiveModeContext["showWarning"]>;
-	/** Components the controller committed to the transcript, in order. */
-	blocks: unknown[];
-}
-
-function createFixture(): Fixture {
-	const showWarning = vi.fn();
-	const blocks: unknown[] = [];
-	const ctx = {
-		isInitialized: true,
-		init: vi.fn(async () => {}),
-		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
-		transcriptMessageComponents: new WeakMap(),
-		pendingTools: new Map(),
-		statusLine: { invalidate: vi.fn(), markActivityStart: vi.fn() },
-		session: { isAborting: false },
-		settings: { get: () => false },
-		updateEditorTopBorder: vi.fn(),
-		clearPinnedError: vi.fn(),
-		ensureLoadingAnimation: vi.fn(),
-		noteDisplayableThinkingContent: () => false,
-		effectiveHideThinkingBlock: false,
-		// A live streaming component: the streamed toolCall block path
-		// (`#handleMessageUpdate`) only runs while one exists.
-		streamingComponent: { setHideThinkingBlock: vi.fn(), markTranscriptBlockFinalized: vi.fn() },
-		streamingMessage: undefined,
-		viewSession: { isStreaming: false, getToolByName: () => undefined, hasBuiltInTool: () => true },
-		sessionManager: { getCwd: () => "/tmp" },
-		chatContainer: {
-			addChild: (block: unknown) => blocks.push(block),
-			removeChild: vi.fn(),
-			isBlockUncommitted: () => false,
+function createFixture(pendingToolResults: ToolResultMessage[] = []) {
+	const ctx = createInteractiveModeContext({
+		session: { agent: { getPendingToolResults: () => pendingToolResults } },
+	});
+	ctx.streaming = ctx.presentAssistant();
+	const controller = new EventController(ctx);
+	return {
+		ctx,
+		controller,
+		showWarning: vi.spyOn(ctx, "showWarning"),
+		/** Tool blocks the controller mounted. */
+		get blocks(): TranscriptBlock[] {
+			return ctx.shell.transcript.blocks().filter(block => ctx.transcriptEntry(block)?.kind === "tool");
 		},
-		toolOutputExpanded: false,
-		setTodos: vi.fn(),
-		present: vi.fn(),
-		showWarning,
-	} as unknown as InteractiveModeContext;
-	return { ctx, controller: new EventController(ctx), showWarning, blocks };
+		/** A cumulative `message_update` carrying one streamed tool-call block. */
+		stream: (toolCallId: string, toolName = "todo", args: Record<string, unknown> = { todos: [] }) =>
+			controller.handleEvent(
+				sessionEvent("message_update", {
+					assistantMessageEvent: { type: "toolcall_start" },
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: args }],
+					},
+				}),
+			),
+		todoEnd: (toolCallId: string, phases: Phases) =>
+			controller.handleEvent(
+				sessionEvent("tool_execution_end", {
+					toolCallId,
+					toolName: "todo",
+					isError: false,
+					result: { content: [{ type: "text", text: "" }], details: { phases } },
+				}),
+			),
+		todoFailure: (text: string) =>
+			controller.handleEvent(
+				sessionEvent("tool_execution_end", {
+					toolCallId: "todo-1",
+					toolName: "todo",
+					isError: true,
+					result: { content: [{ type: "text", text }] },
+				}),
+			),
+		evalEnd: (toolCallId: string, details?: unknown, isError = false) =>
+			controller.handleEvent(
+				sessionEvent("tool_execution_end", {
+					toolCallId,
+					toolName: "eval",
+					isError,
+					result: { content: [{ type: "text", text: "done" }], details },
+				}),
+			),
+	};
 }
 
-/** A cumulative `message_update` whose content carries the streamed todo toolCall block. */
-function streamedTodoBlock(toolCallId: string): Extract<AgentSessionEvent, { type: "message_update" }> {
-	return {
-		type: "message_update",
-		assistantMessageEvent: { type: "toolcall_start" },
-		message: {
-			role: "assistant",
-			content: [{ type: "toolCall", id: toolCallId, name: "todo", arguments: { todos: [] } }],
-		},
-	} as unknown as Extract<AgentSessionEvent, { type: "message_update" }>;
-}
-
-function todoEnd(
-	toolCallId: string,
-	phases: { name: string; tasks: { content: string; status: string }[] }[],
-): Extract<AgentSessionEvent, { type: "tool_execution_end" }> {
-	return {
-		type: "tool_execution_end",
-		toolCallId,
-		toolName: "todo",
-		isError: false,
-		result: { content: [{ type: "text", text: "" }], details: { phases } },
-	} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
-}
-
-function todoFailure(text: string): Extract<AgentSessionEvent, { type: "tool_execution_end" }> {
-	return {
-		type: "tool_execution_end",
-		toolCallId: "todo-1",
-		toolName: "todo",
-		isError: true,
-		result: { content: [{ type: "text", text }] },
-	} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
+/** The block is final (it can move into scrollback) and shows the finished result. */
+function expectRetirableResult(block: TranscriptBlock): void {
+	expect(isSettled(block.node)).toBe(true);
+	const shown = blockText(block, 80);
+	expect(shown).toContain("done");
+	expect(shown).not.toContain("running");
 }
 
 describe("EventController + Cursor todo bridge", () => {
-	it("sanitizes provider error text before it reaches the status line", async () => {
-		// The bridge forwards the server's error string verbatim, so this text is
-		// untrusted terminal input. Raw tabs punch holes in the single-line status
-		// area and an unbounded string overflows it.
+	useEventControllerEnv();
+
+	it("sanitizes and bounds provider error text before it reaches the status line", async () => {
+		// The bridge forwards the server's error string verbatim: untrusted terminal input.
 		const f = createFixture();
 
-		await f.controller.handleEvent(
-			todoFailure(`\u001b[31mrejected:\u001b[0m\tid 4\r\n\tconflicts with ${"x".repeat(400)}`),
-		);
+		await f.todoFailure(`\u001b[31mrejected:\u001b[0m\tid 4\r\n\tconflicts with ${"x".repeat(400)}`);
 
 		expect(f.showWarning).toHaveBeenCalledTimes(1);
-		const message = f.showWarning.mock.calls[0]![0] as string;
-		expect(message).not.toContain("\t");
-		expect(message).not.toContain("\n");
-		// ANSI and other C0/C1 controls reach the terminal verbatim through
-		// `Text` and can repaint outside the row, so they must be gone too.
-		expect(message).not.toContain("\u001b");
-		expect(message).not.toContain("\r");
+		const [message, options] = f.showWarning.mock.calls[0]!;
+		for (const control of ["\t", "\n", "\r", "\u001b"]) expect(message).not.toContain(control);
 		// The prefix is ours and fixed; only the untrusted tail is bounded.
 		expect(message.startsWith("Todo update failed: ")).toBe(true);
 		expect(Bun.stringWidth(message.slice("Todo update failed: ".length))).toBeLessThanOrEqual(TRUNCATE_LENGTHS.LINE);
-		expect(f.showWarning.mock.calls[0]![1]).toEqual({ hideWithToolActivity: true });
+		expect(options).toEqual({ hideWithToolActivity: true });
 	});
 
 	it("keeps the standalone hint when the failure carries no text", async () => {
-		// Without a detail the warning must still say the panel may be stale —
-		// dropping to a bare "Todo update failed" hides that local state diverged.
 		const f = createFixture();
-
-		await f.controller.handleEvent(todoFailure(""));
-
+		await f.todoFailure("");
 		expect(f.showWarning).toHaveBeenCalledWith("Todo update failed. Progress may be stale until todo succeeds.", {
 			hideWithToolActivity: true,
 		});
 	});
 
-	it("settles a card whose completion arrived before the streamed block created it", async () => {
-		// The Cursor bridge's `tool_execution_end` is a synchronous callback fired
-		// mid-parse, while the `toolcall_start` for the same call is queued on
-		// `AssistantMessageEventStream` and delivered a microtask later. When the
-		// server packs start and completion into one HTTP/2 chunk, the controller
-		// sees the completion FIRST — with nothing in `pendingTools` to settle.
-		// Dropping it stranded the card the streamed block creates moments later,
-		// animating for the rest of the session.
+	it("settles a card whose completion arrived before the streamed block created it, once", async () => {
+		// The bridge's `tool_execution_end` fires mid-parse while the same call's `toolcall_start` is delivered a
+		// microtask later, so a packed HTTP/2 chunk shows the completion first, with nothing pending to settle.
 		const f = createFixture();
-		const phases = [{ name: "Tasks", tasks: [{ content: "step one", status: "completed" }] }];
 
-		await f.controller.handleEvent(todoEnd("cursor-call-1", phases));
-		// Completion held: nothing rendered yet, nothing pending.
+		await f.todoEnd("cursor-call-1", PHASES);
 		expect(f.blocks).toHaveLength(0);
 		expect(f.ctx.pendingTools.size).toBe(0);
 
-		await f.controller.handleEvent(streamedTodoBlock("cursor-call-1"));
-
-		// Exactly one card, created by the stream and immediately settled by the
-		// held completion — not left pending.
-		expect(f.blocks).toHaveLength(1);
-		expect(f.ctx.pendingTools.size).toBe(0);
-		// The mirror still ran: settling must not cost the panel refresh.
-		expect(f.ctx.setTodos).toHaveBeenCalledWith(phases);
-	});
-
-	it("fires the failure warning exactly once when a failed completion is replayed", async () => {
-		// The held completion is replayed through the full end handler to settle
-		// the late-created card. Its user-facing side effects (failure warning,
-		// panel refresh) already ran on first arrival — the replay must only
-		// settle the component, not repeat them.
-		const f = createFixture();
-
-		await f.controller.handleEvent(todoFailure("boom"));
-		expect(f.showWarning).toHaveBeenCalledTimes(1);
-
-		await f.controller.handleEvent(streamedTodoBlock("todo-1"));
+		// `message_update` is cumulative: later updates re-list the block and must not recreate the card.
+		for (let i = 0; i < 3; i++) await f.stream("cursor-call-1");
 
 		expect(f.blocks).toHaveLength(1);
 		expect(f.ctx.pendingTools.size).toBe(0);
-		expect(f.showWarning).toHaveBeenCalledTimes(1);
-	});
-
-	it("refreshes the panel exactly once when a successful completion is replayed", async () => {
-		const f = createFixture();
-		const phases = [{ name: "Tasks", tasks: [{ content: "step one", status: "completed" }] }];
-
-		await f.controller.handleEvent(todoEnd("cursor-call-1", phases));
-		await f.controller.handleEvent(streamedTodoBlock("cursor-call-1"));
-
 		expect(f.ctx.setTodos).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not recreate the card on later cumulative stream updates", async () => {
-		// `message_update` is cumulative: every subsequent update re-lists the
-		// same toolCall block. After the orphaned completion settles the card
-		// (removing it from `pendingTools`), a replayed block must not pass the
-		// creation guard and spawn a second, forever-pending card.
-		const f = createFixture();
-		const phases = [{ name: "Tasks", tasks: [{ content: "step one", status: "completed" }] }];
-
-		await f.controller.handleEvent(todoEnd("cursor-call-1", phases));
-		await f.controller.handleEvent(streamedTodoBlock("cursor-call-1"));
-		await f.controller.handleEvent(streamedTodoBlock("cursor-call-1"));
-		await f.controller.handleEvent(streamedTodoBlock("cursor-call-1"));
-
-		expect(f.blocks).toHaveLength(1);
-		expect(f.ctx.pendingTools.size).toBe(0);
+		expect(f.ctx.setTodos).toHaveBeenCalledWith(PHASES);
 	});
 
 	it("still settles normally when the start precedes the completion", async () => {
-		// The common ordering (start delivered first) must keep working: the
-		// orphan path only exists for the packed-chunk race.
 		const f = createFixture();
-		const phases = [{ name: "Tasks", tasks: [{ content: "step one", status: "completed" }] }];
 
-		await f.controller.handleEvent(streamedTodoBlock("cursor-call-1"));
+		await f.stream("cursor-call-1");
 		expect(f.ctx.pendingTools.size).toBe(1);
-
-		await f.controller.handleEvent(todoEnd("cursor-call-1", phases));
+		await f.todoEnd("cursor-call-1", PHASES);
 
 		expect(f.blocks).toHaveLength(1);
 		expect(f.ctx.pendingTools.size).toBe(0);
-		expect(f.ctx.setTodos).toHaveBeenCalledWith(phases);
+		expect(f.ctx.setTodos).toHaveBeenCalledWith(PHASES);
 	});
+
+	it.each(["the streamed block", "execution start"])(
+		"settles a fast eval completion when %s creates the card",
+		async creator => {
+			const f = createFixture();
+			const args = { language: "py", code: "print('done')" };
+
+			await f.evalEnd("eval-call-1");
+			if (creator === "execution start") {
+				await f.controller.handleEvent(
+					sessionEvent("tool_execution_start", { toolCallId: "eval-call-1", toolName: "eval", args }),
+				);
+			} else {
+				await f.stream("eval-call-1", "eval", args);
+			}
+
+			expect(f.blocks).toHaveLength(1);
+			expect(f.ctx.pendingTools.size).toBe(0);
+			expectRetirableResult(f.blocks[0]!);
+		},
+	);
+
+	// Eval results keep status events per cell; the panel shows the session's current phases, never the
+	// snapshot recorded in the cell, and only committed todo updates refresh it.
+	it.each([
+		{
+			name: "a committed update, ignoring its recorded snapshot",
+			cells: [{ statusEvents: [{ op: "todo", committed: true, phases: [{ name: "Old", tasks: [] }] }] }],
+			refreshed: true,
+		},
+		{
+			name: "a committed update on a later cell",
+			cells: [{ statusEvents: [{ op: "read" }] }, { statusEvents: [{ op: "todo", committed: true }] }],
+			refreshed: true,
+		},
+		{
+			name: "a committed update before Eval failed",
+			cells: [{ statusEvents: [{ op: "todo", committed: true }] }],
+			isError: true,
+			refreshed: true,
+		},
+		{
+			name: "a read-only view (no auto-clear restart)",
+			cells: [{ statusEvents: [{ op: "todo", committed: false }] }],
+			refreshed: false,
+		},
+	])("refreshes the Todo panel from Eval after $name: $refreshed", async ({ cells, isError, refreshed }) => {
+		const f = createFixture();
+		const current = [{ name: "Current", tasks: [{ content: "Later", status: "in_progress" as const }] }];
+		f.ctx.viewSession.getTodoPhases = () => current;
+
+		await f.evalEnd("eval-todo", { cells }, isError);
+
+		if (refreshed) expect(f.ctx.setTodos).toHaveBeenCalledWith(current);
+		else expect(f.ctx.setTodos).not.toHaveBeenCalled();
+	});
+
+	it("fires the failure warning exactly once when a failed completion is replayed", async () => {
+		// The held completion is replayed only to settle the late-created card; its side effects already ran.
+		const f = createFixture();
+
+		await f.todoFailure("boom");
+		expect(f.showWarning).toHaveBeenCalledTimes(1);
+		await f.stream("todo-1");
+
+		expect(f.blocks).toHaveLength(1);
+		expect(f.ctx.pendingTools.size).toBe(0);
+		expect(f.showWarning).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["transcript reset", "agent_start"])(
+		"restores buffered results as held completions after %s",
+		async reseed => {
+			const f = createFixture([
+				{
+					role: "toolResult",
+					toolCallId: "grep-restore",
+					toolName: "grep",
+					content: [{ type: "text", text: "RESTORE_MATCH_LINE" }],
+					isError: false,
+					timestamp: 1,
+				},
+			]);
+
+			if (reseed === "agent_start") await f.controller.handleEvent(sessionEvent("agent_start"));
+			else f.controller.resetTranscriptAnchors();
+			await f.stream("grep-restore", "grep", { pattern: "restore" });
+			await f.stream("grep-restore", "grep", { pattern: "restore" });
+
+			expect(f.blocks).toHaveLength(1);
+			expect(f.ctx.pendingTools.size).toBe(0);
+			expect(blockText(f.blocks[0]!)).toContain("RESTORE_MATCH_LINE");
+			expect(f.showWarning).not.toHaveBeenCalled();
+		},
+	);
 });

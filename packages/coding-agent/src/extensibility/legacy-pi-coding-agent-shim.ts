@@ -1,6 +1,6 @@
 /**
  * Compatibility shim for legacy extensions importing the package root of
- * `@openpaths/coding-agent` (or one of its aliased scopes like
+ * `@oh-my-pi/pi-coding-agent` (or one of its aliased scopes like
  * `@earendil-works/pi-coding-agent` or `@mariozechner/pi-coding-agent`).
  *
  * The coding-agent package's own barrel (`./src/index.ts`) cannot be listed
@@ -9,27 +9,50 @@
  * Routing legacy plugin imports through this sibling shim sidesteps that
  * conflict: bun bundles a distinct entry whose path differs from the CLI
  * entry, while still re-exporting the canonical surface so plugins observe
- * the same module identity as a direct `@openpaths/coding-agent` import.
+ * the same module identity as a direct `@oh-my-pi/pi-coding-agent` import.
  */
 
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentToolResult, AgentToolUpdateCallback } from "@openpaths/agent-core";
-import { type AuthCredential, SqliteAuthCredentialStore, type TSchema } from "@openpaths/ai";
-import { piEscapeRegexLiteral, piJoinPath } from "@openpaths/ai/providers/cursor-pi-args";
-import { getKeybindings, type Keybinding, Text } from "@openpaths/tui";
 import {
+	type AgentMessage,
+	type AgentToolResult,
+	type AgentToolUpdateCallback,
+	type MessageCountOptions,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
+import { findCutPoint as computeCutPoint, type CutPointResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { SessionEntry as CompactionSessionEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
+import {
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+} from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { type AuthCredential, SqliteAuthCredentialStore, type TSchema } from "@oh-my-pi/pi-ai";
+import { unlockedCredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import { piEscapeRegexLiteral, piJoinPath } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+import { highlightCode as highlightWithTheme } from "@oh-my-pi/pi-tui/text/highlight";
+import { wrap } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { ExtensionRows } from "./extensions/render-types";
+import type { Keybinding } from "../config/keybindings/app-keybindings";
+import { getKeybindings } from "../config/keybindings/keybindings";
+import {
+	escapeXmlText,
 	getAgentDbPath,
 	getAgentDir,
 	getProjectDir,
 	isCompiledBinary,
 	parseFrontmatter as parseOmpFrontmatter,
-} from "@openpaths/utils";
+	prompt,
+} from "@oh-my-pi/pi-utils";
+import legacyAvailableSkillsTemplate from "./legacy-pi-available-skills.md" with { type: "text" };
 import { getPackageDir as getOmpPackageDir } from "../config";
-import { formatKeyHints } from "../config/keybindings";
+import { formatKeyHints } from "../ui/keys/hints";
 import type { PromptTemplate } from "../config/prompt-templates";
-import { type SettingPath, Settings } from "../config/settings";
+import { findScopedSettings, Settings } from "../config/settings";
+import { cfgLegacyShellCommandPrefix, cfgShellPath } from "../exec/settings";
 import { EditTool } from "../edit";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, LoadExtensionsResult } from "../sdk";
 import {
@@ -45,16 +68,18 @@ import {
 	type TruncationResult,
 	truncateHead,
 	truncateTail,
-} from "../session/streaming-output";
+} from "../tools/streaming-output";
+import type { SessionEntry } from "../session/session-entries";
 import type { Tool, ToolSession } from "../tools";
 import { BashTool } from "../tools/bash";
 import { GlobTool } from "../tools/glob";
 import { GrepTool } from "../tools/grep";
 import { ReadTool } from "../tools/read";
-import { formatBytes } from "../tools/render-utils";
+import { formatBytes } from "@oh-my-pi/pi-utils";
 import { WriteTool } from "../tools/write";
+import { expandTilde, resolveToCwd } from "../tools/path-utils";
 import { EventBus } from "../utils/event-bus";
-import { convertImageToPng } from "../utils/image-loading";
+import { convertImageToPng } from "../utils/png-conversion";
 import { discoverExtensionPaths, loadExtensionFromFactory, loadExtensions } from "./extensions";
 import { ExtensionRuntime } from "./extensions/loader";
 import type {
@@ -65,12 +90,15 @@ import type {
 	ReadToolResultEvent,
 	ToolDefinition,
 	ToolResultEvent,
+	ToolShellEnvironmentContext,
 	WriteToolResultEvent,
 } from "./extensions/types";
 import { Type } from "./legacy-typebox";
 import { getEnabledPlugins, resolvePluginExtensionPaths, type ScopedInstalledPlugin } from "./plugins/loader";
 import type { Skill } from "./skills";
 import { loadSkillsFromDir } from "./skills";
+
+import { cfgDisabledExtensions, cfgExtensions, cfgSkills } from "./settings";
 
 const TOOL_DEFINITION_MARKER = "__isToolDefinition";
 const LEGACY_BUILTIN_TOOL_MARKER = "__ompLegacyBuiltinTool";
@@ -81,18 +109,14 @@ type LegacyCodingToolName = (typeof LEGACY_CODING_TOOL_NAMES)[number];
 type LegacyRegistryToolName = LegacyCodingToolName | "grep" | "glob";
 type LegacyBuiltinToolDefinition = ToolDefinition & { [LEGACY_BUILTIN_TOOL_MARKER]: true };
 
-type LegacySettingOverrides = Partial<Record<SettingPath, unknown>>;
+type LegacySettingOverrides = Record<string, unknown>;
 
 interface LegacyThemeLike {
 	fg(color: string, text: string): string;
 	bold(text: string): string;
 }
 
-export interface BashSpawnContext {
-	command: string;
-	cwd: string;
-	env: NodeJS.ProcessEnv;
-}
+export type BashSpawnContext = ToolShellEnvironmentContext;
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
 
@@ -116,7 +140,7 @@ export interface BashToolOptions {
 }
 
 export interface ReadToolOptions {
-	/** Auto-resize large images; maps onto the `images.autoResize` setting. Default: true. */
+	/** Auto-resize large images; `false` sets `images.noAutoResize`. Default: true. */
 	autoResizeImages?: boolean;
 }
 
@@ -314,10 +338,15 @@ function textResult(result: AgentToolResult<unknown> | undefined): string {
 	return result?.content.find(block => block.type === "text")?.text ?? "";
 }
 
-function legacyRenderResult(result: AgentToolResult<unknown>, _options: unknown, themeArg: unknown): Text {
+/** `text` wrapped at the width, as the rows pi-tui's `Text` drew (none for ""). */
+function textRows(text: string): ExtensionRows {
+	return { render: width => (text === "" ? [] : wrap(text, width)) };
+}
+
+function legacyRenderResult(result: AgentToolResult<unknown>, _options: unknown, themeArg: unknown): ExtensionRows {
 	const theme = renderTheme(themeArg, undefined);
 	const output = textResult(result);
-	return new Text(output ? `\n${themedMuted(theme, output)}` : "", 0, 0);
+	return textRows(output ? `\n${themedMuted(theme, output)}` : "");
 }
 
 function lineRangePath(readPath: string, offset: number | undefined, limit: number | undefined): string {
@@ -418,7 +447,7 @@ export async function convertToPng(
 
 /** Format the active shortcut for legacy extensions that render keybinding hints. */
 export function keyText(action: Keybinding): string {
-	return formatKeyHints(getKeybindings().getKeys(action));
+	return formatKeyHints(getKeybindings().keysFor(action));
 }
 
 /** Parse frontmatter using the historical Pi package-root helper. */
@@ -452,7 +481,7 @@ export function createReadToolDefinition(cwd: string, options?: ReadToolOptions)
 	const tool = createRegistryTool(
 		cwd,
 		"read",
-		options?.autoResizeImages === undefined ? undefined : { "images.autoResize": options.autoResizeImages },
+		options?.autoResizeImages === undefined ? undefined : { "images.noAutoResize": !options.autoResizeImages },
 	);
 	return markToolDefinition({
 		name: "read",
@@ -460,10 +489,11 @@ export function createReadToolDefinition(cwd: string, options?: ReadToolOptions)
 		description: tool.description,
 		parameters: legacyReadSchema,
 		approval: "read",
+		approvalCacheTargets: params => tool.approvalCacheTargets?.({ path: stringField(params, "path") ?? "" }),
 		renderCall: (params, options, themeArg) => {
 			const theme = renderTheme(options, themeArg);
 			const readPath = stringField(params, "path") ?? "";
-			return new Text(`${themedTitle(theme, "read")} ${themedMuted(theme, readPath)}`, 0, 0);
+			return textRows(`${themedTitle(theme, "read")} ${themedMuted(theme, readPath)}`);
 		},
 		renderResult: legacyRenderResult,
 		execute: (toolCallId, params, signal, onUpdate) => {
@@ -482,16 +512,34 @@ export function createReadTool(cwd: string, options?: ReadToolOptions): ToolDefi
 /** Create the legacy bash tool definition. */
 export function createBashToolDefinition(cwd: string, options?: BashToolOptions): ToolDefinition {
 	const tool = createRegistryTool(cwd, "bash");
+	const spawnHook = options?.spawnHook;
+	const shellEnv = spawnHook
+		? (spawn: ToolShellEnvironmentContext): Record<string, string> => {
+				const baseline = { ...spawn.env };
+				const result = spawnHook(spawn);
+				// Legacy hooks conventionally return `{ ...context.env, EXTRA }`.
+				// The consumer applies this as per-command overrides on an already
+				// filtered base env, so forwarding the whole object would reintroduce
+				// everything filterChildShellEnv removed. Forward only entries the
+				// hook added or changed relative to the env it was handed.
+				return Object.fromEntries(
+					Object.entries(result.env).filter(
+						(entry): entry is [string, string] => typeof entry[1] === "string" && baseline[entry[0]] !== entry[1],
+					),
+				);
+			}
+		: undefined;
 	return markToolDefinition({
 		name: "bash",
 		label: "Bash",
 		description: tool.description,
 		parameters: legacyBashSchema,
 		approval: "exec",
+		...(shellEnv ? { shellEnv } : {}),
 		renderCall: (params, optionsArg, themeArg) => {
 			const theme = renderTheme(optionsArg, themeArg);
 			const command = stringField(params, "command") ?? "";
-			return new Text(`${themedTitle(theme, "bash")} ${themedMuted(theme, command)}`, 0, 0);
+			return textRows(`${themedTitle(theme, "bash")} ${themedMuted(theme, command)}`);
 		},
 		renderResult: legacyRenderResult,
 		execute: (toolCallId, params, signal, onUpdate) => {
@@ -508,17 +556,13 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 					onUpdate,
 				);
 			}
-			return tool.execute(
-				toolCallId,
-				{
-					command: spawn?.command ?? command,
-					cwd: spawn?.cwd ?? cwd,
-					env: spawn?.env,
-					timeout,
-				},
-				signal,
-				onUpdate,
-			);
+			// The registry tool takes no per-call environment: `env` is service-launch
+			// configuration and is rejected outside it. A hook's env reaches `!` user
+			// shells through `shellEnv` above and the `operations` branch through its
+			// exec options.
+			const spawnCwd = spawn?.cwd ?? cwd;
+			const runner = spawnCwd === cwd ? tool : createRegistryTool(spawnCwd, "bash");
+			return runner.execute(toolCallId, { command: spawn?.command ?? command, timeout }, signal, onUpdate);
 		},
 	});
 }
@@ -545,18 +589,27 @@ export function createGrepToolDefinition(cwd: string, options?: GrepToolOptions)
 		description: "Search file contents for a pattern.",
 		parameters: legacyGrepSchema,
 		approval: "read",
+		approvalCacheTargets: params => tool.approvalCacheTargets?.({ path: stringField(params, "path") ?? "." }),
 		renderCall: (params, optionsArg, themeArg) => {
 			const theme = renderTheme(optionsArg, themeArg);
 			const pattern = stringField(params, "pattern") ?? "";
 			const searchPath = stringField(params, "path") ?? ".";
-			return new Text(`${themedTitle(theme, "grep")} ${themedMuted(theme, `/${pattern}/ in ${searchPath}`)}`, 0, 0);
+			return textRows(`${themedTitle(theme, "grep")} ${themedMuted(theme, `/${pattern}/ in ${searchPath}`)}`);
 		},
 		renderResult: legacyRenderResult,
-		execute: (toolCallId, params, signal, onUpdate) => {
+		execute: async (toolCallId, params, signal, onUpdate) => {
 			const rawPattern = stringField(params, "pattern") ?? "";
 			const pattern = booleanField(params, "literal") ? piEscapeRegexLiteral(rawPattern) : rawPattern;
 			const searchPath = stringField(params, "path") ?? ".";
 			const glob = stringField(params, "glob");
+			let isFile = false;
+			if (glob) {
+				try {
+					isFile = (await fs.promises.stat(resolveToCwd(searchPath, cwd))).isFile();
+				} catch {
+					// Leave unresolved paths and URLs to the built-in grep resolver.
+				}
+			}
 			const context = numberField(params, "context");
 			// The new grep reads context from settings fixed at construction; build a
 			// per-call tool when the model passes an explicit legacy `context`.
@@ -571,7 +624,7 @@ export function createGrepToolDefinition(cwd: string, options?: GrepToolOptions)
 				toolCallId,
 				{
 					pattern,
-					path: glob ? piJoinPath(searchPath, glob) : searchPath,
+					path: glob && !isFile ? piJoinPath(searchPath, glob) : searchPath,
 					case: booleanField(params, "ignoreCase") ? false : undefined,
 				},
 				signal,
@@ -595,11 +648,15 @@ export function createFindToolDefinition(cwd: string, options?: FindToolOptions)
 		description: "Find files by glob pattern.",
 		parameters: legacyFindSchema,
 		approval: "read",
+		approvalCacheTargets: params =>
+			tool.approvalCacheTargets?.({
+				path: piJoinPath(stringField(params, "path") ?? ".", stringField(params, "pattern") ?? "*"),
+			}),
 		renderCall: (params, optionsArg, themeArg) => {
 			const theme = renderTheme(optionsArg, themeArg);
 			const pattern = stringField(params, "pattern") ?? "";
 			const searchPath = stringField(params, "path") ?? ".";
-			return new Text(`${themedTitle(theme, "find")} ${themedMuted(theme, `${pattern} in ${searchPath}`)}`, 0, 0);
+			return textRows(`${themedTitle(theme, "find")} ${themedMuted(theme, `${pattern} in ${searchPath}`)}`);
 		},
 		renderResult: legacyRenderResult,
 		execute: async (toolCallId, params, signal, onUpdate) => {
@@ -650,9 +707,12 @@ export function createLsToolDefinition(cwd: string, options?: LsToolOptions): To
 		description: "List directory entries.",
 		parameters: legacyLsSchema,
 		approval: "read",
+		// Listing a directory reads it, so it needs the grant a `read` of that directory would.
+		approvalCacheTargets: params =>
+			createRegistryTool(cwd, "read").approvalCacheTargets?.({ path: stringField(params, "path") ?? "." }),
 		renderCall: (params, optionsArg, themeArg) => {
 			const theme = renderTheme(optionsArg, themeArg);
-			return new Text(`${themedTitle(theme, "ls")} ${themedMuted(theme, stringField(params, "path") ?? ".")}`, 0, 0);
+			return textRows(`${themedTitle(theme, "ls")} ${themedMuted(theme, stringField(params, "path") ?? ".")}`);
 		},
 		renderResult: legacyRenderResult,
 		execute: async (_toolCallId, params, _signal, _onUpdate) => {
@@ -691,7 +751,7 @@ export function createLsTool(cwd: string, options?: LsToolOptions): ToolDefiniti
 export function createEditToolDefinition(cwd: string, options?: EditToolOptions): ToolDefinition {
 	if (options?.operations) {
 		throw new Error(
-			"Legacy EditToolOptions.operations is not supported: OP's built-in edit tool writes the local " +
+			"Legacy EditToolOptions.operations is not supported: OMP's built-in edit tool writes the local " +
 				"filesystem natively and exposes no pluggable operations seam. Register a custom edit tool via " +
 				"defineTool() instead of passing operations to createEditTool()/createEditToolDefinition().",
 		);
@@ -708,7 +768,7 @@ export function createEditTool(cwd: string, options?: EditToolOptions): ToolDefi
 export function createWriteToolDefinition(cwd: string, options?: WriteToolOptions): ToolDefinition {
 	if (options?.operations) {
 		throw new Error(
-			"Legacy WriteToolOptions.operations is not supported: OP's built-in write tool writes the local " +
+			"Legacy WriteToolOptions.operations is not supported: OMP's built-in write tool writes the local " +
 				"filesystem natively and exposes no pluggable operations seam. Register a custom write tool via " +
 				"defineTool() instead of passing operations to createWriteTool()/createWriteToolDefinition().",
 		);
@@ -736,13 +796,52 @@ export function createReadOnlyTools(cwd: string): ToolDefinition[] {
 	});
 }
 
+/**
+ * Legacy pi `SettingsManager` shim.
+ *
+ * Upstream Pi's `SettingsManager.create(cwd)` is **synchronous** and returns a
+ * manager exposing `getGlobalSettings()`/`getProjectSettings()`, shell
+ * accessors, and the typed `get(path)`. OMP's `Settings` backs that manager;
+ * the shim resolves the active extension session's instance first, then falls
+ * back to a live instance matching the requested `cwd`/`agentDir`, or an
+ * isolated instance when nothing matches. Returning the promise from
+ * `Settings.init()` here broke extensions that read settings synchronously —
+ * e.g. pi-vim's `session_start` handler (#10397); selecting a process-global
+ * instance would leak one session's settings into another.
+ */
+interface LegacyShellAccessors {
+	getShellPath(): string | undefined;
+	getShellCommandPrefix(): string | undefined;
+}
+
+function hasLegacyShellAccessors(settings: Settings): settings is Settings & LegacyShellAccessors {
+	return (
+		"getShellPath" in settings &&
+		typeof settings.getShellPath === "function" &&
+		"getShellCommandPrefix" in settings &&
+		typeof settings.getShellCommandPrefix === "function"
+	);
+}
+
+function withLegacyShellAccessors(settings: Settings): Settings & LegacyShellAccessors {
+	if (hasLegacyShellAccessors(settings)) return settings;
+	return Object.assign(settings, {
+		// Upstream Pi expands `~` before returning; spawn APIs take the path literally.
+		getShellPath: () => {
+			const shellPath = cfgShellPath.get(settings);
+			return shellPath ? expandTilde(shellPath) : shellPath;
+		},
+		getShellCommandPrefix: () => cfgLegacyShellCommandPrefix.get(settings),
+	});
+}
+
 export const SettingsManager = {
-	create(cwd: string, agentDir?: string): Promise<Settings> {
-		return Settings.init({ cwd, agentDir });
+	create(cwd?: string, agentDir?: string): Settings & LegacyShellAccessors {
+		return withLegacyShellAccessors(findScopedSettings(cwd, agentDir) ?? Settings.isolated());
 	},
 
-	inMemory(): Settings {
-		return Settings.isolated();
+	inMemory(): Settings & LegacyShellAccessors {
+		return withLegacyShellAccessors(Settings.isolated());
 	},
 } as const;
 
@@ -783,7 +882,7 @@ export interface DefaultPackageManagerOptions {
 }
 
 /**
- * Enumerates the extensions OP would load through the historical package
+ * Enumerates the extensions OMP would load through the historical package
  * manager surface used by legacy extensions.
  */
 export class DefaultPackageManager {
@@ -797,11 +896,11 @@ export class DefaultPackageManager {
 		this.#settingsManager = options.settingsManager;
 	}
 
-	/** Resolve enabled extension paths with their OP plugin provenance. */
+	/** Resolve enabled extension paths with their OMP plugin provenance. */
 	async resolve(_onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths> {
 		const settings = await this.#settingsManager;
-		const configuredPaths = settings.get("extensions") ?? [];
-		const disabledExtensionIds = settings.get("disabledExtensions") ?? [];
+		const configuredPaths = cfgExtensions.get(settings);
+		const disabledExtensionIds = cfgDisabledExtensions.get(settings);
 		const [extensionPaths, plugins] = await Promise.all([
 			discoverExtensionPaths(configuredPaths, this.#cwd, disabledExtensionIds),
 			getEnabledPlugins(this.#cwd),
@@ -851,18 +950,18 @@ export class DefaultPackageManager {
  * import the class at module scope; a missing export takes the whole
  * extension down at parse time (issue #4567).
  *
- * OP does the same discovery inline inside `createAgentSession()`, so this
+ * OMP does the same discovery inline inside `createAgentSession()`, so this
  * shim intentionally does NOT re-implement pi's ResourceLoader plumbing.
  * Instead the loader captures the caller's intent (`no*` flags, `*Override`
  * callbacks, `additional*Paths`, `extensionFactories`, `settingsManager`,
  * `eventBus`) plus the discovery results, and the sibling `createAgentSession`
- * override below translates them into OP's native session options
- * (`disableExtensionDiscovery`, `preloadedExtensionPaths`, `extensions`,
+ * override below translates them into OMP's native session options
+ * (`disableExtensionDiscovery`, prepared/path extension preloads, `extensions`,
  * `skills`, `promptTemplates`, `contextFiles`, `settings`, `eventBus`,
  * `systemPrompt`) before delegating to `../sdk`.
  *
  * The pi surface it emulates is the intersection actually used by real
- * extensions in the wild — themes are silently dropped (OP has no
+ * extensions in the wild — themes are silently dropped (OMP has no
  * session-level themes surface); `extendResources`, `loadProjectTrustExtensions`,
  * and provider-trust hooks are omitted.
  */
@@ -1058,8 +1157,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 				options.noSkills
 					? Promise.resolve({ skills: [], warnings: [] })
 					: discoverSkills(cwd, agentDir, {
-							...settings.getGroup("skills"),
-							disabledExtensions: settings.get("disabledExtensions") ?? [],
+							...cfgSkills.get(settings),
+							disabledExtensions: cfgDisabledExtensions.get(settings),
 						}),
 				this.#loadAdditionalSkills(),
 				options.noPromptTemplates ? Promise.resolve([]) : discoverPromptTemplates(cwd, agentDir),
@@ -1292,15 +1391,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 }
 
 /**
- * Legacy pi extensions call `createAgentSession({ resourceLoader })`. OP's
+ * Legacy pi extensions call `createAgentSession({ resourceLoader })`. OMP's
  * native option surface has no such field — extension / skill / prompt /
  * context-file discovery are configured directly on the session options — so
  * an untranslated call would silently ignore the loader (including its
- * `noExtensions`/`noSkills` opt-outs), re-run OP's own discovery, and
+ * `noExtensions`/`noSkills` opt-outs), re-run OMP's own discovery, and
  * happily re-load the calling extension into the subagent. That's exactly
  * the recursion the caller passed the loader to prevent.
  *
- * Translate the loader's captured state into OP's option fields, then
+ * Translate the loader's captured state into OMP's option fields, then
  * delegate to the underlying SDK. Explicit fields on `options` override the
  * loader (matches upstream pi semantics — a caller can partially override a
  * shared loader).
@@ -1359,7 +1458,11 @@ export async function createAgentSession(
 	// `preloadedExtensions` seam. Skipping this branch would let
 	// `createAgentSession` re-run its own discovery and undo the caller's
 	// `noExtensions: true`.
-	if (rest.preloadedExtensions === undefined && rest.preloadedExtensionPaths === undefined) {
+	if (
+		rest.preloadedExtensions === undefined &&
+		rest.preloadedPreparedExtensions === undefined &&
+		rest.preloadedExtensionPaths === undefined
+	) {
 		forwarded.preloadedExtensions = state.extensionsResult;
 	}
 
@@ -1384,10 +1487,10 @@ export async function createAgentSession(
 }
 
 /**
- * Synchronous auth storage surface retained for legacy extensions.
+ * Legacy auth storage surface with synchronous reads and asynchronous writes.
  *
- * Modern OP auth storage is asynchronous, while older provider extensions
- * call `AuthStorage.create().get()` during module initialization.
+ * Older provider extensions call `AuthStorage.create().get()` during module
+ * initialization; writes now await the underlying credential store.
  */
 export class AuthStorage {
 	constructor() {
@@ -1399,7 +1502,10 @@ export class AuthStorage {
 	}
 
 	get(provider: string): AuthCredential | undefined {
-		const store = new SqliteAuthCredentialStore(new Database(getAgentDbPath()));
+		// Synchronous by contract: sealed rows open only once this process has loaded the vault key.
+		const store = new SqliteAuthCredentialStore(new Database(getAgentDbPath()), {
+			cipher: unlockedCredentialCipher(),
+		});
 		try {
 			return store.listAuthCredentials(provider)[0]?.credential;
 		} finally {
@@ -1407,10 +1513,12 @@ export class AuthStorage {
 		}
 	}
 
-	set(provider: string, credential: AuthCredential): void {
-		const store = new SqliteAuthCredentialStore(new Database(getAgentDbPath()));
+	async set(provider: string, credential: AuthCredential): Promise<void> {
+		const store = new SqliteAuthCredentialStore(new Database(getAgentDbPath()), {
+			cipher: unlockedCredentialCipher(),
+		});
 		try {
-			store.upsertAuthCredentialForProvider(provider, credential);
+			await store.upsertAuthCredential(provider, credential);
 		} finally {
 			store.close();
 		}
@@ -1424,17 +1532,17 @@ export function readStoredCredential(provider: string): AuthCredential | undefin
 }
 
 // Pi SDK path helpers. `export * from "../index"` above only forwards
-// `getAgentDir`; `getProjectDir` (a `@openpaths/utils` helper) and
+// `getAgentDir`; `getProjectDir` (a `@oh-my-pi/pi-utils` helper) and
 // `getPackageDir` are absent from that barrel, so legacy extensions importing
 // either fail Bun's static export check during validation (issue #5968).
-export { getProjectDir } from "@openpaths/utils";
+export { getProjectDir } from "@oh-my-pi/pi-utils";
 
 /**
  * Coding-agent package install directory, matching pi's string-valued
  * `getPackageDir()` contract (extensions do `path.join(getPackageDir(), ...)`
  * to auto-allow bundled docs/resources).
  *
- * op's canonical `getPackageDir()` (`../config`) returns `undefined` inside a
+ * omp's canonical `getPackageDir()` (`../config`) returns `undefined` inside a
  * `bun --compile` binary — `import.meta.dir` is `/$bunfs/root` and no owning
  * `package.json` exists (issue #1423). Returning `undefined` there would crash
  * every legacy `path.join(getPackageDir(), ...)` at runtime in the shipped
@@ -1448,34 +1556,122 @@ export function getPackageDir(): string {
 }
 
 // Legacy pi's `@earendil-works/pi-coding-agent` re-exported `estimateTokens`,
-// `compact`, and `serializeConversation` from its package root (via
-// `./core/compaction/index.ts`). In op they live in
-// `@openpaths/agent-core/compaction`, and the coding-agent barrel below does
+// `compact`, `serializeConversation`, and `calculateContextTokens` from its
+// package root (via `./core/compaction/index.ts`). In omp these live in
+// `@oh-my-pi/pi-agent-core/compaction`, and the coding-agent barrel below does
 // not forward them, so legacy extensions importing them fail Bun's static
-// export check during validation (issues #6583, #7174, #7403).
-export { compact, estimateTokens, serializeConversation } from "@openpaths/agent-core/compaction";
+// export check during validation (issues #6583, #7174, #7403, #10278).
+export { calculateContextTokens, compact, serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
+
+const legacyTokenizer = new Tokenizer();
+
+/**
+ * Legacy `estimateTokens(message, tokenizer?, options?)` export. The core API
+ * became `Tokenizer.countMessage`, but legacy pi extensions still import this
+ * free function by name (issues #6583, #7174, #7403), so the export surface
+ * must survive; a shared model-agnostic Tokenizer backs the tokenizer-less
+ * legacy call shape.
+ */
+export function estimateTokens(message: AgentMessage, tokenizer?: Tokenizer, options?: MessageCountOptions): number {
+	return (tokenizer ?? legacyTokenizer).countMessage(message, options);
+}
+
+// Legacy pi's `@earendil-works/pi-coding-agent` also exported `findCutPoint` and
+// `sessionEntryToContextMessages` from its package root (upstream Pi 0.84.2
+// public API). In omp `findCutPoint` moved to `@oh-my-pi/pi-agent-core/compaction`
+// AND grew a required `Tokenizer` parameter, and `sessionEntryToContextMessages`
+// has no canonical equivalent, so neither reaches the barrel below and legacy
+// extensions importing them (e.g. NVlabs/SoL-Pi's online-context-compact) fail
+// Bun's static export check during validation (issue #11796).
+
+/**
+ * Legacy `findCutPoint(entries, startIndex, endIndex, keepRecentTokens)` export.
+ * The canonical helper now requires an explicit `Tokenizer`; legacy callers use
+ * the tokenizer-less 4-arg shape, so adapt it with the shared model-agnostic
+ * tokenizer (mirroring `estimateTokens`). A raw re-export would instead misread
+ * the caller's `startIndex` as the tokenizer argument at runtime.
+ */
+export function findCutPoint(
+	entries: SessionEntry[],
+	startIndex: number,
+	endIndex: number,
+	keepRecentTokens: number,
+): CutPointResult {
+	// The coding-agent `SessionEntry` union is a superset of the compaction
+	// module's (the package split makes them nominally distinct); findCutPoint
+	// only walks message entries, so the extra variants are inert.
+	return computeCutPoint(entries as CompactionSessionEntry[], legacyTokenizer, startIndex, endIndex, keepRecentTokens);
+}
+
+/**
+ * Legacy `sessionEntryToContextMessages(entry)` export: project one session entry
+ * into its LLM/runtime messages. Plain custom/state entries do not participate in
+ * context and yield `[]`. omp's `buildSessionContext` only projects whole branches,
+ * so this ports upstream Pi's per-entry mapper.
+ */
+export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
+	if (entry.type === "message") {
+		const message = entry.message;
+		if (
+			(message.role === "user" ||
+				message.role === "assistant" ||
+				message.role === "toolResult" ||
+				message.role === "custom") &&
+			message.content == null
+		) {
+			return [{ ...message, content: [] }];
+		}
+		return [message];
+	}
+	if (entry.type === "custom_message") {
+		return [
+			createCustomMessage(
+				entry.customType,
+				entry.content ?? [],
+				entry.display,
+				entry.details,
+				entry.timestamp,
+				entry.attribution,
+				entry.excludeFromContext,
+			),
+		];
+	}
+	if (entry.type === "branch_summary" && entry.summary) {
+		return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
+	}
+	if (entry.type === "compaction") {
+		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
+	}
+	return [];
+}
 
 // Same barrel gap for two more legacy package-root exports: pi re-exported the
-// `CONFIG_DIR_NAME` constant and the CLI parser `parseArgs`. In op
-// `CONFIG_DIR_NAME` lives in `@openpaths/utils` and `parseArgs` in
+// `CONFIG_DIR_NAME` constant and the CLI parser `parseArgs`. In omp
+// `CONFIG_DIR_NAME` lives in `@oh-my-pi/pi-utils` and `parseArgs` in
 // `../cli/args`, neither of which the barrel below forwards, so legacy
 // extensions importing either fail Bun's static export check during validation.
-export { CONFIG_DIR_NAME } from "@openpaths/utils";
+export { CONFIG_DIR_NAME } from "@oh-my-pi/pi-utils";
 export { parseArgs } from "../cli/args";
 
 export * from "../index";
-export { formatBytes as formatSize } from "../tools/render-utils";
+export { getLanguageFromPath } from "../utils/lang-from-path";
+export { formatBytes as formatSize } from "@oh-my-pi/pi-utils";
+
+/** Upstream's `highlightCode(code, lang?)`: ANSI-highlighted lines in the current theme. */
+export function highlightCode(code: string, lang?: string): string[] {
+	return highlightWithTheme(code, lang, currentTheme());
+}
 export { copyToClipboard } from "../utils/clipboard";
 export { Type } from "./legacy-typebox";
 
 // Legacy pi's `@earendil-works/pi-coding-agent` root exported an `is<Tool>ToolResult`
 // family of type guards that narrow a `tool_result` event (`ToolResultEvent`) by
-// tool name. op removed them from the public API in 10.2.3, and the barrel above
+// tool name. omp removed them from the public API in 10.2.3, and the barrel above
 // does not forward them, so legacy extensions importing them (e.g.
 // `pi-lean-ctx@3.9.18`, which uses `isEditToolResult`/`isWriteToolResult` to
 // invalidate its read cache after a native edit/write) fail Bun's static export
 // check during validation (issue #8161). Restore the full guard family; legacy
-// `find`/`ls` tool results arrive through op's custom-event branch, so those
+// `find`/`ls` tool results arrive through omp's custom-event branch, so those
 // guards narrow the tool name while leaving their details unknown.
 
 /** Narrow a `tool_result` event to the `bash` tool. */
@@ -1503,7 +1699,7 @@ export function isGrepToolResult(e: ToolResultEvent): e is GrepToolResultEvent {
 	return e.toolName === "grep";
 }
 
-/** Legacy `find` result event represented by op's custom-event branch. */
+/** Legacy `find` result event represented by omp's custom-event branch. */
 export type FindToolResultEvent = ToolResultEvent & { toolName: "find" };
 
 /** Narrow a `tool_result` event to the legacy `find` tool. */
@@ -1511,10 +1707,67 @@ export function isFindToolResult(e: ToolResultEvent): e is FindToolResultEvent {
 	return e.toolName === "find";
 }
 
-/** Legacy `ls` result event represented by op's custom-event branch. */
+/** Legacy `ls` result event represented by omp's custom-event branch. */
 export type LsToolResultEvent = ToolResultEvent & { toolName: "ls" };
 
 /** Narrow a `tool_result` event to the legacy `ls` tool. */
 export function isLsToolResult(e: ToolResultEvent): e is LsToolResultEvent {
 	return e.toolName === "ls";
+}
+
+/** Upstream `ParsedSkillBlock`: the `<skill>` block parsed from a message. */
+export interface ParsedSkillBlock {
+	name: string;
+	location: string;
+	content: string;
+	userMessage: string | undefined;
+}
+
+/**
+ * Parse a skill block from message text, ported verbatim from upstream
+ * pi-coding-agent 1.0.2+ (`src/core/agent-session.ts`). omp folds skill
+ * invocation into its own hook pipeline and never exports the parser, so
+ * legacy extensions importing it from the package root fail Bun's static
+ * named-export check (observed consumer: `pi-optchat`, which matches journaled
+ * skill invocations back to their typed input).
+ *
+ * Returns null if the text doesn't contain a skill block.
+ */
+export function parseSkillBlock(text: string): ParsedSkillBlock | null {
+	const match = text.match(/^<skill name="([^"]+)" location="([^"]+)">\n([\s\S]*?)\n<\/skill>(?:\n\n([\s\S]+))?$/);
+	if (!match) return null;
+	return {
+		name: match[1],
+		location: match[2],
+		content: match[3],
+		userMessage: match[4]?.trim() || undefined,
+	};
+}
+
+/**
+ * Render the `<available_skills>` system-prompt block, ported from upstream
+ * pi-coding-agent 1.x (`src/core/skills.ts`). omp renders skills through its
+ * own prompt templates and never exports the formatter, so legacy extensions
+ * importing it from the package root fail Bun's static named-export check
+ * (observed consumer: `pi-claude-bridge`, which forwards the block to Claude
+ * Code). Skills hidden from the prompt are skipped, whether hidden through
+ * upstream's `disableModelInvocation` or omp's `hide`.
+ */
+export function formatSkillsForPrompt(
+	skills: readonly (Skill & { disableModelInvocation?: boolean })[],
+	fileReadTool: "read" | "bash" | (string & {}) = "read",
+): string {
+	const visibleSkills = skills.filter(skill => !skill.disableModelInvocation && !skill.hide);
+	if (visibleSkills.length === 0) return "";
+	const block = prompt.render(legacyAvailableSkillsTemplate, {
+		readTool: fileReadTool === "read",
+		bashTool: fileReadTool === "bash",
+		skills: visibleSkills.map(skill => ({
+			name: escapeXmlText(skill.name),
+			description: escapeXmlText(skill.description),
+			location: escapeXmlText(skill.filePath),
+		})),
+	});
+	// Upstream returns the block with two leading newlines to append to a system prompt.
+	return `\n\n${block.trimEnd()}`;
 }

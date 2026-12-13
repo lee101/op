@@ -1,41 +1,24 @@
-import { describe, expect, test } from "bun:test";
-import { patch } from "@openpaths/coding-agent/utils/git";
+import { expect, test } from "bun:test";
+import { parseFileDiffs } from "@oh-my-pi/pi-coding-agent/commit/git/diff";
+import { joinPatches } from "@oh-my-pi/pi-natives/vcs";
 
-describe("joinPatch", () => {
-	test("preserves space character in empty context line at end of patch", () => {
-		// This simulates a hunk ending with an empty context line represented as " \n"
-		const parts = [
-			"@@ -1,2 +1,2 @@\n",
-			"foo\n",
-			"@@ -10,4 +10,4 @@\n",
-			"line1\n",
-			"-old\n",
-			"+new\n",
-			" \n", // Empty context line = space + newline
-		];
+test("adds missing newlines without stripping the space in an empty context line", () => {
+	expect(joinPatches(["line1", "line2\n \n"])).toBe("line1\nline2\n \n");
+});
 
-		const result = patch.join(parts);
+test("keeps edits visible for quoted Unicode filenames", () => {
+	const name = 'emoji 😀 \\"name\\".txt';
+	const diff = `diff --git "a/${name}" "b/${name}"\n--- "a/${name}"\n+++ "b/${name}"\n@@ -1 +1 @@\n-old\n+new\n`;
+	expect(parseFileDiffs(diff).map(file => file.filename)).toEqual(['emoji 😀 "name".txt']);
+});
 
-		// The result should end with a space character (the empty context line)
-		// but NOT start/end with multiple newlines
-		expect(result.endsWith(" \n")).toBe(true);
-		expect(result.replace(/[ \t]+$/, "")).toEqual(result); // No trailing spaces should be removed
-	});
+const text = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n a\n-b\n+b changed\n";
+const binary =
+	"diff --git a/bin.dat b/bin.dat\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 6\nzc$@zAB0000\n\n";
 
-	test("normalizes multiple trailing newlines in parts", () => {
-		const parts = ["line1\n", "line2\n", "line3"];
-		const result = patch.join(parts);
-
-		// Should join with single newlines and end with one newline
-		expect(result.endsWith("\n")).toBe(true);
-	});
-
-	test("adds newline to parts that are missing them", () => {
-		const parts = ["line1", "line2"];
-		const result = patch.join(parts);
-
-		// Should add newlines to both parts
-		expect(result.includes("line1\n")).toBe(true);
-		expect(result.endsWith("line2\n")).toBe(true);
-	});
+test.each([
+	["first", binary + text],
+	["last", text + binary],
+])("preserves the git apply binary terminator with the binary block %s (#8899)", (_case, diff) => {
+	expect(joinPatches(parseFileDiffs(diff).map(file => file.content))).toBe(diff);
 });

@@ -1,11 +1,11 @@
-import type { AgentToolResult } from "@openpaths/agent-core";
-import type { ImageContent, TextContent } from "@openpaths/ai";
-import type { OutputSummary, TruncationResult } from "../session/streaming-output";
-import type { OutputMeta, TruncationOptions, TruncationSummaryOptions, TruncationTextOptions } from "./output-meta";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
+import type { OutputSummary, TruncationResult } from "./streaming-output";
+import type { MinimizedMeta, OutputMeta } from "./output-meta-format";
+import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions } from "./output-meta";
 import { outputMeta } from "./output-meta";
 
-type ToolContent = Array<TextContent | ImageContent>;
-
+type ToolContent = UserContentBlock[];
 type DetailsWithMeta = { meta?: OutputMeta };
 
 export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
@@ -29,7 +29,7 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	truncation(result: TruncationResult, options: TruncationOptions): this {
+	truncation(result: TruncationResult, options: TruncationMetaInput): this {
 		this.#meta.truncation(result, options);
 		return this;
 	}
@@ -39,12 +39,7 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		this.#meta.truncationFromText(text, options);
-		return this;
-	}
-
-	limits(limits: { matchLimit?: number; resultLimit?: number; headLimit?: number; columnMax?: number }): this {
+	limits(limits: LimitsInput): this {
 		this.#meta.limits(limits);
 		return this;
 	}
@@ -64,8 +59,20 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
+	/** Mark the result as a bounded page of a file its source re-reads with line selectors. */
+	pagedSource(): this {
+		this.#meta.pagedSource();
+		return this;
+	}
+
 	diagnostics(summary: string, messages: string[]): this {
 		this.#meta.diagnostics(summary, messages);
+		return this;
+	}
+
+	/** Record the bash minimizer's rewrite of this output, when there was one. */
+	minimized(value: MinimizedMeta | undefined): this {
+		this.#meta.minimized(value);
 		return this;
 	}
 
@@ -83,11 +90,8 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	done(): AgentToolResult<TDetails> {
 		const meta = this.#meta.get();
-		if (meta) {
-			this.#details.meta = meta;
-		}
-		const hasDetails = Object.entries(this.#details).some(([, value]) => value !== undefined);
-
+		if (meta) this.#details.meta = meta;
+		const hasDetails = Object.values(this.#details).some(value => value !== undefined);
 		return {
 			content: this.#content,
 			details: hasDetails ? this.#details : undefined,

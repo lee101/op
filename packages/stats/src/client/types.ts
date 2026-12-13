@@ -5,7 +5,7 @@
  * `../shared-types` and are re-exported here. The types declared inline below
  * are deliberately client-only because:
  *   - `Usage` is redeclared locally so the client bundle avoids importing
- *     `@openpaths/ai` (the server-side AI types package).
+ *     `@oh-my-pi/pi-ai` (the server-side AI types package).
  *   - `MessageStats.stopReason` is widened from the server's `StopReason`
  *     enum to `string`, again to keep the client free of pi-ai types.
  *   - `TimeRange`, `OverviewStats`, `ModelDashboardStats`,
@@ -19,6 +19,7 @@ import type {
 	ModelPerformancePoint,
 	ModelStats,
 	ModelTimeSeriesPoint,
+	SideChannelStats,
 	TimeSeriesPoint,
 } from "../shared-types";
 
@@ -31,6 +32,7 @@ export interface Usage {
 	cacheWrite: number;
 	totalTokens: number;
 	premiumRequests?: number;
+	aiu?: { nano: number };
 	cost: {
 		input: number;
 		output: number;
@@ -54,6 +56,8 @@ export interface MessageStats {
 	stopReason: string;
 	errorMessage: string | null;
 	usage: Usage;
+	/** Ingest found no tariff to price this request from; its zero is unknown spend. */
+	costUnpriced?: boolean;
 }
 
 export interface RequestDetails extends MessageStats {
@@ -61,11 +65,12 @@ export interface RequestDetails extends MessageStats {
 	output: unknown;
 }
 
-export type TimeRange = "1h" | "24h" | "7d" | "30d" | "90d" | "all";
+export type TimeRange = "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all";
 
 export interface OverviewStats {
 	overall: AggregatedStats;
 	byAgentType: AgentTypeStats[];
+	bySideChannel: SideChannelStats[];
 	timeSeries: TimeSeriesPoint[];
 }
 

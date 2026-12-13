@@ -20,6 +20,7 @@ import {
 	createSecurityScanId,
 	encodeSecurityProjectKey,
 	parseSecurityScanBundle,
+	repositoryRelativePath,
 } from "../contracts";
 
 interface CodexManifest {
@@ -109,13 +110,8 @@ function stringArray(value: unknown): string[] {
 }
 
 function importedLocationPath(value: string): string {
-	const normalized = value.replaceAll("\\", "/").replace(/^\.\//, "");
-	if (
-		!normalized ||
-		normalized.startsWith("/") ||
-		/^[a-zA-Z]:\//.test(normalized) ||
-		normalized.split("/").includes("..")
-	) {
+	const normalized = repositoryRelativePath(value);
+	if (normalized === undefined) {
 		throw new Error(`Codex Security bundle locations must be repository-relative: ${value}`);
 	}
 	return normalized;
@@ -360,7 +356,7 @@ export async function importCodexSecurityBundle(
 	if (typeof target.baseRevision === "string") canonicalTarget.baseRevision = target.baseRevision;
 	if (typeof target.headRevision === "string") canonicalTarget.headRevision = target.headRevision;
 	const scan: SecurityScan = {
-		documentType: "op-security.scan",
+		documentType: "omp-security.scan",
 		schemaVersion: "1.0",
 		id: scanId,
 		projectKey: encodeSecurityProjectKey(canonicalRoot),

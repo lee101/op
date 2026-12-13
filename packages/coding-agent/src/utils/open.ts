@@ -1,16 +1,23 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
-import { $which, logger } from "@openpaths/utils";
+import { $which, isWsl, logger } from "@oh-my-pi/pi-utils";
+import { redactUrlForLog } from "./redact-url";
 
 const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+/** Like {@link URL_SCHEME_PATTERN}, but a one-letter "scheme" is a Windows drive (`C:\…`), not a URL. */
+const LOGGED_URL_PATTERN = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
+
+/**
+ * Redact any scheme URL (`https:`, `mailto:`, …). A local filename may contain a
+ * literal `#`, so paths stay verbatim.
+ */
+function logTarget(target: string): string {
+	return LOGGED_URL_PATTERN.test(target) ? redactUrlForLog(target, "omit") : target;
+}
 
 function getExistingWslLocalPath(urlOrPath: string): string | undefined {
-	if (
-		process.platform !== "linux" ||
-		!(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP) ||
-		!$which("wslview")
-	) {
+	if (!isWsl() || !$which("wslview")) {
 		return undefined;
 	}
 
@@ -103,21 +110,22 @@ export function openPath(urlOrPath: string): void {
 		// still letting the caller advertise a copy-URL fallback.
 		logger.warn("Failed to open external URL/path", {
 			command: cmd[0],
-			target: urlOrPath,
-			error: error instanceof Error ? error.message : String(error),
+			target: logTarget(urlOrPath),
+			// Spawn errors can echo argv, including an encoded URL on Windows.
+			code: error instanceof Error && "code" in error ? error.code : undefined,
 		});
 		return;
 	}
 	// Detect delayed failures (exec succeeded but the opener exited non-zero)
 	// without blocking the caller. Recording them makes silent misconfigurations
 	// (e.g. `xdg-open` present but no MIME handler for `https`) diagnosable from
-	// `~/.op/logs/op.*.log`.
+	// `~/.omp/logs/omp.*.log`.
 	child.exited.then(
 		exitCode => {
 			if (typeof exitCode === "number" && exitCode !== 0) {
 				logger.warn("External opener exited with non-zero status", {
 					command: cmd[0],
-					target: urlOrPath,
+					target: logTarget(urlOrPath),
 					exitCode,
 				});
 			}

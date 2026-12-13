@@ -1,18 +1,21 @@
 import { describe, expect, it } from "bun:test";
-import type { Api } from "@openpaths/ai/types";
+import type { Api } from "@oh-my-pi/pi-ai/types";
 import {
 	coerceServiceTierByFamily,
-	getPriorityPremiumRequests,
+	getPremiumServiceTierRequests,
 	realizesPriorityServiceTier,
 	resolveModelServiceTier,
 	serviceTierFamily,
+	serviceTierOffersByAccount,
 	shouldSendServiceTier,
-} from "@openpaths/ai/types";
+} from "@oh-my-pi/pi-ai/types";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 
-const m = (provider: string, api: Api, id: string): { provider: string; api: Api; id: string } => ({
+const m = (provider: string, api: Api, id: string) => ({
 	provider,
 	api,
 	id,
+	identity: classifyModel(provider, id),
 });
 
 const openai = m("openai", "openai-responses", "gpt-5");
@@ -28,158 +31,151 @@ const orGoogle = m("openrouter", "openai-completions", "google/gemini-3-flash");
 const orAnthropic = m("openrouter", "openai-completions", "anthropic/claude-opus-4-6");
 const customOpenAI = m("custom-relay", "openai-completions", "gpt-5.5");
 const customCodex = m("custom-relay", "openai-codex-responses", "gpt-5.5");
-const customOpenAIAliases = [
-	m("custom-relay", "openai-responses", "gpt-4o"),
-	m("custom-relay", "openai-responses", "o3"),
-	m("custom-relay", "openai-responses", "o4-mini"),
-	m("custom-relay", "openai-responses", "codex-mini-latest"),
-];
+const customOpenAIAliases = ["gpt-4o", "o3", "o4-mini", "codex-mini-latest"].map(id =>
+	m("custom-relay", "openai-responses", id),
+);
+const unlisted = { ...codex, serviceTiers: ["ultrafast"] };
+const unreported = { ...codex, serviceTiers: [] };
+const offered = { ...codex, serviceTiers: ["priority", "ultrafast"] };
 
-describe("serviceTierFamily", () => {
-	it("classifies first-party providers by provider/api", () => {
-		expect(serviceTierFamily(openai)).toBe("openai");
-		expect(serviceTierFamily(codex)).toBe("openai");
-		expect(serviceTierFamily(anthropic)).toBe("anthropic");
-		expect(serviceTierFamily(vertexClaude)).toBe("anthropic"); // Claude on Vertex is the anthropic family
-		expect(serviceTierFamily(gemini)).toBe("google");
-		expect(serviceTierFamily(vertexGemini)).toBe("google");
-		expect(serviceTierFamily(fireworks)).toBeUndefined();
-		expect(serviceTierFamily(fireworksOpenAI)).toBeUndefined();
-	});
-
-	it("classifies OpenAI-compatible custom providers by api", () => {
-		expect(serviceTierFamily(customOpenAI)).toBe("openai");
-		expect(serviceTierFamily(customCodex)).toBe("openai");
-		for (const model of customOpenAIAliases) {
-			expect(serviceTierFamily(model)).toBe("openai");
-		}
-	});
-
-	it("classifies OpenRouter models by id namespace", () => {
-		expect(serviceTierFamily(orOpenAI)).toBe("openai");
-		expect(serviceTierFamily(orGoogle)).toBe("google");
-		expect(serviceTierFamily(orAnthropic)).toBe("anthropic");
-		expect(serviceTierFamily(m("openrouter", "openai-completions", "z-ai/glm-4.7"))).toBeUndefined();
-	});
+it.each([
+	["openai", [openai, codex, customOpenAI, customCodex, orOpenAI, ...customOpenAIAliases]],
+	["anthropic", [anthropic, vertexClaude, orAnthropic]],
+	["google", [gemini, vertexGemini, orGoogle]],
+	[undefined, [fireworks, fireworksOpenAI, m("openrouter", "openai-completions", "z-ai/glm-4.7")]],
+] as const)("classifies service tier family %s", (family, models) => {
+	for (const model of models) expect(serviceTierFamily(model)).toBe(family);
 });
 
-describe("resolveModelServiceTier", () => {
-	it("reduces a per-family map to the model's family entry", () => {
-		const tiers = { openai: "priority", anthropic: "priority", google: "flex" } as const;
-		expect(resolveModelServiceTier(tiers, openai)).toBe("priority");
-		expect(resolveModelServiceTier(tiers, gemini)).toBe("flex");
-		expect(resolveModelServiceTier(tiers, orAnthropic)).toBe("priority");
-		expect(resolveModelServiceTier(tiers, customCodex)).toBe("priority");
-		expect(resolveModelServiceTier(tiers, fireworks)).toBeUndefined(); // no family
-		expect(resolveModelServiceTier(tiers, fireworksOpenAI)).toBeUndefined(); // dedicated provider tier
-		expect(resolveModelServiceTier(undefined, openai)).toBeUndefined();
-		expect(resolveModelServiceTier({ google: "priority" }, openai)).toBeUndefined();
-	});
-});
+describe("serviceTierOffersByAccount", () => {
+	it("judges each account by its own advertised tiers, not the model's union", () => {
+		const model = {
+			...codex,
+			serviceTiers: ["priority", "ultrafast"],
+			accountAccess: {
+				"acct-pro": { serviceTiers: ["priority", "ultrafast"] },
+				"acct-plus": { serviceTiers: ["priority"] },
+				// No list reported: keeps `/fast`, never Ultrafast.
+				"acct-silent": {},
+			},
+		};
 
-describe("shouldSendServiceTier", () => {
-	it("sends every explicit tier on the OpenAI family, omits auto, supported tiers elsewhere", () => {
-		for (const p of ["openai", "openai-codex"] as const) {
-			expect(shouldSendServiceTier("flex", p)).toBe(true);
-			expect(shouldSendServiceTier("scale", p)).toBe(true);
-			expect(shouldSendServiceTier("priority", p)).toBe(true);
-			expect(shouldSendServiceTier("default", p)).toBe(true);
-			// `auto` is OpenAI's implicit default and the Codex endpoint rejects it — never sent.
-			expect(shouldSendServiceTier("auto", p)).toBe(false);
-		}
-		expect(shouldSendServiceTier("auto", codex)).toBe(false);
-		expect(shouldSendServiceTier("auto", customOpenAI)).toBe(false);
-		expect(shouldSendServiceTier("flex", "openrouter")).toBe(true);
-		expect(shouldSendServiceTier("default", "openrouter")).toBe(false);
-		expect(shouldSendServiceTier("priority", customCodex)).toBe(true);
-		expect(shouldSendServiceTier("scale", customOpenAI)).toBe(true);
-		expect(shouldSendServiceTier("default", customOpenAI)).toBe(true);
-		for (const model of customOpenAIAliases) {
-			expect(shouldSendServiceTier("priority", model)).toBe(true);
-		}
-	});
-
-	it("sends flex/priority on direct Google, priority-only on Vertex (no scale)", () => {
-		expect(shouldSendServiceTier("flex", "google")).toBe(true);
-		expect(shouldSendServiceTier("priority", "google")).toBe(true);
-		expect(shouldSendServiceTier("scale", "google")).toBe(false);
-		expect(shouldSendServiceTier("priority", "google-vertex")).toBe(true);
-		expect(shouldSendServiceTier("flex", "google-vertex")).toBe(false); // Vertex flex has no wire control
-	});
-
-	it("sends only priority on Fireworks, nothing on Anthropic", () => {
-		expect(shouldSendServiceTier("priority", "fireworks")).toBe(true);
-		expect(shouldSendServiceTier("flex", "fireworks")).toBe(false);
-		expect(shouldSendServiceTier("priority", "anthropic")).toBe(false);
-	});
-
-	it("returns false for unset tiers", () => {
-		expect(shouldSendServiceTier(undefined, "openai")).toBe(false);
-		expect(shouldSendServiceTier(null, "openai")).toBe(false);
-	});
-});
-
-describe("realizesPriorityServiceTier", () => {
-	it("realizes priority where the wire actually applies it", () => {
-		expect(realizesPriorityServiceTier("priority", openai)).toBe(true);
-		expect(realizesPriorityServiceTier("priority", anthropic)).toBe(true); // direct fast mode
-		expect(realizesPriorityServiceTier("priority", gemini)).toBe(true);
-		expect(realizesPriorityServiceTier("priority", vertexGemini)).toBe(true);
-		expect(realizesPriorityServiceTier("priority", fireworks)).toBe(true);
-		expect(realizesPriorityServiceTier("priority", orOpenAI)).toBe(true);
-		expect(realizesPriorityServiceTier("priority", orGoogle)).toBe(true);
-		expect(realizesPriorityServiceTier("priority", customCodex)).toBe(true);
-		for (const model of customOpenAIAliases) {
-			expect(realizesPriorityServiceTier("priority", model)).toBe(true);
-		}
-	});
-
-	it("does not realize priority where the wire drops it", () => {
-		expect(realizesPriorityServiceTier("priority", vertexClaude)).toBe(false); // no fast mode on Vertex
-		expect(realizesPriorityServiceTier("priority", orAnthropic)).toBe(false); // OpenRouter Anthropic
-		expect(realizesPriorityServiceTier("flex", openai)).toBe(false);
-		expect(realizesPriorityServiceTier(undefined, openai)).toBe(false);
-	});
-});
-
-describe("getPriorityPremiumRequests", () => {
-	it("counts one premium request per realized priority on billing providers", () => {
-		expect(getPriorityPremiumRequests("priority", openai)).toBe(1);
-		expect(getPriorityPremiumRequests("priority", codex)).toBe(1);
-		expect(getPriorityPremiumRequests("priority", anthropic)).toBe(1);
-		expect(getPriorityPremiumRequests("priority", gemini)).toBe(1);
-		expect(getPriorityPremiumRequests("priority", vertexGemini)).toBe(1);
-	});
-
-	it("does not bill OpenRouter, unrealized, or non-priority traffic", () => {
-		expect(getPriorityPremiumRequests("priority", orOpenAI)).toBe(0); // OpenRouter bills its own way
-		expect(getPriorityPremiumRequests("priority", vertexClaude)).toBe(0); // not realized
-		expect(getPriorityPremiumRequests("priority", fireworks)).toBe(0); // realized but not Copilot-premium
-		expect(getPriorityPremiumRequests("priority", fireworksOpenAI)).toBe(0); // dedicated provider tier
-		expect(getPriorityPremiumRequests("flex", openai)).toBe(0);
-		expect(getPriorityPremiumRequests(undefined, openai)).toBe(0);
-	});
-});
-
-describe("coerceServiceTierByFamily", () => {
-	it("migrates legacy scalar values to a per-family map", () => {
-		expect(coerceServiceTierByFamily("priority")).toEqual({
-			openai: "priority",
-			anthropic: "priority",
-			google: "priority",
+		expect(serviceTierOffersByAccount(model, "ultrafast")).toEqual({
+			"acct-pro": true,
+			"acct-plus": false,
+			"acct-silent": false,
 		});
-		expect(coerceServiceTierByFamily("openai-only")).toEqual({ openai: "priority" });
-		expect(coerceServiceTierByFamily("claude-only")).toEqual({ anthropic: "priority" });
-		expect(coerceServiceTierByFamily("flex")).toEqual({ openai: "flex" });
-		expect(coerceServiceTierByFamily("none")).toBeUndefined();
-		expect(coerceServiceTierByFamily(null)).toBeUndefined();
+		expect(serviceTierOffersByAccount(model, "priority")).toEqual({
+			"acct-pro": true,
+			"acct-plus": true,
+			"acct-silent": true,
+		});
 	});
 
-	it("passes a per-family map through, dropping invalid entries", () => {
-		expect(coerceServiceTierByFamily({ openai: "priority", google: "flex" })).toEqual({
-			openai: "priority",
-			google: "flex",
-		});
-		expect(coerceServiceTierByFamily({ openai: "bogus" })).toBeUndefined();
+	it("has no verdict when discovery recorded no per-account tier list", () => {
+		expect(serviceTierOffersByAccount({ ...codex, accountAccess: { a: {}, b: {} } }, "ultrafast")).toBeUndefined();
+		expect(serviceTierOffersByAccount(codex, "ultrafast")).toBeUndefined();
 	});
+});
+
+it("chooses the configured tier by family and never invents one", () => {
+	const tiers = { openai: "priority", anthropic: "priority", google: "flex" } as const;
+	for (const [model, expected] of [
+		[customCodex, "priority"],
+		[gemini, "flex"],
+		[orAnthropic, "priority"],
+		[fireworksOpenAI, undefined],
+	] as const) {
+		expect(resolveModelServiceTier(tiers, model)).toBe(expected);
+	}
+	expect(resolveModelServiceTier(undefined, openai)).toBeUndefined();
+	expect(resolveModelServiceTier({ google: "priority" }, openai)).toBeUndefined();
+});
+
+it("degrades an Ultrafast selection to Fast only where the model realizes Fast", () => {
+	const ultrafast = { openai: "ultrafast" } as const;
+	// First-party OpenAI takes it, and a model whose discovery lists it sends it.
+	expect(resolveModelServiceTier(ultrafast, openai)).toBe("ultrafast");
+	expect(resolveModelServiceTier(ultrafast, offered)).toBe("ultrafast");
+	// No Fast to fall back to: the selection stands and the wire gate drops it.
+	expect(resolveModelServiceTier(ultrafast, unlisted)).toBe("ultrafast");
+	expect(resolveModelServiceTier(ultrafast, unreported)).toBe("priority");
+	expect(resolveModelServiceTier(ultrafast, customCodex)).toBe("priority");
+	expect(resolveModelServiceTier(ultrafast, customOpenAIAliases[0])).toBe("priority");
+	expect(resolveModelServiceTier(ultrafast, anthropic)).toBeUndefined();
+});
+
+it.each([
+	["OpenAI", "openai", ["default", "flex", "priority", "scale", "ultrafast"], ["auto", undefined, null]],
+	["Codex", "openai-codex", ["default", "flex", "priority", "scale", "ultrafast"], ["auto"]],
+	["custom relay", customOpenAI, ["default", "priority", "scale"], ["auto", "ultrafast"]],
+	["custom Codex", customCodex, ["priority"], ["ultrafast"]],
+	["OpenRouter", "openrouter", ["flex"], ["default", "ultrafast"]],
+	["Google", "google", ["flex", "priority"], ["scale", "ultrafast"]],
+	["Vertex", "google-vertex", ["priority"], ["flex"]],
+	["Fireworks", { ...fireworksOpenAI, serviceTiers: ["ultrafast"] }, ["priority"], ["flex", "ultrafast"]],
+	["Anthropic", "anthropic", [], ["priority"]],
+	["Codex: discovery absent", codex, ["priority"], ["ultrafast", "auto"]],
+	["Codex: empty list", unreported, ["priority"], ["ultrafast"]],
+	["Codex: priority only", { ...codex, serviceTiers: ["priority"] }, ["priority"], ["ultrafast"]],
+	["Codex: ultrafast only", unlisted, ["ultrafast", "default", "flex"], ["priority", "scale"]],
+	["Codex: both advertised", offered, ["priority", "ultrafast"], []],
+	["relay: advertised", { ...customCodex, serviceTiers: ["ultrafast"] }, ["ultrafast"], []],
+] as const)("filters %s request tiers", (_, provider, accepted, rejected) => {
+	for (const tier of accepted) expect(shouldSendServiceTier(tier, provider)).toBe(true);
+	for (const tier of rejected) expect(shouldSendServiceTier(tier, provider)).toBe(false);
+});
+
+it.each([
+	[openai, true, 1],
+	[codex, true, 1],
+	[unreported, true, 1],
+	[unlisted, false, 0],
+	[anthropic, true, 1],
+	[vertexClaude, false, 0],
+	[gemini, true, 1],
+	[vertexGemini, true, 1],
+	[fireworks, true, 0],
+	[fireworksOpenAI, true, 0],
+	[orOpenAI, true, 0],
+	[orGoogle, true, 0],
+	[orAnthropic, false, 0],
+	[customCodex, true, 0],
+] as const)("separates priority realization from billing for $provider/$id", (model, realized, billed) => {
+	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
+	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
+});
+
+it.each([
+	["ultrafast", openai, 1, 1],
+	["ultrafast", codex, 0, 1],
+	["ultrafast", offered, 1, 1],
+	["ultrafast", customOpenAI, 0, 0],
+	["ultrafast", orOpenAI, 0, 0],
+	["ultrafast", gemini, 0, 0],
+	["priority", unlisted, 0, 1],
+	["priority", orOpenAI, 0, 0],
+	["default", openai, 0, 0],
+	["flex", openai, 0, 0],
+	[undefined, openai, 0, 0],
+] as const)("counts requested vs recorded %s premium traffic for $provider", (tier, model, requested, served) => {
+	expect(getPremiumServiceTierRequests(tier, model)).toBe(requested);
+	expect(getPremiumServiceTierRequests(tier, model, { served: true })).toBe(served);
+	if (tier !== "priority") expect(realizesPriorityServiceTier(tier, model)).toBe(false);
+});
+
+it.each([
+	["priority", { openai: "priority", anthropic: "priority", google: "priority" }],
+	["openai-only", { openai: "priority" }],
+	["claude-only", { anthropic: "priority" }],
+	["flex", { openai: "flex" }],
+	["none", undefined],
+	[null, undefined],
+	[
+		{ openai: "priority", anthropic: "bogus", google: "flex" },
+		{ openai: "priority", google: "flex" },
+	],
+	[{ openai: "bogus" }, undefined],
+] as const)("coerces service-tier preferences %j", (value, expected) => {
+	expect(coerceServiceTierByFamily(value)).toEqual(expected);
 });

@@ -1,10 +1,59 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { hasFsCode, isEnoent, logger, peekFileEnds, Snowflake, toError } from "@openpaths/utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
+import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
+import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+export {
+	isSessionLeaseHeld,
+	probeSessionLeases,
+	tryAcquireSessionLease,
+	type SessionLeaseReport,
+} from "./lease-client";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { purgeDeletedSessionRows } from "./session-db-purge";
 
+/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
+const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+
+/**
+ * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
+ * target's basename. A live publish renames it away within milliseconds;
+ * `omp gc` reclaims one a killed writer left behind.
+ */
+export const SESSION_STAGING_RE = /^\.(.+)\.[0-9a-f]{16}\.tmp$/;
+
+/** Fresh staging path beside `target`, matching {@link SESSION_STAGING_RE}. */
+export function sessionStagingPath(target: string): string {
+	return path.join(path.dirname(target), `.${path.basename(target)}.${Snowflake.next()}.tmp`);
+}
+
+/**
+ * The file a rewrite must land in: the referent when `fpath` is a symlink.
+ *
+ * A rewrite stages a body beside the path and renames it over it, which
+ * replaces a symlink rather than the transcript it points at. A transcript
+ * staged into `--session-dir` as a symlink would then stop being one: the
+ * staged file would keep every turn before the rewrite while a new regular
+ * file beside it took the rest, and losing the staging directory would lose
+ * them (#15878). Appends need none of this — they write through an open
+ * descriptor, which follows the link.
+ */
+export function sessionPublishTarget(fpath: string): string {
+	try {
+		if (fs.lstatSync(fpath).isSymbolicLink()) return fs.realpathSync(fpath);
+	} catch {
+		// Not there, or not readable: the publish's own checks report that.
+	}
+	return fpath;
+}
 
 export interface SessionStorageStat {
 	size: number;
@@ -43,22 +92,114 @@ export interface SessionStorageWriter {
 	getError(): Error | undefined;
 }
 
+/** Optimistic precondition for replacing a session file. */
+export interface SessionStorageWriteOptions {
+	/** Current UTF-8 byte length, or `null` when the target must not exist. */
+	expectedSize?: number | null;
+}
+
 /**
- * Optional guard applied by {@link SessionStorage.writeTextAtomic}. The
- * backend MUST call `commitGuard()` synchronously immediately before it makes
- * the staged content visible at `path`. If it returns `false`, the staged
- * write is discarded and the target is left untouched. Backends MUST NOT
- * yield between calling the guard and publishing the write, so a concurrent
- * synchronous rewrite that took over cannot be overwritten by a stale body.
+ * The session changed after a writer loaded it, so replacing it would discard
+ * another writer's durable entries.
  */
-export interface WriteTextAtomicOptions {
+export class SessionWriteConflictError extends Error {
+	readonly path: string;
+	readonly expectedSize: number | null;
+	readonly actualSize: number | null;
+
+	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
+		const actual = actualSize === null ? "missing" : `${actualSize} bytes`;
+		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
+		this.name = "SessionWriteConflictError";
+		this.path = path;
+		this.expectedSize = expectedSize;
+		this.actualSize = actualSize;
+	}
+}
+
+/**
+ * The session path names no file while a writer still holds it open, in the
+ * same directory the writer opened in: something deleted just the journal. An
+ * append would land in the unlinked inode and vanish once the descriptor
+ * closes, so the caller republishes the whole journal instead.
+ */
+export class SessionFileMissingError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file was deleted while open: ${path}`);
+		this.name = "SessionFileMissingError";
+		this.path = path;
+	}
+}
+
+/**
+ * The file publish lock is held by another live writer, so freshness cannot
+ * be established. Fail-closed: the staged rewrite is discarded without
+ * publishing.
+ */
+export class SessionLockError extends Error {
+	readonly path: string;
+
+	constructor(path: string, detail: string) {
+		super(
+			`Session publish lock unavailable for ${path}: ${detail}. ` +
+				`The staged rewrite was discarded without publishing.`,
+		);
+		this.name = "SessionLockError";
+		this.path = path;
+	}
+}
+
+/**
+ * Optional guards applied by {@link SessionStorage.writeTextAtomic}. The
+ * backend MUST check `expectedSize` and call `commitGuard()` synchronously
+ * immediately before it makes the staged content visible at `path`. Failed
+ * preconditions leave the target untouched. Backends MUST NOT yield between
+ * the checks and publishing the write.
+ */
+export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
 export interface SessionStorage {
+	/**
+	 * `true` when synchronous writes ({@link writeTextSync} and a writer's
+	 * {@link SessionStorageWriter.appendSync}) have reached the backing store by
+	 * the time they return. File and memory backends apply them in-body and
+	 * leave this unset. Indexed backends only update the local index and queue
+	 * the remote publish, so a caller that tracks a durable byte size (such as
+	 * `SessionManager`) must wait for {@link drain} to confirm before it
+	 * advances that size.
+	 */
+	readonly defersSyncPublish?: boolean;
+	/**
+	 * Resolve once every write this storage queued for `path` has been confirmed
+	 * by, or rejected by, the backing store. In-body backends never queue, so
+	 * they omit this; {@link defersSyncPublish} marks the backends that provide
+	 * it.
+	 */
+	confirmWrites?(path: string): Promise<void>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
-	writeTextSync(path: string, content: string): void;
+	/**
+	 * Whether the backing store has confirmed `path` exists. {@link existsSync}
+	 * on a deferring backend also reports queued, unconfirmed writes; a check
+	 * that must not outlive an aborted publish (an exit-time resume hint) uses
+	 * this instead. In-body backends omit it: their {@link existsSync} already
+	 * reports confirmed state. A {@link defersSyncPublish} backend that omits
+	 * it is treated as never confirmed.
+	 */
+	existsConfirmedSync?(path: string): boolean;
+	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void;
+	/**
+	 * Streaming {@link writeTextSync}: publishes the concatenation of `lines`
+	 * with the same staging, size check, and conflict semantics without
+	 * materializing it as one string. Optional; callers on backends without
+	 * it join the lines and call {@link writeTextSync}.
+	 */
+	writeLinesSync?(path: string, lines: readonly string[], options?: SessionStorageWriteOptions): void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -72,14 +213,78 @@ export interface SessionStorage {
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
+	/**
+	 * Synchronous {@link readText}. Optional: `SessionManager` reads the file
+	 * back to keep another writer's entries when a synchronous rewrite meets
+	 * them, and reports the conflict instead on backends without it.
+	 */
+	readTextSync?(path: string): string;
 	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/**
+	 * Feed each line of the file to `visit`, in order, until it returns true or
+	 * the file ends. Lets callers find records that fall between the bounded
+	 * {@link readTextSlices} windows. Optional: backends without cheap full scans
+	 * omit it and callers keep the window evidence.
+	 */
+	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
+	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
+	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	/**
+	 * Delete a session transcript and its artifacts, then purge the session's
+	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
+	 * `recapJournalPath` when the session journals its recaps there.
+	 */
+	deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void>;
+	/**
+	 * Serialize a synchronous mutation with the backend's writers. File storage
+	 * coordinates across processes when a daemon is running, otherwise only locally.
+	 */
+	withSessionFileLockSync?<T>(sessionPath: string, operation: () => T): T;
+	/**
+	 * Claim this process's ownership of the session `sessionId` it writes to
+	 * `sessionPath`, until the returned release callback runs. Returns `null`
+	 * while another live process holds the claim, or when `sessionPath` now
+	 * holds a different session (another session was moved onto it), so the
+	 * caller's appends would land in that session's journal; `SessionManager`
+	 * then moves its session to a sibling instead of writing that file.
+	 * File storage registers managed writers for move notifications and refuses
+	 * on broker errors. Without a daemon the claim protects only this realm;
+	 * live drafts and descriptors enroll when a daemon later appears.
+	 */
+	claimSession?(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
+	): (() => void) | null;
+	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
+	updateSessionOwner?(
+		sessionId: string,
+		sessionPath: string,
+		options: { draftCwd: string; draftDirectories: readonly string[] },
+	): void;
+	/**
+	 * Whether another live process holds the claim (see `claimSession`) on the
+	 * session journaled at `sessionPath`, observed without taking it, so the
+	 * probe never makes the owner's own claim fail. `SessionManager.continueRecent`
+	 * starts a new session instead of resuming one a running process writes.
+	 * Optional for the same reason as `claimSession`.
+	 */
+	isSessionOwnedElsewhere?(sessionPath: string): boolean;
+	/**
+	 * Atomically delete a session and its artifacts only when `shouldDelete`
+	 * accepts the current session content. Optional because backends without a
+	 * cross-process conditional-delete primitive must skip opportunistic GC.
+	 */
+	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
+	openWriter(path: string, options?: SessionWriterOptions): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
@@ -91,22 +296,85 @@ export interface SessionStorage {
 	drain(): Promise<void>;
 }
 
-// FinalizationRegistry to clean up leaked file descriptors
-const writerRegistry = new FinalizationRegistry<number>(fd => {
+interface SessionWriterOptions {
+	flags?: "a" | "w";
+	onError?: (err: Error) => void;
+	/** SessionManager closes its descriptor before acknowledging a move freeze. */
+	managed?: boolean;
+}
+
+const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
 	try {
 		fs.closeSync(fd);
 	} catch {
 		// Ignore - fd may already be closed or invalid
 	}
+	try {
+		lease?.release();
+	} catch (error) {
+		logger.warn("Could not release an abandoned session writer", { error: toError(error).message });
+	}
 });
+
+/**
+ * Identity of the file `filePath` currently names, read through a descriptor.
+ * Handle and by-name stat can disagree for the same file (Windows FSLogix
+ * profile disks report different dev/ino), so identity checks compare
+ * descriptor to descriptor. Returns undefined when the path is missing.
+ */
+function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(filePath, "r");
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+	try {
+		return fs.fstatSync(fd, { bigint: true });
+	} finally {
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// Read-only descriptor; nothing to roll back.
+		}
+	}
+}
 
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
+	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
+	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * By-name identity the session path reported when a descriptor-verified check
+	 * last found it naming `#fd`; reset whenever `#fd` changes.
+	 */
+	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * By-name identity of the session's directory when the writer opened, to tell
+	 * a deleted journal from a removed tree. Birth time guards against a
+	 * recreated directory reusing the inode number.
+	 */
+	#dirIdentity: { ino: bigint; dev: bigint; birthtimeNs: bigint };
+	#fpath: string;
+	readonly #lease: LeaseHandle | undefined;
+	readonly #publishPath: string;
+	readonly #profile: string;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 
-	constructor(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
+	constructor(
+		fpath: string,
+		publishPath: string,
+		profile: string,
+		options?: SessionWriterOptions,
+		lease?: LeaseHandle,
+	) {
+		this.#fpath = fpath;
+		this.#publishPath = publishPath;
+		this.#profile = profile;
+		this.#lease = lease;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
@@ -114,10 +382,98 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
+		const dirStat = fs.statSync(dir, { bigint: true });
+		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
 		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(fpath, flags === "w" ? "w" : "a");
+		this.#fd = fs.openSync(
+			fpath,
+			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
+		);
 		// Register for cleanup if abandoned without close()
-		writerRegistry.register(this, this.#fd, this);
+		writerRegistry.register(this, { fd: this.#fd, lease }, this);
+	}
+
+	#heldFile(): { ino: bigint; dev: bigint } {
+		if (!this.#heldIdentity) {
+			const held = fs.fstatSync(this.#fd, { bigint: true });
+			this.#heldIdentity = { ino: held.ino, dev: held.dev };
+		}
+		return this.#heldIdentity;
+	}
+
+	/**
+	 * Whether the session path still names `#fd`: `undefined` when the path is
+	 * missing. By-name and handle identity disagree on Windows FSLogix disks, so
+	 * the first check per descriptor compares through a descriptor and records
+	 * the path's by-name identity; later checks compare by name to that record,
+	 * since re-opening a just-written file costs milliseconds on Windows
+	 * (on-access scanning). The by-name read precedes the descriptor check, so a
+	 * replacement between the two is never recorded as ours.
+	 */
+	#pathNamesHeld(): boolean | undefined {
+		let named: fs.BigIntStats;
+		try {
+			named = fs.statSync(this.#fpath, { bigint: true });
+		} catch (err) {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		}
+		const recorded = this.#pathIdentity;
+		if (recorded) return named.ino === recorded.ino && named.dev === recorded.dev;
+		const live = statPathByHandle(this.#fpath);
+		if (!live) return undefined;
+		const held = this.#heldFile();
+		if (live.ino !== held.ino || live.dev !== held.dev) return false;
+		this.#pathIdentity = { ino: named.ino, dev: named.dev };
+		return true;
+	}
+
+	/**
+	 * A publish that renamed a fresh file over the session path leaves this
+	 * writer's descriptor on the orphaned previous inode, where the append would
+	 * be silently lost. Under the publish lock no cooperating replacement can
+	 * interleave, so re-open the live path when its identity changed.
+	 *
+	 * A missing path in the same directory lost just the journal: throws
+	 * {@link SessionFileMissingError} so the caller republishes it. A directory
+	 * that is gone or was recreated by another process was
+	 * removed with the session: a session delete takes its artifacts directory,
+	 * subagent journals included, and that stays removed.
+	 *
+	 * Returns the size of the descriptor the next write appends to (the append
+	 * rollback point).
+	 */
+	#reopenIfReplaced(): number {
+		const namesHeld = this.#pathNamesHeld();
+		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
+		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
+		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		writerRegistry.unregister(this);
+		try {
+			fs.closeSync(this.#fd);
+		} catch {
+			// Replacing the descriptor abandoned the old one; nothing else to do.
+		}
+		this.#fd = nextFd;
+		this.#heldIdentity = undefined;
+		this.#pathIdentity = undefined;
+		writerRegistry.register(this, { fd: nextFd, lease: this.#lease }, this);
+		const next = fs.fstatSync(nextFd, { bigint: true });
+		this.#heldIdentity = { ino: next.ino, dev: next.dev };
+		return Number(next.size);
+	}
+
+	/** Whether the session's directory is still the one this writer opened in. */
+	#directoryKept(): boolean {
+		let dir: fs.BigIntStats;
+		try {
+			dir = fs.statSync(path.dirname(this.#fpath), { bigint: true });
+		} catch (err) {
+			if (isEnoent(err)) return false;
+			throw err;
+		}
+		const kept = this.#dirIdentity;
+		return dir.ino === kept.ino && dir.dev === kept.dev && dir.birthtimeNs === kept.birthtimeNs;
 	}
 
 	#recordError(err: unknown): Error {
@@ -127,8 +483,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	#writeNow(line: string): void {
-		const originalSize = fs.fstatSync(this.#fd).size;
+	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
+	#writeNow(line: string, originalSize: number): void {
 		const buf = Buffer.from(line, "utf-8");
 		let offset = 0;
 		try {
@@ -143,10 +499,28 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			try {
 				fs.ftruncateSync(this.#fd, originalSize);
 			} catch (rollbackError) {
-				throw new AggregateError(
-					[toError(writeError), toError(rollbackError)],
-					"Session append failed and its partial bytes could not be rolled back",
-				);
+				// Windows refuses ftruncate on an O_APPEND handle. Reopen without
+				// O_APPEND and verify its identity before rolling back: the path may
+				// now name a different session file after an external replacement.
+				try {
+					const rollbackFd = fs.openSync(this.#fpath, "r+");
+					try {
+						const original = fs.fstatSync(this.#fd);
+						const current = fs.fstatSync(rollbackFd);
+						if (original.dev !== current.dev || original.ino !== current.ino) {
+							throw new Error("Session file was replaced before append rollback");
+						}
+						fs.ftruncateSync(rollbackFd, originalSize);
+					} finally {
+						fs.closeSync(rollbackFd);
+					}
+				} catch (pathRollbackError) {
+					// Keep the write failure visible in the message.
+					throw new AggregateError(
+						[toError(writeError), toError(rollbackError), toError(pathRollbackError)],
+						`Session append failed and its partial bytes could not be rolled back: ${toError(writeError).message}`,
+					);
+				}
 			}
 			throw writeError;
 		}
@@ -159,9 +533,20 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// Microtask batching used to leave completed transcript lines only in
 		// memory until the next event-loop turn; process crash then lost every
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
+		// The publish lock serializes the append against a concurrent rewrite's
+		// check-then-rename, which would otherwise erase the appended turn.
 		try {
-			this.#writeNow(line);
+			if (this.#lease) {
+				// The managed writer holds the publish lease with its descriptor: no
+				// per-line IPC, open or release. A lost daemon connection fails closed.
+				this.#lease.assertHeld();
+				this.#writeNow(line, this.#reopenIfReplaced());
+			} else {
+				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
+			}
 		} catch (err) {
+			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
+			if (err instanceof SessionFileMissingError) throw err;
 			throw this.#recordError(err);
 		}
 	}
@@ -192,6 +577,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		} catch {
 			// Ignore close errors
 		}
+		this.#lease?.release();
 		if (this.#error) throw this.#error;
 	}
 
@@ -200,7 +586,103 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 }
 
+/** All cooperating publishers of a file, including its managed append descriptor, use this key. */
+function acquirePublishLease(profile: string, target: string, managed = false): LeaseHandle {
+	const lease = claimLease(profile, `publish:${target}`, { share: true, managed });
+	if (!lease) throw new SessionLockError(target, "another writer holds the publish lease");
+	return lease;
+}
+
+function withPublishLease<T>(profile: string, target: string, operation: () => T): T {
+	const lease = acquirePublishLease(profile, target);
+	try {
+		return operation();
+	} finally {
+		lease.release();
+	}
+}
+
+/** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
+const LINE_STREAM_CHUNK = 1 << 20;
+
+/**
+ * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
+ * Runs as the `session.rewrite` loop phase.
+ */
+function writeLinesToFileSync(target: string, lines: readonly string[]): void {
+	withLoopPhase("session.rewrite", () => {
+		const fd = fs.openSync(target, "w");
+		try {
+			let chunk = "";
+			for (const line of lines) {
+				chunk += line;
+				if (chunk.length < LINE_STREAM_CHUNK) continue;
+				fs.writeFileSync(fd, chunk);
+				chunk = "";
+			}
+			if (chunk.length > 0) fs.writeFileSync(fd, chunk);
+		} finally {
+			fs.closeSync(fd);
+		}
+	});
+}
+
+/**
+ * Async {@link writeLinesToFileSync} through a buffered Bun file sink.
+ * `target` must be a fresh path: a sink does not truncate an existing file.
+ * A file sink flushes synchronously once its buffer fills, so each run of
+ * writes between backpressure waits is a `session.rewrite` loop phase.
+ */
+async function writeLinesToFile(target: string, lines: readonly string[]): Promise<void> {
+	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
+	try {
+		let next = 0;
+		while (next < lines.length) {
+			let written: number | Promise<number> = 0;
+			pushLoopPhase("session.rewrite");
+			try {
+				while (next < lines.length && typeof written === "number") written = sink.write(lines[next++]);
+			} finally {
+				popLoopPhase();
+			}
+			// Backpressured writes can reject after end() has otherwise completed.
+			// Do not publish a partial transcript before every write is confirmed.
+			if (typeof written !== "number") await written;
+		}
+	} catch (err) {
+		try {
+			// Release the descriptor so the caller can discard the staging file.
+			await sink.end();
+		} catch {
+			// The write failure is the error worth reporting.
+		}
+		throw err;
+	}
+	await sink.end();
+}
+
 export class FileSessionStorage implements SessionStorage {
+	/** Maintenance of an explicit --agent-dir must use that profile's broker namespace. */
+	constructor(readonly profile?: string) {}
+
+	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
+		if (expectedSize === undefined) return;
+		let actualSize: number | null;
+		try {
+			actualSize = fs.statSync(fpath).size;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			actualSize = null;
+		}
+		if (actualSize !== expectedSize) {
+			throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
+		}
+	}
+
+	#withPublishLock<T>(fpath: string, operation: () => T): T {
+		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation);
+	}
+
 	ensureDirSync(dir: string): void {
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
@@ -211,50 +693,82 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.existsSync(path);
 	}
 
-	writeTextSync(fpath: string, content: string): void {
-		const dir = path.dirname(fpath);
+	writeTextSync(fpath: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.#publishSync(fpath, tempPath => fs.writeFileSync(tempPath, content), options);
+	}
+
+	/**
+	 * Streams `lines` into the staging file in bounded chunks. A subclass or
+	 * spy that intercepts {@link writeTextSync} still sees every full rewrite:
+	 * the lines are then joined and routed through it.
+	 */
+	writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
+		if (this.writeTextSync !== FileSessionStorage.prototype.writeTextSync) {
+			this.writeTextSync(fpath, lines.join(""), options);
+			return;
+		}
+		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
+	}
+
+	/** Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in. */
+	#publishSync(
+		fpath: string,
+		stage: (tempPath: string) => void,
+		options: SessionStorageWriteOptions | undefined,
+	): void {
+		// A symlinked transcript is rewritten through its referent: the rename
+		// below would otherwise replace the link and strand the transcript it
+		// points at.
+		const target = sessionPublishTarget(fpath);
+		const dir = path.dirname(target);
 		this.ensureDirSync(dir);
-		const tempPath = path.join(dir, `.${path.basename(fpath)}.${Snowflake.next()}.tmp`);
+		// Check freshness before staging: when the file already diverged, the
+		// locked re-check below can only fail, so a staged temp would be written
+		// only to be discarded. Session sizes reach hundreds of MB, so a
+		// contested publish must not pay a full-body write on every attempt.
+		this.#assertExpectedSize(target, options?.expectedSize);
+		const tempPath = sessionStagingPath(target);
 		try {
-			fs.writeFileSync(tempPath, content);
-			fs.renameSync(tempPath, fpath);
+			stage(tempPath);
 		} catch (err) {
-			try {
-				if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-			} catch (cleanupErr) {
-				if (!isEnoent(cleanupErr)) {
-					logger.warn("Failed to remove session rewrite temp file", {
-						sessionFile: fpath,
-						tempPath,
-						error: toError(cleanupErr).message,
-					});
+			this.#discardTemp(tempPath, target);
+			throw toError(err);
+		}
+		// The freshness check through the final rename runs under the
+		// cross-process publish lock: no cooperating writer can slip an
+		// append between the size check and the rename.
+		try {
+			this.#withPublishLock(target, () => {
+				this.#assertExpectedSize(target, options?.expectedSize);
+				try {
+					this.renameSync(tempPath, target);
+				} catch (err) {
+					if (!hasFsCode(err, "EPERM")) throw toError(err);
+					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
 				}
-			}
-			if (hasFsCode(err, "EPERM")) {
-				fs.writeFileSync(fpath, content);
-				return;
-			}
+			});
+		} catch (err) {
+			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
 	}
 
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				let offset = 0;
+				while (offset < buf.length) {
+					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+					if (written === 0) throw new Error("Short write");
+					offset += written;
 				}
-				offset += written;
+			} finally {
+				fs.closeSync(fd);
 			}
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
-		}
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -264,7 +778,12 @@ export class FileSessionStorage implements SessionStorage {
 
 	listFilesSync(dir: string, pattern: string): string[] {
 		try {
-			return Array.from(new Bun.Glob(pattern).scanSync(dir)).map(name => path.join(dir, name));
+			// Bun.Glob walks no symlink unless asked, and a transcript placed in
+			// a session directory as one — a launcher's, a supervisor's — is a
+			// transcript like any other (#15878)
+			return Array.from(new Bun.Glob(pattern).scanSync({ cwd: dir, followSymlinks: true })).map(name =>
+				path.join(dir, name),
+			);
 		} catch {
 			return [];
 		}
@@ -284,6 +803,10 @@ export class FileSessionStorage implements SessionStorage {
 		return Bun.file(path).text();
 	}
 
+	readTextSync(path: string): string {
+		return fs.readFileSync(path, "utf8");
+	}
+
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
@@ -291,18 +814,58 @@ export class FileSessionStorage implements SessionStorage {
 		]);
 	}
 
+	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
+		const fileHandle = await fsp.open(path, "r");
+		try {
+			for await (const line of fileHandle.readLines()) {
+				if (visit(line)) return;
+			}
+		} finally {
+			await fileHandle.close();
+		}
+	}
+
 	async writeText(path: string, content: string): Promise<void> {
 		await Bun.write(path, content, { createPath: true });
 	}
 
 	async writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		const dir = path.resolve(fpath, "..");
-		const tempPath = path.join(dir, `.${path.basename(fpath)}.${Snowflake.next()}.tmp`);
+		await this.#publishAtomic(fpath, tempPath => fs.promises.writeFile(tempPath, content), options);
+	}
+
+	/**
+	 * Streams `lines` into the staging file through a buffered file sink. A
+	 * subclass or spy that intercepts {@link writeTextAtomic} still sees every
+	 * full rewrite: the lines are then joined and routed through it.
+	 */
+	async writeLinesAtomic(fpath: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void> {
+		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
+			return this.writeTextAtomic(fpath, lines.join(""), options);
+		}
+		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
+	}
+
+	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
+	async #publishAtomic(
+		fpath: string,
+		stage: (tempPath: string) => Promise<void>,
+		options: WriteTextAtomicOptions | undefined,
+	): Promise<void> {
+		// As {@link #publishSync}: a symlinked transcript is rewritten through
+		// its referent, so the rename does not replace the link.
+		const target = sessionPublishTarget(fpath);
+		const dir = path.resolve(target, "..");
 		await fs.promises.mkdir(dir, { recursive: true });
+		// As {@link #publishSync}: check freshness before staging so a publish
+		// that is already doomed does not write a full-body temp only to
+		// discard it. A superseded rewrite skips staging for the same reason.
+		if (options?.commitGuard && !options.commitGuard()) return;
+		this.#assertExpectedSize(target, options?.expectedSize);
+		const tempPath = sessionStagingPath(target);
 		try {
-			await fs.promises.writeFile(tempPath, content);
+			await stage(tempPath);
 		} catch (err) {
-			this.#discardTemp(tempPath, fpath);
+			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
 		// Guard-check + rename MUST NOT be separated by an await. A concurrent
@@ -310,23 +873,26 @@ export class FileSessionStorage implements SessionStorage {
 		// publish a fresh body between the check and the rename, and this stale
 		// staged body would overwrite it. Sync rename closes that window.
 		if (options?.commitGuard && !options.commitGuard()) {
-			this.#discardTemp(tempPath, fpath);
+			this.#discardTemp(tempPath, target);
 			return;
 		}
 		try {
-			this.renameSync(tempPath, fpath);
-			return;
+			// The publish lock spans the freshness check through the rename (and
+			// its EPERM fallback): a cooperating appender or rewrite cannot
+			// interleave, and appenders re-open a replaced path before writing.
+			this.#withPublishLock(target, () => {
+				this.#assertExpectedSize(target, options?.expectedSize);
+				try {
+					this.renameSync(tempPath, target);
+					return;
+				} catch (err) {
+					if (!hasFsCode(err, "EPERM")) throw toError(err);
+					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+				}
+			});
 		} catch (err) {
-			if (!hasFsCode(err, "EPERM")) {
-				this.#discardTemp(tempPath, fpath);
-				throw toError(err);
-			}
-			try {
-				this.#replaceSessionFileAfterEpermSync(tempPath, fpath, err, options?.commitGuard);
-			} catch (fallbackErr) {
-				this.#discardTemp(tempPath, fpath);
-				throw fallbackErr;
-			}
+			this.#discardTemp(tempPath, target);
+			throw toError(err);
 		}
 	}
 
@@ -438,17 +1004,140 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
-		return new FileSessionStorageWriter(path, options);
+	openWriter(fpath: string, options?: SessionWriterOptions): SessionStorageWriter {
+		const target = path.resolve(sessionPublishTarget(fpath));
+		const profile = this.profile ?? getSessionsDir();
+		const lease = acquirePublishLease(profile, target, options?.managed);
+		try {
+			const writer = new FileSessionStorageWriter(
+				fpath,
+				target,
+				profile,
+				options,
+				options?.managed ? lease : undefined,
+			);
+			if (!options?.managed) lease.release();
+			return writer;
+		} catch (error) {
+			lease.release();
+			throw error;
+		}
+	}
+
+	/** Serialize close-time draft collection against the first durable append. */
+	withSessionFileLockSync<T>(sessionPath: string, operation: () => T): T {
+		return this.#withPublishLock(sessionPublishTarget(sessionPath), operation);
+	}
+
+	/**
+	 * Rename `replacement` over the session file `fpath` under the
+	 * cross-process publish lock that serializes appends and rewrites, when
+	 * `unchanged` still accepts the file there. Returns whether it renamed.
+	 * Throws {@link SessionLockError} while another writer holds the lock.
+	 */
+	replaceSessionFileSync(fpath: string, replacement: string, unchanged: () => boolean): boolean {
+		let replaced = false;
+		this.#withPublishLock(fpath, () => {
+			if (!unchanged()) return;
+			this.renameSync(replacement, fpath);
+			replaced = true;
+		});
+		return replaced;
+	}
+
+	/** Share one daemon ownership claim between managers of this session in this realm. */
+	claimSession(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
+	): (() => void) | null {
+		const onDisk = readSessionHeaderIdSync(sessionPath);
+		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
+			share: true,
+			managed: options?.managed,
+			session: {
+				id: sessionId,
+				file: path.resolve(sessionPath),
+				cwd: options?.draftCwd,
+				directories: options?.draftDirectories,
+			},
+		});
+		return lease?.release ?? null;
+	}
+
+	updateSessionOwner(
+		sessionId: string,
+		sessionPath: string,
+		options: { draftCwd: string; draftDirectories: readonly string[] },
+	): void {
+		updateSessionOwner(this.profile ?? getSessionsDir(), {
+			id: sessionId,
+			file: path.resolve(sessionPath),
+			cwd: options.draftCwd,
+			directories: options.draftDirectories,
+		});
+	}
+
+	/** A session claimed by this realm is not owned elsewhere. */
+	isSessionOwnedElsewhere(sessionPath: string): boolean {
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		const profile = this.profile ?? getSessionsDir();
+		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
+		const { held, unknown } = probeSessionLeases([sessionId], profile);
+		return held.length !== 0 || unknown.length !== 0;
+	}
+
+	/**
+	 * Conditionally delete under the same cross-process lock used by the first
+	 * durable append to a draft-only session.
+	 */
+	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
+		const deleted = this.withSessionFileLockSync(sessionPath, () => {
+			const content = fs.readFileSync(sessionPath, "utf-8");
+			if (!shouldDelete(content)) return false;
+
+			fs.unlinkSync(sessionPath);
+			const artifactsDir = sessionPath.slice(0, -6);
+			try {
+				fs.rmSync(artifactsDir, { recursive: true, force: true });
+			} catch (err) {
+				const error = toError(err);
+				throw new Error(
+					`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+					{ cause: error },
+				);
+			}
+			return true;
+		});
+		return Promise.resolve(deleted);
 	}
 
 	/**
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		// Delete the session file itself
-		await this.unlink(sessionPath);
+	async deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void> {
+		// Read the id while the transcript is still here. Rows are purged only
+		// once that transcript is gone, so a failed unlink does not drop
+		// history/stats for a session that is still on disk. A transcript that
+		// is already absent still purges (callers treat ENOENT as success) and
+		// then rethrows, so artifact cleanup does not run for a file this call
+		// did not remove.
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		let alreadyGone: unknown;
+		try {
+			await this.unlink(sessionPath);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			alreadyGone = err;
+		}
+		// Best-effort: a busy dashboard store never fails the delete itself.
+		purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
+		if (alreadyGone) throw alreadyGone;
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionPath.slice(0, -6);
@@ -466,7 +1155,29 @@ export class FileSessionStorage implements SessionStorage {
 				},
 			);
 		}
+
+		// Remove EPERM-rewrite leftovers (`<name>.jsonl.<snowflake>.bak`): the
+		// picker scan would otherwise resurrect the deleted session from the
+		// newest stale backup (#11499). Best-effort — a locked file warns
+		// instead of failing the delete the user asked for.
+		const base = path.basename(sessionPath);
+		for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
+			if (!path.basename(bak).startsWith(`${base}.`)) continue;
+			try {
+				await fsp.unlink(bak);
+			} catch (err) {
+				logger.warn("Failed to remove stale session backup during delete", {
+					path: bak,
+					error: toError(err).message,
+				});
+			}
+		}
 	}
+}
+
+/** Returns the backend only when it cannot be replaced with plain file storage. */
+export function customSessionStorage(storage: SessionStorage | undefined): SessionStorage | undefined {
+	return storage && Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ? storage : undefined;
 }
 
 function matchesPattern(name: string, pattern: string): boolean {
@@ -475,6 +1186,18 @@ function matchesPattern(name: string, pattern: string): boolean {
 		return name.endsWith(pattern.slice(1));
 	}
 	return name === pattern;
+}
+
+/**
+ * Name of `key` when it sits directly inside `resolvedDir` (a `path.resolve`d
+ * directory), else `undefined`. Key-indexed storages keep whatever spelling
+ * callers wrote, so both sides are resolved: on Windows `/sessions/x` and the
+ * `path.join`-built `\sessions\x\…` keys must list as the same directory.
+ */
+export function directChildKeyName(resolvedDir: string, key: string): string | undefined {
+	const name = path.basename(key);
+	if (!name || name.includes("/") || name.includes("\\")) return undefined;
+	return path.resolve(path.dirname(key)) === resolvedDir ? name : undefined;
 }
 
 class MemorySessionStorageWriter implements SessionStorageWriter {
@@ -662,6 +1385,11 @@ function sliceChunksTail(entry: MemoryFileEntry, maxBytes: number): string {
 	return chunkSuffix + joinChunkRange(entry.chunks, boundaryIndex + 1, entry.chunks.length);
 }
 
+/** A missing in-memory file, coded `ENOENT` like the file backend so callers' `isEnoent` checks agree. */
+function memoryFileNotFound(path: string): FsError {
+	return Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
+}
+
 export class MemorySessionStorage implements SessionStorage {
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
@@ -672,7 +1400,7 @@ export class MemorySessionStorage implements SessionStorage {
 
 	#requireEntry(path: string): MemoryFileEntry {
 		const entry = this.#files.get(path);
-		if (!entry) throw new Error(`File not found: ${path}`);
+		if (!entry) throw memoryFileNotFound(path);
 		return entry;
 	}
 
@@ -684,7 +1412,11 @@ export class MemorySessionStorage implements SessionStorage {
 		return this.#files.has(path);
 	}
 
-	writeTextSync(path: string, content: string): void {
+	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		const actualSize = this.#files.get(path)?.size ?? null;
+		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
+			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
+		}
 		this.#files.set(path, createMemoryFileEntry(content, Date.now()));
 	}
 
@@ -722,14 +1454,12 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	listFilesSync(dir: string, pattern: string): string[] {
-		const prefix = dir.endsWith("/") ? dir : `${dir}/`;
+		const resolvedDir = path.resolve(dir);
 		const files: string[] = [];
-		for (const path of this.#files.keys()) {
-			if (!path.startsWith(prefix)) continue;
-			const name = path.slice(prefix.length);
-			if (name.includes("/") || name.includes("\\")) continue;
-			if (!matchesPattern(name, pattern)) continue;
-			files.push(path);
+		for (const key of this.#files.keys()) {
+			const name = directChildKeyName(resolvedDir, key);
+			if (name === undefined || !matchesPattern(name, pattern)) continue;
+			files.push(key);
 		}
 		return files;
 	}
@@ -740,14 +1470,28 @@ export class MemorySessionStorage implements SessionStorage {
 
 	readText(path: string): Promise<string> {
 		const entry = this.#files.get(path);
-		if (!entry) return Promise.reject(new Error(`File not found: ${path}`));
+		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		return Promise.resolve(materializeMemoryEntry(entry));
+	}
+
+	readTextSync(path: string): string {
+		const entry = this.#files.get(path);
+		if (!entry) throw memoryFileNotFound(path);
+		return materializeMemoryEntry(entry);
 	}
 
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		const entry = this.#files.get(path);
-		if (!entry) return Promise.reject(new Error(`File not found: ${path}`));
+		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		return Promise.resolve([sliceChunksHead(entry, prefixBytes), sliceChunksTail(entry, suffixBytes)]);
+	}
+
+	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
+		const entry = this.#files.get(path);
+		if (!entry) throw memoryFileNotFound(path);
+		for (const line of materializeMemoryEntry(entry).split("\n")) {
+			if (visit(line)) return;
+		}
 	}
 
 	writeText(path: string, content: string): Promise<void> {
@@ -757,13 +1501,13 @@ export class MemorySessionStorage implements SessionStorage {
 
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		if (options?.commitGuard && !options.commitGuard()) return Promise.resolve();
-		this.writeTextSync(path, content);
+		this.writeTextSync(path, content, { expectedSize: options?.expectedSize });
 		return Promise.resolve();
 	}
 
 	rename(path: string, nextPath: string): Promise<void> {
 		const entry = this.#files.get(path);
-		if (!entry) return Promise.reject(new Error(`File not found: ${path}`));
+		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		this.#files.set(nextPath, entry);
 		this.#files.delete(path);
 		return Promise.resolve();
@@ -773,7 +1517,10 @@ export class MemorySessionStorage implements SessionStorage {
 		this.#files.delete(path);
 		return Promise.resolve();
 	}
-	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {
+	deleteSessionWithArtifacts(
+		_sessionPath: string,
+		_options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void> {
 		return Promise.resolve();
 	}
 

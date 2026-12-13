@@ -1,8 +1,13 @@
 import * as path from "node:path";
-import { postmortem } from "@openpaths/utils";
-import { theme } from "../modes/theme/theme";
-import { expandPath, normalizeLocalScheme } from "../tools/path-utils";
+import { activeTerminalDriver, activeTerminalStdinListeners } from "@oh-my-pi/pi-tui/driver/session";
+import type { ProcessTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
+import { postmortem } from "@oh-my-pi/pi-utils";
+import { extractUriScheme } from "../internal-urls/parse";
+import { InternalUrlRouter } from "../internal-urls/router";
+import { expandPath } from "../tools/path-utils";
 import type { HookUIContext } from "./hooks/types";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { extensionTheme } from "../ui/extensions/render-output";
 
 /**
  * Resolve a file path:
@@ -12,10 +17,9 @@ import type { HookUIContext } from "./hooks/types";
  */
 export function resolvePath(filePath: string, cwd: string): string {
 	const expanded = expandPath(filePath);
-	const expandedAndNormalized = normalizeLocalScheme(expanded);
-	if (expandedAndNormalized.startsWith("local://")) {
+	if (InternalUrlRouter.instance().canHandle(expanded)) {
 		throw new Error(
-			`Path "${filePath}" uses internal scheme "local://" and must be resolved through the proper protocol handler, not as a filesystem path.`,
+			`Path "${filePath}" uses internal scheme "${extractUriScheme(expanded)}://" and must be resolved through the proper protocol handler, not as a filesystem path.`,
 		);
 	}
 	if (path.isAbsolute(expanded)) {
@@ -39,7 +43,7 @@ export function createNoOpUIContext(): HookUIContext {
 		getEditorText: () => "",
 		editor: async () => undefined,
 		get theme() {
-			return theme;
+			return extensionTheme(currentTheme());
 		},
 	};
 }
@@ -58,7 +62,7 @@ export class ExtensionExitError extends Error {
 	) {
 		super(
 			`Module called ${alias}(${code === undefined ? "" : String(code)}) during guarded extension/hook loading; ` +
-				`OP extension/hook modules must not terminate the host process.`,
+				`OMP extension/hook modules must not terminate the host process.`,
 		);
 		this.name = "ExtensionExitError";
 		this.code = code;
@@ -85,17 +89,18 @@ let hostGuardOriginalReallyExit: typeof process.reallyExit | null = null;
 let hostGuardStdinListeners: Record<StdinGuardEvent, StdinGuardListener[]> | null = null;
 let hostGuardStdinWasPaused = false;
 let hostGuardStdinWasRaw = false;
+let hostGuardTerminalDriver: ProcessTerminalDriver | null = null;
 
 /**
  * Run `fn` with host-owned process state fenced off from third-party module
  * evaluation, restored in `finally`. Guards the dynamic-import and
  * factory-invocation sites that load extension / hook / tool / plugin modules
- * from user directories (including Claude Code's `~/.claude/tools`, which OP
+ * from user directories (including Claude Code's `~/.claude/tools`, which OMP
  * slurps wholesale). Two hazards are neutralized:
  *
  * - **Hard exit.** `process.exit(0)` / `process.reallyExit(0)` in a stranger's
  *   script (e.g. a CLI-shaped module with `main()` at the bottom) would kill
- *   OP during startup with no error surface, since `try/catch` cannot
+ *   OMP during startup with no error surface, since `try/catch` cannot
  *   intercept a synchronous exit. Both are patched to throw
  *   {@link ExtensionExitError} instead.
  * - **stdin hijack.** A module that attaches a stdin consumer at evaluation
@@ -104,6 +109,11 @@ let hostGuardStdinWasRaw = false;
  *   (#5618). Any `data`/`readable`/`end`/`close`/`error` listener the module
  *   adds is removed, and the stream's paused and raw-mode state is restored to
  *   the pre-load snapshot.
+ *   If the owning terminal driver stops or is replaced during the guard window,
+ *   full stdin restoration is skipped: a replaced driver preserves its own
+ *   stdin listeners while module-added listeners are still removed, and a
+ *   stopped driver only has newly added listeners removed (and stdin paused if
+ *   needed) without re-attaching stale listeners or touching raw mode.
  *
  * Nested and concurrent guard windows are safe: only the outermost guard
  * snapshots and restores host state.
@@ -139,6 +149,7 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 			snapshot[event] = stdin.rawListeners(event) as StdinGuardListener[];
 		}
 		hostGuardStdinListeners = snapshot;
+		hostGuardTerminalDriver = activeTerminalDriver();
 	}
 	hostGuardDepth++;
 	try {
@@ -154,7 +165,8 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 				process.reallyExit = hostGuardOriginalReallyExit;
 				hostGuardOriginalReallyExit = null;
 			}
-			if (hostGuardStdinListeners) {
+			const currentDriver = activeTerminalDriver();
+			if (hostGuardStdinListeners && currentDriver === hostGuardTerminalDriver) {
 				const stdin = process.stdin;
 				for (const event of HOST_GUARD_STDIN_EVENTS) {
 					const before = hostGuardStdinListeners[event];
@@ -185,8 +197,35 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 				} else if (!hostGuardStdinWasPaused && stdin.isPaused()) {
 					stdin.resume();
 				}
-				hostGuardStdinListeners = null;
+			} else if (hostGuardStdinListeners) {
+				const stdin = process.stdin;
+				const ownerListeners = currentDriver ? activeTerminalStdinListeners() : null;
+				if (currentDriver === null || ownerListeners) {
+					let removedAny = false;
+					for (const event of HOST_GUARD_STDIN_EVENTS) {
+						const before = [...hostGuardStdinListeners[event]];
+						const ownerListener = ownerListeners?.[event];
+						for (const listener of stdin.rawListeners(event) as StdinGuardListener[]) {
+							const index = before.indexOf(listener);
+							if (index !== -1) {
+								before.splice(index, 1);
+							} else if (listener !== ownerListener) {
+								stdin.off(event, listener);
+								removedAny = true;
+							}
+						}
+					}
+					if (
+						currentDriver === null &&
+						(removedAny || (stdin.listenerCount("data") === 0 && stdin.listenerCount("readable") === 0)) &&
+						!stdin.isPaused()
+					) {
+						stdin.pause();
+					}
+				}
 			}
+			hostGuardStdinListeners = null;
+			hostGuardTerminalDriver = null;
 		}
 	}
 }

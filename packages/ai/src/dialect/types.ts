@@ -1,13 +1,21 @@
-import type { Dialect as CatalogDialect } from "@openpaths/catalog/identity";
+import type { Dialect as CatalogDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { Context, Message, ToolCall } from "../types";
 
-export type { Dialect } from "@openpaths/catalog/identity";
+export type { Dialect } from "@oh-my-pi/pi-catalog/identity";
 
 export type InbandScanEvent =
 	| { type: "text"; text: string }
 	| { type: "thinkingStart" }
 	| { type: "thinkingDelta"; delta: string }
 	| { type: "thinkingEnd"; thinking: string }
+	/**
+	 * A reasoning close tag with no open in this stream. Chat templates that
+	 * prefill the opener into the prompt (DeepSeek-R1, Qwen3-Thinking) make the
+	 * model stream only the close, so everything emitted as `text` before this
+	 * event was reasoning. Only {@link ThinkingInbandScanner} with `impliedOpen`
+	 * emits it.
+	 */
+	| { type: "impliedThinkingEnd" }
 	| { type: "toolStart"; id: string; name: string }
 	| { type: "toolArgDelta"; id: string; name: string; key: string; delta: string }
 	| { type: "toolEnd"; id: string; name: string; arguments: Record<string, unknown>; rawBlock?: string };

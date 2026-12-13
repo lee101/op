@@ -1,15 +1,15 @@
 {
   "type": "module",
   "private": true,
-  "name": "@openpaths/typescript-edit-benchmark",
+  "name": "@oh-my-pi/typescript-edit-benchmark",
   "version": "0.0.1",
   "description": "Edit benchmark suite using TypeScript source code mutations",
-  "homepage": "https://openpaths.io",
-  "author": "Can Boluk",
+  "homepage": "https://omp.sh",
+  "author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lee101/op.git",
+    "url": "git+https://github.com/can1357/oh-my-pi.git",
     "directory": "packages/typescript-edit-benchmark"
   },
   "exports": {
@@ -20,12 +20,12 @@
     "./*.js": "./src/*.ts"
   },
   "scripts": {
-    "check": "biome check . && bun run check:types",
-    "check:types": "tsgo -p tsconfig.json --noEmit",
-    "lint": "biome lint .",
+    "check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
+    "check:types": "bun check --no-script -p tsconfig.json",
+    "lint": "oxlint .",
     "test": "bun test --parallel",
-    "fix": "biome check --write --unsafe .",
-    "fmt": "biome format --write .",
+    "fix": "oxlint --fix --fix-suggestions . && bun run fmt",
+    "fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts'",
     "generate": "bun run src/generate.ts --typescript-dir /tmp/pi-mono-source",
     "edit-shapes": "bun run src/edit-shape-stats.ts"
   },
@@ -34,23 +34,18 @@
     "@babel/parser": "catalog:",
     "@babel/traverse": "catalog:",
     "@babel/types": "catalog:",
-    "@openpaths/hashline": "catalog:",
-    "@openpaths/agent-core": "catalog:",
-    "@openpaths/coding-agent": "catalog:",
-    "@openpaths/utils": "catalog:",
-    "diff": "catalog:",
-    "@openpaths/natives": "catalog:",
+    "@oh-my-pi/pi-agent-core": "catalog:",
+    "@oh-my-pi/pi-coding-agent": "catalog:",
+    "@oh-my-pi/pi-utils": "catalog:",
+    "@oh-my-pi/pi-natives": "catalog:",
     "prettier": "catalog:",
     "regexp-tree": "catalog:",
-    "@openpaths/ai": "catalog:",
-    "@openpaths/tui": "catalog:"
+    "@oh-my-pi/pi-ai": "catalog:"
   },
   "devDependencies": {
-    "@types/babel__generator": "catalog:",
-    "@types/babel__traverse": "catalog:",
     "@types/bun": "catalog:"
   },
   "engines": {
-    "bun": ">=1.3.14"
+    "bun": ">=1.4.4"
   }
 }

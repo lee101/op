@@ -1,14 +1,14 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAutoresearchDbPath, getAutoresearchProjectDir, logger } from "@openpaths/utils";
-import * as git from "../utils/git";
-import type { ASIData, ExperimentStatus, MetricDirection, NumericMetricMap } from "./types";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { getAutoresearchDbPath, getAutoresearchProjectDir, logger } from "@oh-my-pi/pi-utils";
+import type { ASIData, ExperimentStatus, MetricDirection, NumericMetricMap } from "./tool-details";
 
 /**
  * Encode an absolute project path into a single filesystem-safe segment.
  *
- * Used to key per-project autoresearch state under `~/.op/autoresearch/`.
+ * Used to key per-project autoresearch state under `~/.omp/autoresearch/`.
  * The `--…--` wrapper is historical — existing on-disk state depends on it,
  * so changing the format here would orphan every prior autoresearch DB.
  * Not collision-free for pathological inputs (`/a/b` vs `/a-b`) but matches
@@ -571,9 +571,23 @@ export async function openAutoresearchStorageIfExists(cwd: string): Promise<Auto
 	return storage;
 }
 
+/** What the experiment tools report when the current branch has no active session. */
+export const NO_ACTIVE_SESSION_ERROR =
+	"Error: no active autoresearch session for the current branch. Call init_experiment first.";
+
+/** The storage and the current branch's active session for `cwd`; null when either does not exist. */
+export async function openActiveSession(
+	cwd: string,
+): Promise<{ storage: AutoresearchStorage; session: SessionRow } | null> {
+	const storage = await openAutoresearchStorageIfExists(cwd);
+	const currentBranch = (await vcs.git(cwd)?.currentBranch()) ?? null;
+	const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
+	return storage && session ? { storage, session } : null;
+}
+
 async function resolveAutoresearchPaths(cwd: string): Promise<{ dbPath: string; projectDir: string }> {
-	const override = process.env.OP_AUTORESEARCH_DB_DIR;
-	const repoRoot = (await git.repo.root(cwd)) ?? cwd;
+	const override = process.env.OMP_AUTORESEARCH_DB_DIR;
+	const repoRoot = vcs.repo(cwd)?.root() ?? cwd;
 	const encoded = encodeProjectKey(repoRoot);
 	if (override) {
 		return {

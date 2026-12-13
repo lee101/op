@@ -16,16 +16,13 @@ import { dlopen, FFIType } from "bun:ffi";
  * which detaches the child from any inherited console. The Python kernel
  * runs user code that imports NumPy/pandas; those native extensions
  * (`numpy/_core/_multiarray_umath.pyd` + bundled OpenBLAS/SLEEF thread-pool
- * init) can deadlock inside `LoadLibraryExW` when no console is attached,
- * and a console-less child cannot receive SIGINT via
- * `GenerateConsoleCtrlEvent` (the recovery path the host relies on). See
- * issue #1960.
+ * init) can deadlock inside `LoadLibraryExW` when no console is attached.
+ * See issue #1960.
  *
  * So on Windows we hide only when the host itself has no console to share.
  * In any launch where a console is attached — even one with every stdio
  * stream redirected — the kernel inherits the parent's console, matching
- * `python.exe` invoked from `cmd.exe`, which keeps native imports and
- * SIGINT recovery working.
+ * `python.exe` invoked from `cmd.exe`, which keeps native imports working.
  *
  * Short-lived helper subprocesses elsewhere in the codebase (LSP probes,
  * git, plugin installs) keep `windowsHide: true` because they don't load
@@ -44,7 +41,7 @@ export function shouldHideKernelWindow(opts: {
  * Keep eval kernels outside the host's POSIX terminal session.
  *
  * User code can start an interactive shell which calls `tcsetpgrp(3)`. If the
- * kernel shares OP's session, that shell can replace OP as the controlling
+ * kernel shares OMP's session, that shell can replace OMP as the controlling
  * terminal's foreground process group and the host is then stopped by SIGTTIN
  * on its next stdin read. Bun implements `detached: true` with `setsid(2)` on
  * POSIX, making the kernel a session leader with no controlling terminal.
@@ -82,7 +79,7 @@ export function consoleAttached(opts: {
  * callers must also inspect the stdio TTY signals.
  *
  * Cached on first call because in practice the console attachment of a
- * long-lived OP host never changes for the lifetime of the process, and
+ * long-lived OMP host never changes for the lifetime of the process, and
  * we don't want to re-dlopen kernel32 on every kernel spawn.
  */
 type ConsoleProbeResult = boolean | null;
@@ -108,11 +105,6 @@ function probeWindowsConsoleWindow(): ConsoleProbeResult {
 	}
 	cachedWindowsConsoleProbe = { value };
 	return value;
-}
-
-/** Reset the cached Win32 probe result. Test-only; not part of the public surface. */
-export function __resetWindowsConsoleProbeCache(): void {
-	cachedWindowsConsoleProbe = undefined;
 }
 
 /**

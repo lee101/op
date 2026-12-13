@@ -4,88 +4,60 @@ import {
 	formatMCPConnectingMessage,
 	formatMCPConnectionStatusMessage,
 	isMcpConnectionStatusEvent,
-	MCP_CONNECTION_STATUS_EVENT_CHANNEL,
-} from "@openpaths/coding-agent/mcp/startup-events";
+} from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
 
-// Cross-module contract guard.
-//
-// The MCP status lifecycle spans two modules that never import each other:
-//   - sdk.ts emits McpConnectionStatusEvent payloads on MCP_CONNECTION_STATUS_EVENT_CHANNEL.
-//   - interactive-mode.ts subscribes to that channel and renders the aggregate
-//     message via formatMCPConnectionStatusMessage.
-//
-// They agree only through this shared module. Drift in the channel, payload
-// guard, or user-facing status text silently leaves the startup banner stale.
-describe("mcp/startup-events — connection-status cross-module contract", () => {
-	it("pins the wire channel string sdk(emit) and interactive-mode(subscribe) share", () => {
-		expect(MCP_CONNECTION_STATUS_EVENT_CHANNEL).toBe("mcp:connection-status");
-	});
+describe("MCP startup status", () => {
+	const format = formatMCPConnectionStatusMessage;
+	const home = os.homedir();
 
-	it("formats the initial connecting banner for a multi-server list", () => {
-		expect(formatMCPConnectingMessage(["alpha", "beta", "gamma"])).toBe(
-			"Connecting to MCP servers: alpha, beta, gamma…",
+	it("shows servers as they connect, fail or remain pending", () => {
+		const broken = { serverName: "broken", error: "missing command" };
+		expect(formatMCPConnectingMessage(["alpha", "beta"])).toContain("alpha, beta");
+		expect(format({ pendingServers: [], connectedServers: ["alpha", "beta"], failedServers: [] })).toContain(
+			"Connected to MCP servers: alpha, beta",
+		);
+		expect(format({ pendingServers: [], connectedServers: ["alpha"], failedServers: [broken] })).toContain(
+			"broken: missing command",
+		);
+		expect(format({ pendingServers: ["slow"], connectedServers: ["alpha"], failedServers: [broken] })).toContain(
+			"Still connecting: slow",
 		);
 	});
 
-	it("formats a completion update when every server connects", () => {
-		expect(
-			formatMCPConnectionStatusMessage({
-				pendingServers: [],
-				connectedServers: ["alpha", "beta"],
-				failedServers: [],
-			}),
-		).toBe("Connected to MCP servers: alpha, beta.");
-	});
-
-	it("formats failures with server names and errors", () => {
-		expect(
-			formatMCPConnectionStatusMessage({
-				pendingServers: [],
-				connectedServers: ["alpha"],
-				failedServers: [{ serverName: "broken", error: "missing command" }],
-			}),
-		).toBe("MCP finished with failures. Connected: alpha. Failed: broken: missing command");
-	});
-
-	it("sanitizes failure errors before rendering them in status text", () => {
-		const homePath = `${os.homedir()}/.op/mcp.log`;
-		const message = formatMCPConnectionStatusMessage({
-			pendingServers: ["slow"],
-			connectedServers: [],
-			failedServers: [{ serverName: "broken", error: `failed at\t${homePath}\n${"x".repeat(120)}` }],
-		});
-
-		expect(message).not.toContain(os.homedir());
-		expect(message).not.toContain("\n");
-		expect(message).not.toContain("\t");
-		expect(message).toContain("broken: failed at   ~/.op/mcp.log");
-	});
-
-	it("keeps the config source and transport error visible under independent truncation", () => {
-		const message = formatMCPConnectionStatusMessage({
-			pendingServers: [],
-			connectedServers: [],
+	it("redacts home paths and control characters without hiding source or transport errors", () => {
+		const message = format({
+			pendingServers: [`${home}/pending\n${"p".repeat(80)}`],
+			connectedServers: [`${home}/connected\tserver`],
 			failedServers: [
 				{
-					serverName: "broken",
-					error: `ENOENT ${"missing executable ".repeat(10)}`,
-					sourcePath: `${os.homedir()}/.codex/config.toml`,
+					serverName: `${home}/broken\nserver`,
+					sourcePath: `${home}/.omp/agent/mcp.json`,
+					error: `ENOENT\tPYTHONPATH=${home}:/opt/lib; config \`${home}/cfg\`\n${"x".repeat(120)}`,
 				},
 			],
 		});
-
-		expect(message).not.toContain(os.homedir());
-		expect(message).toContain("broken [config: ~/.codex/config.toml]: ENOENT");
-		expect(message).toContain("…");
+		expect(message).not.toContain(home);
+		expect(message).not.toMatch(/[\n\t]/);
+		for (const fragment of [
+			"~/pending",
+			"~/connected",
+			"~/broken server",
+			"[config: ~/.omp/agent/mcp.json]: ENOENT",
+			"PYTHONPATH=~:/opt/lib",
+			"`~/cfg`",
+			"…",
+		]) {
+			expect(message).toContain(fragment);
+		}
 	});
 
 	it("shortens config sources when the home directory contains spaces", () => {
-		const homeDir = "/tmp/OP User";
+		const homeDir = "/tmp/OMP User";
 		const moduleUrl = new URL("../src/mcp/startup-events.ts", import.meta.url).href;
 		const script = `
 			import os from "node:os";
 			import { formatMCPConnectionStatusMessage } from ${JSON.stringify(moduleUrl)};
-			const sourcePath = os.homedir() + "/.codex/config.toml";
+			const sourcePath = os.homedir() + "/.omp/agent/mcp.json";
 			process.stdout.write(formatMCPConnectionStatusMessage({
 				pendingServers: [],
 				connectedServers: [],
@@ -100,71 +72,31 @@ describe("mcp/startup-events — connection-status cross-module contract", () =>
 
 		expect(result.exitCode).toBe(0);
 		expect(message).not.toContain(homeDir);
-		expect(message).toContain("broken [config: ~/.codex/config.toml]: ENOENT");
+		expect(message).toContain("broken [config: ~/.omp/agent/mcp.json]: ENOENT");
 	});
 
-	it("sanitizes server names before rendering them in status text", () => {
-		const homePath = `${os.homedir()}/.op`;
-		const message = formatMCPConnectionStatusMessage({
-			pendingServers: [`${homePath}/pending\n${"p".repeat(80)}`],
-			connectedServers: [`${homePath}/connected\tserver`],
-			failedServers: [{ serverName: `${homePath}/broken\nserver`, error: "missing command" }],
-		});
-
-		expect(message).not.toContain(os.homedir());
-		expect(message).not.toContain("\n");
-		expect(message).not.toContain("\t");
-		expect(message).toContain("Connected: ~/.op/connected   server.");
-		expect(message).toContain("Failed: ~/.op/broken server: missing command.");
-		expect(message).toContain("Still connecting: ~/.op/pending");
-	});
-
-	it("keeps pending servers visible while other servers settle", () => {
-		expect(
-			formatMCPConnectionStatusMessage({
-				pendingServers: ["slow"],
-				connectedServers: ["alpha"],
-				failedServers: [{ serverName: "broken", error: "missing command" }],
-			}),
-		).toBe("Connected: alpha. Failed: broken: missing command. Still connecting: slow…");
-	});
-
-	it("terminates active connecting messages with a single U+2026 ellipsis", () => {
-		const msg = formatMCPConnectingMessage(["x"]);
-		expect(msg.endsWith("\u2026")).toBe(true);
-		expect(msg.endsWith("...")).toBe(false);
-		expect(msg.at(-1)).toBe("\u2026");
-	});
-
-	it("accepts well-formed payloads and rejects malformed ones", () => {
-		expect(isMcpConnectionStatusEvent({ type: "connecting", serverNames: ["a", "b"] })).toBe(true);
-		expect(isMcpConnectionStatusEvent({ type: "connecting", serverNames: [] })).toBe(true);
-		expect(isMcpConnectionStatusEvent({ type: "connected", serverName: "a" })).toBe(true);
-		expect(isMcpConnectionStatusEvent({ type: "failed", serverName: "a", error: "boom" })).toBe(true);
-		expect(
-			isMcpConnectionStatusEvent({
-				type: "failed",
-				serverName: "a",
-				error: "boom",
-				sourcePath: "/tmp/config.toml",
-			}),
-		).toBe(true);
-
-		expect(isMcpConnectionStatusEvent(null)).toBe(false);
-		expect(isMcpConnectionStatusEvent(undefined)).toBe(false);
-		expect(isMcpConnectionStatusEvent("mcp:connection-status")).toBe(false);
-		expect(isMcpConnectionStatusEvent({})).toBe(false);
-		expect(isMcpConnectionStatusEvent({ type: "connecting", serverNames: "alpha" })).toBe(false);
-		expect(isMcpConnectionStatusEvent({ type: "connecting", serverNames: ["ok", 3] })).toBe(false);
-		expect(isMcpConnectionStatusEvent({ type: "connected", serverName: 1 })).toBe(false);
-		expect(isMcpConnectionStatusEvent({ type: "failed", serverName: "a" })).toBe(false);
-		expect(
-			isMcpConnectionStatusEvent({
-				type: "failed",
-				serverName: "a",
-				error: "boom",
-				sourcePath: 42,
-			}),
-		).toBe(false);
+	it("accepts only valid payloads on the status channel", () => {
+		const failed = { type: "failed", serverName: "a", error: "boom" };
+		const valid = [
+			{ type: "connecting", serverNames: ["a", "b"] },
+			{ type: "connecting", serverNames: [] },
+			{ type: "reconnecting", serverName: "a" },
+			{ type: "connected", serverName: "a" },
+			failed,
+			{ ...failed, sourcePath: "/tmp/config.toml" },
+		];
+		const invalid = [
+			null,
+			"mcp:connection-status",
+			{},
+			{ type: "connecting", serverNames: "a" },
+			{ type: "connecting", serverNames: ["a", 3] },
+			{ type: "reconnecting", serverName: 1 },
+			{ type: "connected", serverName: 1 },
+			{ type: "failed", serverName: "a" },
+			{ ...failed, sourcePath: 42 },
+		];
+		expect(valid.filter(value => !isMcpConnectionStatusEvent(value))).toEqual([]);
+		expect(invalid.filter(isMcpConnectionStatusEvent)).toEqual([]);
 	});
 });

@@ -1,4 +1,5 @@
-import { ProviderHttpError } from "../error/classes";
+import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { OpenAIHttpError, ProviderHttpError } from "../error/classes";
 import type { FetchImpl } from "../types";
 
 type OpenAICompatibleValidationOptions = {
@@ -6,8 +7,11 @@ type OpenAICompatibleValidationOptions = {
 	apiKey: string;
 	baseUrl: string;
 	model: string;
+	maxTokensField?: "max_tokens" | "max_completion_tokens";
+	maxTokens?: number;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
+	tolerateModelDenied?: boolean;
 };
 type AnthropicCompatibleValidationOptions = {
 	provider: string;
@@ -22,9 +26,16 @@ type ModelListValidationOptions = {
 	provider: string;
 	apiKey: string;
 	modelsUrl: string;
+	/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+	model?: string;
 	headers?: Record<string, string> | (() => Record<string, string> | undefined);
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
+};
+
+type ErrorEnvelope = {
+	details: string;
+	code: string | undefined;
 };
 
 const VALIDATION_TIMEOUT_MS = 15_000;
@@ -40,7 +51,7 @@ function resolveValidationHeaders(
 	return typeof headers === "function" ? headers() : headers;
 }
 
-async function createApiKeyValidationError(provider: string, response: Response): Promise<ProviderHttpError> {
+async function readErrorEnvelope(response: Response): Promise<ErrorEnvelope> {
 	let details = "";
 	try {
 		details = (await response.text()).trim();
@@ -48,10 +59,32 @@ async function createApiKeyValidationError(provider: string, response: Response)
 		// Ignore body read errors; the HTTP status still preserves the failure category.
 	}
 
+	let bodyJson: unknown;
+	try {
+		bodyJson = details ? JSON.parse(details) : undefined;
+	} catch {
+		bodyJson = undefined;
+	}
+	const { code } = OpenAIHttpError.parseEnvelope(bodyJson, details);
+	return { details, code };
+}
+
+async function createApiKeyValidationError(
+	provider: string,
+	response: Response,
+	envelope?: ErrorEnvelope,
+): Promise<ProviderHttpError> {
+	const { details, code } = envelope ?? (await readErrorEnvelope(response));
+
 	const message = details
 		? `${provider} API key validation failed (${response.status}): ${details}`
 		: `${provider} API key validation failed (${response.status})`;
-	return new ProviderHttpError(message, response.status, { headers: response.headers });
+	return new ProviderHttpError(message, response.status, { headers: response.headers, code });
+}
+
+function modelsResponseListsModel(body: unknown, model: string): boolean {
+	if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) return false;
+	return body.data.some(row => row !== null && typeof row === "object" && "id" in row && row.id === model);
 }
 
 /**
@@ -73,7 +106,7 @@ export async function validateOpenAICompatibleApiKey(options: OpenAICompatibleVa
 		body: JSON.stringify({
 			model: options.model,
 			messages: [{ role: "user", content: "ping" }],
-			max_tokens: 1,
+			[options.maxTokensField ?? "max_tokens"]: options.maxTokens ?? 1,
 			temperature: 0,
 		}),
 		signal,
@@ -83,7 +116,12 @@ export async function validateOpenAICompatibleApiKey(options: OpenAICompatibleVa
 		return;
 	}
 
-	throw await createApiKeyValidationError(options.provider, response);
+	const envelope = await readErrorEnvelope(response);
+	if (options.tolerateModelDenied && response.status === 401 && envelope.code === "invalid_model") {
+		return;
+	}
+
+	throw await createApiKeyValidationError(options.provider, response, envelope);
 }
 
 /**
@@ -99,7 +137,7 @@ export async function validateAnthropicCompatibleApiKey(options: AnthropicCompat
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"anthropic-version": "2023-06-01",
+			"anthropic-version": resolveAnthropicApiVersion(baseUrl),
 			"x-api-key": options.apiKey,
 		},
 		body: JSON.stringify({
@@ -122,6 +160,8 @@ export async function validateAnthropicCompatibleApiKey(options: AnthropicCompat
  *
  * Useful for providers where access to specific models may vary by plan and
  * should not block key validation.
+ * When `model` is set, the roster must list it, so a valid key for another
+ * plan (whose roster lacks the model) is rejected.
  */
 export async function validateApiKeyAgainstModelsEndpoint(options: ModelListValidationOptions): Promise<void> {
 	const timeoutSignal = AbortSignal.timeout(VALIDATION_TIMEOUT_MS);
@@ -131,13 +171,29 @@ export async function validateApiKeyAgainstModelsEndpoint(options: ModelListVali
 	const response = await fetchImpl(options.modelsUrl, {
 		method: "GET",
 		headers: {
-			...(resolveValidationHeaders(options.headers) ?? {}),
+			...resolveValidationHeaders(options.headers),
 			Authorization: `Bearer ${options.apiKey}`,
 		},
 		signal,
 	});
 
 	if (response.ok) {
+		if (options.model === undefined) return;
+		const body = await response.text();
+		let listed = false;
+		try {
+			listed = modelsResponseListsModel(JSON.parse(body), options.model);
+		} catch {
+			// An unparseable roster cannot prove entitlement. Body-read and
+			// abort failures above propagate instead of masquerading as 403.
+		}
+		if (!listed) {
+			throw new ProviderHttpError(
+				`${options.provider} API key validation failed: models endpoint does not list required model "${options.model}"; the key is not entitled to this login`,
+				403,
+				{ headers: response.headers },
+			);
+		}
 		return;
 	}
 

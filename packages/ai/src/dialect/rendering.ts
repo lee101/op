@@ -1,5 +1,6 @@
-import { stringifyJson as stringifyJsonValue } from "@openpaths/utils";
+import { stringifyJson as stringifyJsonValue } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "../types";
+import { buildArgShapes, type ToolArgShape } from "./coercion";
 import type { DialectRenderOptions, DialectToolResult } from "./types";
 
 export function renderToolResponseResults(results: readonly DialectToolResult[]): string {
@@ -77,8 +78,21 @@ export function escapeXmlAttr(value: string): string {
 	return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-export function escapeXmlText(value: string): string {
-	return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+/** Render one Anthropic-style `<invoke>`; declared string args stay raw, everything else is JSON. */
+export function renderInvoke(call: ToolCall, shape: ToolArgShape | undefined): string {
+	let body = `<invoke name="${escapeXmlAttr(call.name)}">`;
+	for (const key in call.arguments) {
+		const value = call.arguments[key];
+		const isString = shape?.stringArgs.has(key) === true;
+		const rendered = isString && typeof value === "string" ? value : stringifyJson(value);
+		body += `<parameter name="${escapeXmlAttr(key)}">${rendered}</parameter>`;
+	}
+	return `${body}</invoke>`;
+}
+
+export function renderInvokes(calls: readonly ToolCall[], tools: NonNullable<DialectRenderOptions["tools"]>): string {
+	const shapes = buildArgShapes(tools);
+	return calls.map(call => renderInvoke(call, shapes.get(call.name))).join("\n");
 }
 
 export type AssistantTranscriptParts = {
@@ -111,7 +125,7 @@ export function renderChatMlTranscript(
 ): string {
 	if (messages.length === 0) return "";
 	let out = config.bos ?? "";
-	for (let i = 0; i < messages.length; ) {
+	for (let i = 0; i < messages.length;) {
 		const message = messages[i]!;
 		if (message.role === "assistant") {
 			const parts = assistantTranscriptParts(message);
@@ -141,7 +155,7 @@ export function renderLegacyTextTranscript(
 	config: LegacyTextTranscriptConfig,
 ): string {
 	let out = "";
-	for (let i = 0; i < messages.length; ) {
+	for (let i = 0; i < messages.length;) {
 		const message = messages[i]!;
 		if (message.role === "assistant") {
 			const parts = assistantTranscriptParts(message);
@@ -274,18 +288,6 @@ export function renderDelimitedThinking(open: string, close: string, text: strin
 
 export function chatMlTurn(role: "assistant" | "system" | "tool" | "user", body: string): string {
 	return `<|im_start|>${role}\n${body}<|im_end|>\n`;
-}
-
-export function kimiTurn(role: "assistant" | "system" | "user", name: string, body: string): string {
-	return `<|im_${role}|>${name}<|im_middle|>${body}<|im_end|>`;
-}
-
-export function gemmaTurn(role: "model" | "system" | "user", body: string): string {
-	return `<|turn>${role}\n${body}<turn|>`;
-}
-
-export function geminiTurn(role: "model" | "user", body: string): string {
-	return `<start_of_turn>${role}\n${body}<end_of_turn>\n`;
 }
 
 export function joinUserBodies(left: string, right: string): string {

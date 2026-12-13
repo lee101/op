@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { streamBedrock } from "@openpaths/ai/providers/amazon-bedrock";
-import type { Context, FetchImpl, Model } from "@openpaths/ai/types";
-import { buildModel } from "@openpaths/catalog/build";
-import { Effort } from "@openpaths/catalog/effort";
+import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { removeWithRetries } from "../../utils/src/temp";
 import { withEnv } from "./helpers";
 
@@ -125,13 +125,16 @@ describe("Bedrock inference profile ARNs", () => {
 	});
 });
 
-function bedrockModel(id: string): Model<"bedrock-converse-stream"> {
+function bedrockModel(
+	id: string,
+	baseUrl = "https://bedrock-runtime.us-east-1.amazonaws.com",
+): Model<"bedrock-converse-stream"> {
 	return buildModel({
 		id,
 		name: id,
 		api: "bedrock-converse-stream",
 		provider: "amazon-bedrock",
-		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+		baseUrl,
 		reasoning: true,
 		input: ["text", "image"],
 		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
@@ -142,7 +145,14 @@ function bedrockModel(id: string): Model<"bedrock-converse-stream"> {
 
 async function capturedRequestHost(
 	model: Model<"bedrock-converse-stream">,
-	options: { region?: string; profile?: string } = {},
+	options: { region?: string; profile?: string; guardrailIdentifier?: string } = {},
+): Promise<string> {
+	return new URL(await capturedRequestUrl(model, options)).host;
+}
+
+async function capturedRequestUrl(
+	model: Model<"bedrock-converse-stream">,
+	options: { region?: string; profile?: string; guardrailIdentifier?: string } = {},
 ): Promise<string> {
 	const calls: string[] = [];
 	const customFetch: FetchImpl = Object.assign(
@@ -160,60 +170,26 @@ async function capturedRequestHost(
 	}).result();
 	expect(result.stopReason).toBe("error");
 	expect(calls).toHaveLength(1);
-	return new URL(calls[0]).host;
+	return calls[0];
 }
 
+const NO_REGION = { AWS_REGION: undefined, AWS_DEFAULT_REGION: undefined };
+const NO_PROFILE = { ...NO_REGION, AWS_PROFILE: undefined, AWS_SDK_LOAD_CONFIG: undefined };
+const OPUS = "anthropic.claude-opus-4-8";
+const AWS_HOST = (region: string) => `bedrock-runtime.${region}.amazonaws.com`;
+
 describe("Bedrock cross-region inference-profile geo routing", () => {
-	// A `us-east-1` ambient region exercises the mismatch-correction path: a non-`us`
-	// geo profile must be rerouted off the ambient `us` region, not pass through it.
-	const US_AMBIENT = { AWS_REGION: "us-east-1", AWS_DEFAULT_REGION: undefined } as const;
-
-	// Repro: an `eu.` profile defaulted to us-east-1 → HTTP 400 "The provided model identifier is invalid."
-	test("routes an eu. profile to an EU region instead of us-east-1", async () => {
-		await withEnv(US_AMBIENT, async () => {
-			expect(await capturedRequestHost(bedrockModel("eu.anthropic.claude-fable-5"))).toBe(
-				"bedrock-runtime.eu-west-1.amazonaws.com",
-			);
-		});
-	});
-
-	test("routes an au. profile to the Australia region", async () => {
-		await withEnv(US_AMBIENT, async () => {
-			expect(await capturedRequestHost(bedrockModel("au.anthropic.claude-opus-4-8"))).toBe(
-				"bedrock-runtime.ap-southeast-2.amazonaws.com",
-			);
-		});
-	});
-
-	test("routes a jp. profile to a Japan region", async () => {
-		await withEnv(US_AMBIENT, async () => {
-			expect(await capturedRequestHost(bedrockModel("jp.anthropic.claude-opus-4-8"))).toBe(
-				"bedrock-runtime.ap-northeast-1.amazonaws.com",
-			);
-		});
-	});
-
-	test("falls back to us-east-1 for a geo profile when no ambient region is set", async () => {
-		await withEnv({ AWS_REGION: undefined, AWS_DEFAULT_REGION: undefined }, async () => {
-			expect(await capturedRequestHost(bedrockModel("us.anthropic.claude-opus-4-8"))).toBe(
-				"bedrock-runtime.us-east-1.amazonaws.com",
-			);
-		});
-	});
-
-	test("leaves region-agnostic global. profiles on the ambient region", async () => {
-		await withEnv({ AWS_REGION: undefined, AWS_DEFAULT_REGION: undefined }, async () => {
-			expect(await capturedRequestHost(bedrockModel("global.anthropic.claude-opus-4-8"))).toBe(
-				"bedrock-runtime.us-east-1.amazonaws.com",
-			);
-		});
-	});
-
-	test("honors a same-geo ambient region for a geo-prefixed profile", async () => {
-		await withEnv({ AWS_REGION: "eu-central-1", AWS_DEFAULT_REGION: undefined }, async () => {
-			expect(await capturedRequestHost(bedrockModel("eu.anthropic.claude-opus-4-8"))).toBe(
-				"bedrock-runtime.eu-central-1.amazonaws.com",
-			);
+	test.each([
+		["eu", "us-east-1", "eu-west-1", undefined],
+		["au", "us-east-1", "ap-southeast-2", undefined],
+		["jp", "us-east-1", "ap-northeast-1", undefined],
+		["us", undefined, "us-east-1", undefined],
+		["global", undefined, "us-east-1", undefined],
+		["eu", "eu-central-1", "eu-central-1", undefined],
+		["eu", "eu-central-1", "eu-west-3", "eu-west-3"],
+	] as const)("routes %s profile with ambient region %s to %s", async (geo, AWS_REGION, expected, region) => {
+		await withEnv({ ...NO_REGION, AWS_REGION }, async () => {
+			expect(await capturedRequestHost(bedrockModel(`${geo}.${OPUS}`), { region })).toBe(AWS_HOST(expected));
 		});
 	});
 
@@ -242,10 +218,49 @@ describe("Bedrock cross-region inference-profile geo routing", () => {
 		}
 	});
 
-	test("explicit per-request region wins over the geo prefix and ambient region", async () => {
-		await withEnv({ AWS_REGION: "eu-central-1", AWS_DEFAULT_REGION: undefined }, async () => {
-			expect(await capturedRequestHost(bedrockModel("eu.anthropic.claude-opus-4-8"), { region: "eu-west-3" })).toBe(
-				"bedrock-runtime.eu-west-3.amazonaws.com",
+	test.each([
+		["openai.gpt-oss-20b-1:0", "eu-west-1", "eu-west-1", undefined],
+		[`eu.${OPUS}`, "eu-west-2", "eu-west-2", undefined],
+		["openai.gpt-oss-20b-1:0", "eu-west-1", "us-west-2", "us-west-2"],
+	] as const)("routes %s with guardrail in %s to %s", async (id, guardrailRegion, expected, region) => {
+		await withEnv(NO_PROFILE, async () => {
+			const guardrailIdentifier = `arn:aws:bedrock:${guardrailRegion}:123456789012:guardrail/abcd1234`;
+			expect(await capturedRequestHost(bedrockModel(id), { guardrailIdentifier, region })).toBe(AWS_HOST(expected));
+		});
+	});
+});
+
+describe("Bedrock custom baseUrl", () => {
+	test.each([
+		[`https://${AWS_HOST("us-west-2")}`, undefined, `https://${AWS_HOST("us-west-2")}`, "", ""],
+		[undefined, "eu-central-1", `https://${AWS_HOST("eu-central-1")}`, "", ""],
+		[
+			"https://bedrock-runtime-fips.us-west-2.amazonaws.com",
+			"us-west-2",
+			"https://bedrock-runtime-fips.us-west-2.amazonaws.com",
+			"",
+			"",
+		],
+		[
+			"https://vpce-0123456789abcdef0.bedrock-runtime.us-east-1.vpce.amazonaws.com",
+			undefined,
+			"https://vpce-0123456789abcdef0.bedrock-runtime.us-east-1.vpce.amazonaws.com",
+			"",
+			"",
+		],
+		["https://gateway.example.com/bedrock/team/", undefined, "https://gateway.example.com", "/bedrock/team", ""],
+		[
+			"https://gateway.example.com/bedrock?code=secret-token",
+			undefined,
+			"https://gateway.example.com",
+			"/bedrock",
+			"?code=secret-token",
+		],
+	] as const)("routes baseUrl %s with ambient region %s", async (baseUrl, AWS_REGION, origin, prefix, query) => {
+		await withEnv({ ...NO_PROFILE, AWS_REGION }, async () => {
+			const id = `global.${OPUS}`;
+			expect(await capturedRequestUrl(bedrockModel(id, baseUrl))).toBe(
+				`${origin}${prefix}/model/${id}/converse-stream${query}`,
 			);
 		});
 	});

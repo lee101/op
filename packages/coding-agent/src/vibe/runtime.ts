@@ -1,3 +1,11 @@
+import {
+	type VibeSessionState,
+	type VibeScreenSnapshot,
+	type VibeSpawnOutcome,
+	type VibeSendOutcome,
+	type VibeKillOutcome,
+	type VibeWaitOutcome,
+} from "../tools/details/vibe";
 /**
  * Vibe mode worker-session runtime.
  *
@@ -16,29 +24,42 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger, prompt, Snowflake } from "@openpaths/utils";
-import type { AsyncJob, AsyncJobManager } from "../async/job-manager";
+import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
+import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
-import type { LocalProtocolOptions } from "../internal-urls";
+import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
-import { generateTaskName } from "../task/name-generator";
 import { AgentOutputManager } from "../task/output-manager";
-import { type AgentDefinition, type AgentProgress, oneLineLabel, type SingleResult } from "../task/types";
+import { spawnRootSessionId } from "../task/root-session";
+import { type AgentDefinition } from "../task/types";
+import { type AgentProgress, oneLineLabel, type SingleResult } from "../task/task-details";
 import type { ToolSession } from "../tools";
-import { formatDuration } from "../tools/render-utils";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 
-/** The two worker CLI flavors the director drives. */
-export type VibeCli = "fast" | "good";
+import {
+	parseLifecycleEvent,
+	VIBE_LIFECYCLE_CUSTOM_TYPE,
+	VIBE_LIFECYCLE_VERSION,
+	type VibeLifecycleBase,
+	type VibeLifecycleEvent,
+	type VibeSpawnLifecycleEvent,
+	type VibeTombstoneReason,
+} from "./lifecycle";
+import { type VibeCli } from "../tools/details/vibe";
 
+import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/settings";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -50,9 +71,6 @@ export const VIBE_CLI_AGENT: Record<VibeCli, string> = {
 	fast: "sonic",
 	good: "task",
 };
-
-/** Worker session lifecycle as shown to the director. */
-export type VibeSessionState = "starting" | "running" | "idle" | "dead";
 
 /** One completed tool call in the per-turn activity trace. */
 interface VibeTraceEntry {
@@ -72,9 +90,6 @@ const RESPONSE_PREVIEW_MAX = 6000;
 /** Grace period for Vibe cancellation/release cleanup before teardown detaches (ms). */
 const VIBE_TEARDOWN_GRACE_MS = 5_000;
 
-const VIBE_LIFECYCLE_CUSTOM_TYPE = "vibe-session-lifecycle";
-const VIBE_LIFECYCLE_VERSION = 1;
-
 export interface VibeOwnerScope {
 	ownerId: string;
 	parentSessionId: string;
@@ -87,51 +102,16 @@ export interface VibeParentSession {
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
-			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
+			Pick<
+				SessionManager,
+				"appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState" | "getStorage"
+			>
 		>;
-	asyncJobManager?: AsyncJobManager;
+	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
 	getActiveModelString?: () => string | undefined;
 	getModelString?: () => string | undefined;
 }
-
-type VibeTombstoneReason = "explicit-kill" | "mode-exit" | "spawn-failed" | "unrecoverable";
-
-interface VibeLifecycleBase {
-	version: typeof VIBE_LIFECYCLE_VERSION;
-	id: string;
-	ownerId: string;
-	parentSessionId: string;
-}
-
-interface VibeSpawnLifecycleEvent extends VibeLifecycleBase {
-	action: "spawn";
-	cli: VibeCli;
-	agent: string;
-	childSessionFile: string;
-	createdAt: number;
-}
-
-interface VibeTurnLifecycleEvent extends VibeLifecycleBase {
-	action: "turn-started" | "turn-settled";
-	turn: number;
-}
-
-interface VibeTombstoneLifecycleEvent extends VibeLifecycleBase {
-	action: "tombstone";
-	reason: VibeTombstoneReason;
-}
-
-interface VibeTombstoneRevocationEvent extends VibeLifecycleBase {
-	action: "tombstone-revoked";
-	reason: "mode-exit";
-}
-
-type VibeLifecycleEvent =
-	| VibeSpawnLifecycleEvent
-	| VibeTurnLifecycleEvent
-	| VibeTombstoneLifecycleEvent
-	| VibeTombstoneRevocationEvent;
 
 interface VibeRestoreCandidate {
 	spawn: VibeSpawnLifecycleEvent;
@@ -156,6 +136,8 @@ interface VibeTurn {
 	trace: VibeTraceEntry[];
 	/** Total completed tool calls (trace may be narrower than this). */
 	toolCount: number;
+	/** The run returned but the worker still streams a continuation; `vibe_send` queues instead of steering. */
+	settling?: boolean;
 }
 
 interface VibeRecord {
@@ -165,6 +147,7 @@ interface VibeRecord {
 	parentSessionId: string;
 	parentSessionFile: string | null;
 	childSessionFile?: string;
+	sessionStorage?: SessionStorage;
 	agent: AgentDefinition;
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
@@ -197,64 +180,6 @@ interface VibeRecord {
 	terminalPersisted: boolean;
 }
 
-/**
- * Live per-session "screen" for rich rendering: what the worker is doing right
- * now (tool trace, current tool, streamed text tail) plus roster metadata.
- * Every string is already one-line sanitized.
- */
-export interface VibeScreenSnapshot {
-	id: string;
-	cli: VibeCli;
-	state: VibeSessionState;
-	model?: string;
-	turns: number;
-	queued: number;
-	/** Start of the in-flight turn, when running. */
-	turnStartedAt?: number;
-	/** Gist of the message that started the in-flight turn. */
-	turnMessage?: string;
-	currentTool?: string;
-	currentToolArgs?: string;
-	lastIntent?: string;
-	/** Completed tool calls of the in-flight turn, oldest first (tail). */
-	trace: string[];
-	/** Latest streamed worker text lines, oldest first. */
-	outputTail: string[];
-	lastActivity?: string;
-	lastActivityAt: number;
-}
-
-export interface VibeSpawnOutcome {
-	id: string;
-	jobId: string;
-}
-
-export interface VibeSendOutcome {
-	id: string;
-	/**
-	 * - `turn`: a new background turn was started (`jobId` set).
-	 * - `steered`: worker was mid-turn and streaming; delivered as steering.
-	 * - `queued`: worker was mid-turn but not steerable; drained into the next turn.
-	 */
-	mode: "turn" | "steered" | "queued";
-	jobId?: string;
-}
-
-export interface VibeKillOutcome {
-	id: string;
-	/** True when an in-flight turn job was cancelled along the way. */
-	cancelledTurn: boolean;
-}
-
-export interface VibeWaitOutcome {
-	/** Watched sessions whose snapshotted turn settled during (or before) the wait.
-	 * May overlap `stillRunning` when a queued follow-up turn already started. */
-	settled: Array<{ id: string; jobId: string; status: "completed" | "failed" | "cancelled"; resultText: string }>;
-	/** Watched sessions with a turn in flight when the wait returned. */
-	stillRunning: string[];
-	timedOut: boolean;
-}
-
 type VibeTeardownStatus = "pending" | "settled" | "failed";
 
 interface TrackedVibeTeardown {
@@ -281,7 +206,7 @@ function trackVibeTeardown(promise: Promise<unknown>, onError: (error: unknown) 
 
 /** Wait for cleanup only until the caller's shared absolute deadline. */
 async function waitForVibeTeardown(tasks: readonly TrackedVibeTeardown[], deadline: number): Promise<boolean> {
-	if (tasks.length === 0 || tasks.every(task => task.status() !== "pending")) return true;
+	if (tasks.every(task => task.status() !== "pending")) return true;
 	const remainingMs = deadline - Date.now();
 	if (remainingMs <= 0) return false;
 	const timeout = Promise.withResolvers<void>();
@@ -313,77 +238,6 @@ function matchesScope(record: VibeRecord, scope: VibeOwnerScope): boolean {
 		record.parentSessionFile === scope.parentSessionFile
 	);
 }
-
-function objectRecord(value: unknown): Record<string, unknown> | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	return value as Record<string, unknown>;
-}
-
-function parseLifecycleEvent(value: unknown): VibeLifecycleEvent | undefined {
-	const data = objectRecord(value);
-	if (!data || data.version !== VIBE_LIFECYCLE_VERSION) return undefined;
-	if (typeof data.id !== "string" || !data.id) return undefined;
-	if (typeof data.ownerId !== "string" || !data.ownerId) return undefined;
-	if (typeof data.parentSessionId !== "string" || !data.parentSessionId) return undefined;
-	const base: VibeLifecycleBase = {
-		version: VIBE_LIFECYCLE_VERSION,
-		id: data.id,
-		ownerId: data.ownerId,
-		parentSessionId: data.parentSessionId,
-	};
-	if (data.action === "spawn") {
-		const cli = data.cli === "fast" || data.cli === "good" ? data.cli : undefined;
-		if (!cli || typeof data.agent !== "string" || typeof data.childSessionFile !== "string") return undefined;
-		if (typeof data.createdAt !== "number" || !Number.isFinite(data.createdAt)) return undefined;
-		return {
-			...base,
-			action: "spawn",
-			cli,
-			agent: data.agent,
-			childSessionFile: data.childSessionFile,
-			createdAt: data.createdAt,
-		};
-	}
-	if (data.action === "turn-started" || data.action === "turn-settled") {
-		if (typeof data.turn !== "number" || !Number.isInteger(data.turn) || data.turn < 1) return undefined;
-		return { ...base, action: data.action, turn: data.turn };
-	}
-	if (data.action === "tombstone") {
-		const reason = data.reason;
-		if (
-			reason !== "explicit-kill" &&
-			reason !== "mode-exit" &&
-			reason !== "spawn-failed" &&
-			reason !== "unrecoverable"
-		) {
-			return undefined;
-		}
-		return { ...base, action: "tombstone", reason };
-	}
-	if (data.action === "tombstone-revoked" && data.reason === "mode-exit") {
-		return { ...base, action: "tombstone-revoked", reason: "mode-exit" };
-	}
-	return undefined;
-}
-
-/** Child ids claimed by valid Vibe spawn records from untrusted persisted JSON. */
-export function persistedVibeChildIds(entries: Iterable<unknown>): Set<string> {
-	const ids = new Set<string>();
-	for (const value of entries) {
-		const entry = objectRecord(value);
-		if (entry?.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-		const event = parseLifecycleEvent(entry.data);
-		if (
-			event?.action === "spawn" &&
-			/^[A-Za-z0-9_-]+$/.test(event.id) &&
-			event.childSessionFile === `${event.id}.jsonl`
-		) {
-			ids.add(event.id);
-		}
-	}
-	return ids;
-}
-
 /** Merge the monitor's rolling `recentTools` window (newest first) into the per-turn trace (oldest first). */
 function mergeTrace(turn: VibeTurn, progress: AgentProgress): void {
 	turn.toolCount = progress.toolCount;
@@ -423,21 +277,29 @@ export class VibeSessionRegistry {
 	/**
 	 * Insert a bare worker record without the spawn machinery. Test-only —
 	 * lets focused runtime tests attach an optional synthetic in-flight job.
+	 * Keyed like a real spawn in the `test-parent-session` scope (null file), so
+	 * id lookups (`vibe_wait` with named sessions, `vibe_kill`) resolve.
 	 */
 	registerRecordForTests(record: {
 		id: string;
 		cli?: VibeCli;
 		ownerId: string;
 		state?: VibeSessionState;
+		killed?: boolean;
 		jobId?: string;
 	}): void {
 		const now = Date.now();
-		this.#records.set(record.id, {
-			id: record.id,
-			cli: record.cli ?? "fast",
+		const scope: VibeOwnerScope = {
 			ownerId: record.ownerId,
 			parentSessionId: "test-parent-session",
 			parentSessionFile: null,
+		};
+		this.#records.set(scopeKey(scope, record.id), {
+			id: record.id,
+			cli: record.cli ?? "fast",
+			ownerId: record.ownerId,
+			parentSessionId: scope.parentSessionId,
+			parentSessionFile: scope.parentSessionFile,
 			agent: getBundledAgent("sonic")!,
 			state: record.state ?? "running",
 			createdAt: now,
@@ -447,13 +309,14 @@ export class VibeSessionRegistry {
 				: undefined,
 			queue: [],
 			turnCount: 0,
-			killed: false,
+			killed: record.killed ?? false,
 			suspended: false,
 			terminalPersisted: false,
 		});
 	}
 
 	readonly #records = new Map<string, VibeRecord>();
+	readonly #blockingWaits = new WeakMap<AgentSessionHandle, Map<string, () => boolean>>();
 	readonly #terminationTails = new Map<string, Promise<void>>();
 	readonly #terminatedScopes = new Set<string>();
 	#teardownGraceMs = VIBE_TEARDOWN_GRACE_MS;
@@ -502,7 +365,7 @@ export class VibeSessionRegistry {
 		if (!agent) {
 			throw new ToolError(`Bundled agent "${agentName}" for vibe cli "${cli}" is unavailable.`);
 		}
-		const agentModelOverrides = session.settings.get("task.agentModelOverrides");
+		const agentModelOverrides = cfgTaskAgentModelOverrides.get(session.settings);
 		// Same contract as the task spawn path: the expansion discards the role
 		// alias (`@task`, `@smol`), so patterns and role identity come from one
 		// call — the child's inherited retry-fallback chain is keyed off the role.
@@ -632,7 +495,7 @@ export class VibeSessionRegistry {
 		for (const record of pending) record.terminalPersisted = true;
 	}
 
-	#manager(session: ToolSession): AsyncJobManager {
+	#manager(session: ToolSession): AsyncJobManagerApi {
 		const manager = session.asyncJobManager;
 		if (!manager) {
 			throw new ToolError("Vibe sessions require async execution (no background job manager is available).");
@@ -666,10 +529,6 @@ export class VibeSessionRegistry {
 		return ids;
 	}
 
-	listIds(session: ToolSession): string[] {
-		return this.#listIds(this.ownerScope(session));
-	}
-
 	/** Ids of every live worker owned by `ownerId`, across all parent scopes (status-line tok/s aggregation). */
 	listIdsByOwner(ownerId: string): string[] {
 		const ids: string[] = [];
@@ -700,6 +559,7 @@ export class VibeSessionRegistry {
 			id: record.id,
 			cli: record.cli,
 			state: record.state,
+			killed: record.killed,
 			model: record.resolvedModel,
 			turns: record.turnCount,
 			queued: record.queue.length,
@@ -735,6 +595,7 @@ export class VibeSessionRegistry {
 	async #resolvePersistedChild(
 		parentSessionFile: string,
 		spawn: VibeSpawnLifecycleEvent,
+		sessionStorage: SessionStorage | undefined,
 		options?: { requireAgentMatch?: boolean },
 	): Promise<string | undefined> {
 		if (options?.requireAgentMatch !== false && spawn.agent !== VIBE_CLI_AGENT[spawn.cli]) return undefined;
@@ -746,7 +607,7 @@ export class VibeSessionRegistry {
 			return undefined;
 		}
 		try {
-			const persisted = await SessionManager.peekSessionInit(childSessionFile);
+			const persisted = await SessionManager.peekSessionInit(childSessionFile, sessionStorage);
 			return persisted?.init ? childSessionFile : undefined;
 		} catch {
 			return undefined;
@@ -795,6 +656,7 @@ export class VibeSessionRegistry {
 		id: string,
 		ownerId: string,
 		childSessionFile: string,
+		sessionStorage: SessionStorage | undefined,
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
 	): Promise<void> {
@@ -803,7 +665,10 @@ export class VibeSessionRegistry {
 		if (expected !== undefined && existing !== undefined && existing !== expected) return;
 		if (
 			existing &&
-			(existing.kind !== "sub" || existing.parentId !== ownerId || existing.sessionFile !== childSessionFile)
+			(existing.kind !== "sub" ||
+				existing.parentId !== ownerId ||
+				existing.sessionFile !== childSessionFile ||
+				agentTranscriptStorage(existing) !== sessionStorage)
 		) {
 			return;
 		}
@@ -826,6 +691,7 @@ export class VibeSessionRegistry {
 			parentId: ownerId,
 			session: null,
 			sessionFile: childSessionFile,
+			sessionStorage,
 			status: "aborted",
 		});
 	}
@@ -835,6 +701,7 @@ export class VibeSessionRegistry {
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
+		const sessionStorage = customSessionStorage(sessionManager.getStorage?.());
 		const scope = this.ownerScope(session);
 		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
 		const terminalIntents = new Map<string, VibeTombstoneReason>();
@@ -883,9 +750,11 @@ export class VibeSessionRegistry {
 		for (const id of terminalIntents.keys()) {
 			const spawn = allSpawns.get(id);
 			if (!spawn) continue;
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, { requireAgentMatch: false });
+			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage, {
+				requireAgentMatch: false,
+			});
 			if (!childSessionFile) continue;
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile);
+			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, sessionStorage);
 			this.#records.delete(scopeKey(scope, id));
 		}
 
@@ -893,7 +762,7 @@ export class VibeSessionRegistry {
 		for (const candidate of candidates.values()) {
 			const { spawn } = candidate;
 			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn);
+			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage);
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
@@ -902,6 +771,7 @@ export class VibeSessionRegistry {
 				existing?.kind === "sub" &&
 				existing.parentId === scope.ownerId &&
 				existing.sessionFile === childSessionFile &&
+				agentTranscriptStorage(existing) === sessionStorage &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
@@ -913,6 +783,7 @@ export class VibeSessionRegistry {
 					parentId: scope.ownerId,
 					session: null,
 					sessionFile: childSessionFile,
+					sessionStorage,
 					status: "parked",
 				});
 			}
@@ -923,6 +794,7 @@ export class VibeSessionRegistry {
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
+				sessionStorage,
 				agent,
 				modelOverride,
 				modelRole,
@@ -962,13 +834,15 @@ export class VibeSessionRegistry {
 		const manager = this.#manager(session);
 		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
-			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null));
+			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
+				sessionStorage: session.sessionManager?.getStorage?.(),
+				settings: session.settings,
+			});
 		}
 		const reservedIds = this.#persistedIds(session, scope);
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
-		const requestedName = args.name?.replace(/[^A-Za-z0-9_-]+/g, "").slice(0, 48);
-		const id = await session.agentOutputManager.allocate(requestedName || generateTaskName());
+		const id = await session.agentOutputManager.allocate(args.name);
 		const parentSessionFile = scope.parentSessionFile;
 		const childSessionName = `${id}.jsonl`;
 		const childSessionFile = parentSessionFile
@@ -982,6 +856,7 @@ export class VibeSessionRegistry {
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
 			childSessionFile,
+			sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
 			agent,
 			modelOverride,
 			modelRole,
@@ -1052,8 +927,9 @@ export class VibeSessionRegistry {
 
 		if (record.turn) {
 			const live = registered?.session;
-			if (live?.isStreaming) {
-				await live.steer(message);
+			// Steer only into the run this turn drives; a settling turn is waiting out a continuation.
+			if (live?.isStreaming && !record.turn.settling) {
+				await live.steer(message, undefined, { attribution: "agent" });
 				record.lastActivityAt = Date.now();
 				return { id: record.id, mode: "steered" };
 			}
@@ -1071,6 +947,18 @@ export class VibeSessionRegistry {
 		return { id: record.id, mode: "turn", jobId };
 	}
 
+	/** Whether the session's only executing tools are waits blocked on pause-gated workers. */
+	isBlockedOnPausedWorkers(session: AgentSessionHandle): boolean {
+		const waits = this.#blockingWaits.get(session);
+		if (!waits?.size) return false;
+		const pending = session.agent.state.pendingToolCalls;
+		if (pending.size === 0) return false;
+		for (const id of pending) {
+			if (!waits.get(id)?.()) return false;
+		}
+		return true;
+	}
+
 	/**
 	 * Block until one watched session's in-flight turn settles, the timeout
 	 * elapses, or `signal` aborts — `hub` wait semantics. Settled turns are
@@ -1079,7 +967,12 @@ export class VibeSessionRegistry {
 	 */
 	async wait(
 		session: ToolSession,
-		args: { sessions?: string[]; timeoutMs?: number; signal?: AbortSignal },
+		args: {
+			sessions?: string[];
+			timeoutMs?: number;
+			signal?: AbortSignal;
+			toolCallId?: string;
+		},
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
 		const manager = this.#manager(session);
@@ -1116,21 +1009,21 @@ export class VibeSessionRegistry {
 			return settled;
 		};
 
-		const runningJobs: AsyncJob[] = [];
-		for (const { jobId } of snapshots) {
+		const runningTurns: Array<{ record: VibeRecord; job: AsyncJob }> = [];
+		for (const { record, jobId } of snapshots) {
 			const job = manager.getJob(jobId);
-			if (job?.status === "running") runningJobs.push(job);
+			if (job?.status === "running") runningTurns.push({ record, job });
 		}
 
 		let waitEndedByTimeout = false;
-		if (runningJobs.length > 0 && collectSettled().length === 0) {
+		if (runningTurns.length > 0 && collectSettled().length === 0) {
 			const timeoutMs = Math.max(1, Math.trunc(args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS));
-			const watchedJobIds = runningJobs.map(job => job.id);
+			const watchedJobIds = runningTurns.map(({ job }) => job.id);
 			manager.watchJobs(watchedJobIds);
 			const { promise: timeoutPromise, resolve: timeoutResolve } = Promise.withResolvers<"timeout">();
 			const timeoutHandle = setTimeout(() => timeoutResolve("timeout"), timeoutMs);
 			const racePromises: Array<Promise<"settled" | "timeout" | "aborted">> = [
-				...runningJobs.map(job => job.promise.then(() => "settled" as const)),
+				...runningTurns.map(({ job }) => job.promise.then(() => "settled" as const)),
 				timeoutPromise,
 			];
 			let abortCleanup: (() => void) | undefined;
@@ -1145,9 +1038,28 @@ export class VibeSessionRegistry {
 				}
 				racePromises.push(abortPromise);
 			}
+			const { toolCallId } = args;
+			let waits: Map<string, () => boolean> | undefined;
 			try {
+				const owner = toolCallId === undefined ? undefined : session.getAgentSession?.();
+				if (owner && toolCallId !== undefined) {
+					waits = this.#blockingWaits.get(owner);
+					if (!waits) this.#blockingWaits.set(owner, (waits = new Map()));
+					waits.set(
+						toolCallId,
+						() =>
+							!args.signal?.aborted &&
+							runningTurns.every(
+								({ record, job }) =>
+									record.turn?.jobId === job.id &&
+									manager.getJob(job.id)?.status === "running" &&
+									this.#registeredAgent(record)?.session?.agent.isPaused === true,
+							),
+					);
+				}
 				waitEndedByTimeout = (await Promise.race(racePromises)) === "timeout";
 			} finally {
+				if (toolCallId !== undefined) waits?.delete(toolCallId);
 				manager.unwatchJobs(watchedJobIds);
 				clearTimeout(timeoutHandle);
 				abortCleanup?.();
@@ -1155,7 +1067,7 @@ export class VibeSessionRegistry {
 		}
 
 		const settled = collectSettled();
-		manager.acknowledgeDeliveries(settled.map(entry => entry.jobId));
+		manager.consumeJobResults(settled.map(entry => entry.jobId));
 		// Current in-flight state, independent of the snapshot: a session whose
 		// watched turn settled may already be mid queued follow-up.
 		const stillRunning = watched.filter(record => record.turn !== undefined).map(record => record.id);
@@ -1163,7 +1075,7 @@ export class VibeSessionRegistry {
 	}
 
 	/** Detach one parent's process-local workers without tombstoning their persisted conversations. */
-	async suspendScope(scope: VibeOwnerScope, manager?: AsyncJobManager): Promise<number> {
+	async suspendScope(scope: VibeOwnerScope, manager?: AsyncJobManagerApi): Promise<number> {
 		const records = [...this.#records.values()].filter(record => matchesScope(record, scope));
 		const teardown = records.map(record => ({
 			record,
@@ -1286,7 +1198,7 @@ export class VibeSessionRegistry {
 
 	async #killRecord(
 		record: VibeRecord,
-		manager: AsyncJobManager | undefined,
+		manager: AsyncJobManagerApi | undefined,
 		session: VibeParentSession,
 		reason: VibeTombstoneReason,
 		persistTerminal = true,
@@ -1385,9 +1297,16 @@ export class VibeSessionRegistry {
 	): Promise<void> {
 		if (!record.childSessionFile) return;
 		try {
-			const persisted = await SessionManager.peekSessionInit(record.childSessionFile);
+			const persisted = await SessionManager.peekSessionInit(record.childSessionFile, record.sessionStorage);
 			if (persisted?.init) {
-				await this.#markTerminalRef(record.id, record.ownerId, record.childSessionFile, expected, teardownDeadline);
+				await this.#markTerminalRef(
+					record.id,
+					record.ownerId,
+					record.childSessionFile,
+					record.sessionStorage,
+					expected,
+					teardownDeadline,
+				);
 			}
 		} catch (error) {
 			logger.warn("vibe: failed to retain terminal worker transcript", {
@@ -1422,15 +1341,16 @@ export class VibeSessionRegistry {
 	): Promise<ExecutorOptions> {
 		const sessionFile = session.getSessionFile();
 		const sessionArtifactsDir = sessionFile ? sessionFile.slice(0, -6) : null;
-		const artifactsDir = sessionArtifactsDir ?? path.join(os.tmpdir(), `op-vibe-${Snowflake.next()}`);
+		const artifactsDir = sessionArtifactsDir ?? path.join(os.tmpdir(), `omp-vibe-${Snowflake.next()}`);
 		await fs.mkdir(artifactsDir, { recursive: true });
 		if (!sessionArtifactsDir) registerArtifactsDir(artifactsDir);
-		const localProtocolOptions: LocalProtocolOptions = session.localProtocolOptions ?? {
-			getArtifactsDir: session.getArtifactsDir ?? (() => null),
-			getSessionId: session.getSessionId ?? (() => null),
-		};
+		const localProtocolOptions = sessionLocalProtocolOptions(session);
+		// Same exact-name pool task dispatch and persisted revival apply, so a
+		// worker is restricted from its first turn, not only after a revive.
+		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
 		return {
 			cwd: session.cwd,
+			costGate: session.costGate,
 			agent: record.agent,
 			task: message,
 			assignment: message,
@@ -1444,31 +1364,45 @@ export class VibeSessionRegistry {
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
+			sessionStorage: record.sessionStorage,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
-			enableLsp: (session.enableLsp ?? true) && session.settings.get("task.enableLsp"),
+			enableLsp: session.enableLsp ?? true,
 			signal,
 			eventBus: session.eventBus,
+			subagentEventBus: session.subagentEventBus,
 			onProgress,
 			authStorage: session.authStorage,
 			modelRegistry: session.modelRegistry,
 			settings: session.settings,
+			asyncJobManager: session.asyncJobManager,
+			backgroundLifecycle: session.backgroundLifecycle,
+			timedPromotion: session.timedPromotion,
+			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
-			contextFiles: session.contextFiles?.filter(file => path.basename(file.path).toLowerCase() !== "agents.md"),
+			mcpToolScope: session.mcpToolScope,
+			mcpServers: session.mcpServers,
+			contextFiles: session.contextFiles,
+			noContextFiles: session.noContextFiles,
 			skills: [...(session.skills ?? [])],
 			workspaceTree: session.workspaceTree,
 			promptTemplates: session.promptTemplates,
 			rules: session.rules,
 			preloadedExtensionPaths: session.extensionPaths,
+			preloadedPreparedExtensions: session.preparedExtensions,
 			preloadedCustomToolPaths: session.customToolPaths,
 			localProtocolOptions,
 			parentArtifactManager: session.getArtifactManager?.() ?? undefined,
 			parentHindsightSessionState: session.getHindsightSessionState?.(),
 			parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 			parentTelemetry: session.getTelemetry?.(),
-			parentEvalSessionId: session.getEvalSessionId?.() ?? undefined,
 			parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+			rootSessionId: spawnRootSessionId(session),
+			parentPromptCacheKey: session.getPromptCacheKey?.(),
 			parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
+			oauthAccountPools: Object.hasOwn(agentAccountPools, record.agent.name)
+				? agentAccountPools[record.agent.name]
+				: undefined,
 			keepAlive: true,
 		};
 	}
@@ -1476,7 +1410,7 @@ export class VibeSessionRegistry {
 	/** Register one background job that runs a single worker turn and self-delivers its result. */
 	#registerTurnJob(
 		session: ToolSession,
-		manager: AsyncJobManager,
+		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		message: string,
 		options: { first: boolean },
@@ -1536,12 +1470,13 @@ export class VibeSessionRegistry {
 								signal,
 								onProgress,
 								eventBus: session.eventBus,
+								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
 							});
-					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result);
+					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;
-					await this.#finishTurn(session, manager, record, ownJobId);
+					await this.#finishTurn(session, manager, record, ownJobId, signal);
 					const reason = error instanceof Error ? error.message : String(error);
 					record.lastActivity = firstLine(`turn failed: ${reason}`);
 					throw new VibeTurnError(
@@ -1559,10 +1494,35 @@ export class VibeSessionRegistry {
 	/** Post-turn bookkeeping shared by success and failure paths: clear the in-flight turn, flush the queue. */
 	async #finishTurn(
 		session: ToolSession,
-		manager: AsyncJobManager,
+		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		settledJobId: string,
+		signal: AbortSignal,
 	): Promise<void> {
+		// A message injected as the run ended (a peer message, an advisor note) can leave the worker
+		// streaming a continuation; judged mid-stream, its `running` ref reads as unrecoverable (#16490).
+		const continuing = record.killed || record.suspended ? undefined : this.#registeredAgent(record);
+		const live = continuing?.status === "running" ? continuing.session : undefined;
+		if (live) {
+			const idle = Promise.withResolvers<void>();
+			const unsubscribe = live.subscribeRunState(state => {
+				if (state === "idle") idle.resolve();
+			});
+			// A disposed session can drop its listeners without reporting idle; its ref detaching ends the wait too.
+			const unwatch = AgentRegistry.global().onChange(() => {
+				if (this.#registeredAgent(record)?.session !== live) idle.resolve();
+			});
+			try {
+				if (live.isStreaming) {
+					if (record.turn) record.turn.settling = true;
+					// Cancelled (kill, shutdown): judge the worker as it stands.
+					await untilAborted(signal, () => idle.promise).catch(() => undefined);
+				}
+			} finally {
+				unsubscribe();
+				unwatch();
+			}
+		}
 		record.lastJobId = settledJobId;
 		record.turn = undefined;
 		record.live = undefined;
@@ -1608,14 +1568,15 @@ export class VibeSessionRegistry {
 	/** Format a settled turn into the self-delivering result text (activity trace + response). */
 	async #settleTurn(
 		session: ToolSession,
-		manager: AsyncJobManager,
+		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		turn: VibeTurn,
 		settledJobId: string,
 		turnIndex: number,
 		result: SingleResult,
-	): Promise<string> {
-		await this.#finishTurn(session, manager, record, settledJobId);
+		signal: AbortSignal,
+	): Promise<AsyncJobRunResult> {
+		await this.#finishTurn(session, manager, record, settledJobId, signal);
 		const failed = result.exitCode !== 0 || result.aborted === true;
 		const status = result.aborted ? "aborted" : failed ? "failed" : "completed";
 		record.lastActivity = firstLine(
@@ -1673,7 +1634,10 @@ export class VibeSessionRegistry {
 			].join("\n");
 		}
 		if (failed) throw new VibeTurnError(text);
-		return text;
+		// A vibe turn job's id is never the agent id, so the delivery names the
+		// agent's handles. A follow-up turn that ends in prose writes no
+		// `<id>.md`, leaving an earlier turn's output under `agent://<id>`.
+		return { text, agentOutputPublished: result.outputPath !== undefined };
 	}
 }
 
@@ -1697,7 +1661,7 @@ export function aggregateVibeWorkerTokensPerSecond(ownerId: string): number | nu
 	for (const id of ids) {
 		const workerSession = registry.get(id)?.session;
 		if (!workerSession?.isStreaming) continue;
-		const rate = calculateTokensPerSecond(workerSession.state.messages, true);
+		const rate = calculateTokensPerSecond(workerSession.messages, true);
 		if (rate !== null) {
 			total += rate;
 			any = true;

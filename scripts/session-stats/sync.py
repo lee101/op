@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Sync ~/.op/agent/sessions/**/*.jsonl into ~/.op/stats.db (ss_* tables).
+Sync ~/.omp/agent/sessions/**/*.jsonl into ~/.omp/stats.db (ss_* tables).
 
 Incremental: per-file byte offset + mtime is tracked in ss_sessions. Only new
 bytes are parsed on re-runs. Tokenization (o200k_base) and the hashline edit
@@ -40,6 +40,8 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sloppy_history import is_colon_sloppy
+
 try:
     import tiktoken
 except ImportError:
@@ -49,8 +51,8 @@ except ImportError:
 # --------------------------------------------------------------------------- #
 # Config
 
-SESSIONS_ROOT = Path.home() / ".op" / "agent" / "sessions"
-DB_PATH = Path.home() / ".op" / "stats.db"
+SESSIONS_ROOT = Path.home() / ".omp" / "agent" / "sessions"
+DB_PATH = Path.home() / ".omp" / "stats.db"
 TOKENIZER_NAME = "o200k_base"
 SCHEMA_VERSION = 3
 # Bump whenever parse_hashline_input / find_longest_repeat / duplicated_anchors
@@ -654,6 +656,66 @@ class SessionRecords:
     file_mtime: int = 0
 
 
+def _apply_header_event(meta: dict, ev: dict, seq: int) -> None:
+    """Fold a session-header line into `meta`.
+
+    Current sessions open with a rewritable `title` slot (seq 0) followed by
+    the `session` entry (seq 1); older files start with the `session` entry.
+    The slot title is the live one, so it wins over the header's initial title.
+    """
+    kind = ev.get("type")
+    if kind == "title" and seq == 0:
+        meta["title"] = ev.get("title")
+    elif kind == "session" and seq <= 1:
+        meta["session_uuid"] = ev.get("id")
+        meta["version"] = ev.get("version")
+        meta["title"] = meta["title"] or ev.get("title")
+        meta["cwd"] = ev.get("cwd")
+        meta["started_at"] = parse_iso_ms(ev.get("timestamp")) or None
+
+
+def backfill_session_headers(conn: sqlite3.Connection) -> None:
+    """Fill header metadata for rows synced before title-slot sessions were parsed.
+
+    Only reads the first two lines of each headerless file, so it stays cheap
+    for files that genuinely have no header.
+    """
+    rows = conn.execute(
+        "SELECT session_file FROM ss_sessions WHERE session_uuid IS NULL"
+    ).fetchall()
+    updates = []
+    for (session_file,) in rows:
+        meta = {"session_uuid": None, "version": None, "title": None, "cwd": None, "started_at": None}
+        try:
+            with open(session_file, "rb") as f:
+                for seq, raw in enumerate(f):
+                    if seq > 1:
+                        break
+                    try:
+                        _apply_header_event(meta, json.loads(raw), seq)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            continue
+        if meta["session_uuid"] is not None:
+            updates.append(
+                (
+                    meta["session_uuid"],
+                    meta["version"],
+                    meta["title"],
+                    meta["cwd"],
+                    meta["started_at"],
+                    session_file,
+                )
+            )
+    conn.executemany(
+        "UPDATE ss_sessions SET session_uuid=?, version=?, title=COALESCE(?, title), "
+        "cwd=?, started_at=COALESCE(started_at, ?) WHERE session_file=?",
+        updates,
+    )
+    print(f"-> backfilled headers:   {len(updates)}/{len(rows)}", file=sys.stderr)
+
+
 def parse_file(
     path: Path,
     starting_offset: int,
@@ -702,17 +764,17 @@ def parse_file(
                 except json.JSONDecodeError:
                     seq += 1
                     continue
+                # A `\uD83D` escape without its pair decodes to a lone surrogate, which
+                # SQLite's UTF-8 encoding rejects; only such lines pay for the scrub.
+                if b"\\ud" in raw or b"\\uD" in raw:
+                    ev = _scrub_surrogates(ev)
 
                 kind = ev.get("type")
                 ts = parse_iso_ms(ev.get("timestamp"))
                 entry_id = ev.get("id")
 
-                if kind == "session" and seq == 0:
-                    rec.session_meta["session_uuid"] = ev.get("id")
-                    rec.session_meta["version"] = ev.get("version")
-                    rec.session_meta["title"] = ev.get("title")
-                    rec.session_meta["cwd"] = ev.get("cwd")
-                    rec.session_meta["started_at"] = ts or None
+                if kind in ("title", "session") and seq <= 1:
+                    _apply_header_event(rec.session_meta, ev, seq)
                 elif kind == "message":
                     msg = ev.get("message") or {}
                     role = msg.get("role")
@@ -739,6 +801,17 @@ def parse_file(
             row[field_idx] = n
         rec.pending_tokens.clear()
     return rec
+
+
+def _scrub_surrogates(value):
+    """`value` with every lone UTF-16 surrogate in its strings replaced by U+FFFD."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [_scrub_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub_surrogates(v) for k, v in value.items()}
+    return value
 
 
 def _parse_worker(item: tuple[Path, bool, int, int]) -> SessionRecords | None:
@@ -844,10 +917,10 @@ def _ingest_edit_call(rec, sf, seq, ts, call_id, arg_obj, arg_json) -> None:
     # Stub call row (success + warnings come from toolResult later).
     rec.edit_calls.append((sf, call_id, seq, ts, raw_input_len, EDIT_PARSER_VERSION))
 
-    if not any(
+    if is_colon_sloppy(input_str) or not any(
         line.startswith(("¶", "§")) for line in input_str.lstrip("\ufeff").splitlines()
     ):
-        # Vim-mode or other shape — no sections to record.
+        # This table is hashline-only. A raw sloppy source row beginning with ¶ or § is not a section.
         return
 
     sections = parse_hashline_input(input_str)
@@ -1159,6 +1232,7 @@ def main() -> int:
     )
 
     conn = open_db()
+    backfill_session_headers(conn)
     state = existing_state(conn)
     print(f"-> known sessions in db: {len(state)}", file=sys.stderr)
 

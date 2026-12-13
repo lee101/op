@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { ProviderResponseError } from "@openpaths/ai/error";
-import { mapH2TransportError } from "@openpaths/ai/providers/cursor";
+import { ProviderResponseError } from "@oh-my-pi/pi-ai/error";
+import { mapH2TransportError } from "@oh-my-pi/pi-ai/providers/cursor";
 
 const BASE_URL = "https://api2.cursor.sh";
 
@@ -14,7 +14,7 @@ describe("mapH2TransportError", () => {
 		expect(err.kind).toBe("runtime");
 		expect(err.message).toContain(BASE_URL);
 		expect(err.message).toContain("ALPN");
-		expect(err.message).toContain("providers.cursor.baseUrl");
+		expect(err.message).toContain("RunSSE/BidiAppend");
 		expect(err.cause).toBe(raw);
 	});
 

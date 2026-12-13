@@ -6,10 +6,10 @@
  *
  * Replays a scripted streaming turn on every guest prompt, ticks subagent
  * progress on the bus every 2s, and answers fetch-transcript with byte slices
- * of the fixture JSONL — exactly the frames a real `op /collab` host emits.
+ * of the fixture JSONL — exactly the frames a real `omp /collab` host emits.
  */
 
-import type { AgentSnapshot, HostFrame, SessionEntry, SessionState, WireFrame } from "@openpaths/wire";
+import type { AgentSnapshot, HostFrame, SessionEntry, SessionState, WireFrame } from "@oh-my-pi/pi-wire";
 import { generateRoomKey, importRoomKey, open, seal } from "../src/lib/codec";
 import { COLLAB_PROTO, formatCollabLink, generateRoomId, packEnvelope, unpackEnvelope } from "../src/lib/link";
 import {
@@ -23,30 +23,13 @@ import {
 	type ScriptedStep,
 	subagentTranscriptJsonl,
 } from "./fixture";
-import { startLocalRelay } from "./local-relay";
+import { parsePortFlag, startLocalRelay } from "./local-relay";
 
-const DEFAULT_PORT = 7466;
 const STEP_INTERVAL_MS = 40;
 const TICK_INTERVAL_MS = 2_000;
 const AGENTS_SNAPSHOT_EVERY = 5;
 
-function parsePort(argv: string[]): number {
-	let raw: string | undefined;
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--port") raw = argv[i + 1];
-		else if (arg.startsWith("--port=")) raw = arg.slice("--port=".length);
-	}
-	if (raw === undefined) return DEFAULT_PORT;
-	const port = Number(raw);
-	if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-		console.error(`mock-host: invalid --port ${raw}`);
-		process.exit(1);
-	}
-	return port;
-}
-
-const port = parsePort(Bun.argv.slice(2));
+const port = parsePortFlag(Bun.argv.slice(2), "mock-host", 1);
 const relay = startLocalRelay(port);
 const roomId = generateRoomId();
 const rawKey = generateRoomKey();

@@ -1,74 +1,117 @@
-/**
- * Contract: the print-mode assistant-error/aborted exit path MUST run the
- * awaited `session.dispose()` (which contains the bounded browser reaper
- * `releaseTabsForOwner`) before terminating the process. It previously called
- * `process.exit(1)` ahead of the `dispose()` at the end of `runPrintMode`, so
- * an OP-owned Chromium survived the exit (issue #5643).
- */
-import { describe, expect, it, spyOn } from "bun:test";
-import type { AssistantMessage } from "@openpaths/ai";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
 import { runPrintMode } from "../../src/modes/print-mode";
 import type { AgentSession } from "../../src/session/agent-session";
+import { SessionManager } from "../../src/session/session-manager";
 import * as telemetryExport from "../../src/telemetry-export";
 
-/** Stand-in for `process.exit`: it terminates, so nothing after it should run. */
-class ProcessExit extends Error {
-	constructor(readonly code: number) {
-		super(`process.exit(${code})`);
-	}
+function session(message: AssistantMessage, overrides: Partial<AgentSession>) {
+	return {
+		subscribe: () => {},
+		settings: Settings.isolated(),
+		sessionManager: SessionManager.inMemory(),
+		getLastAssistantMessage: () => message,
+		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
+		prepareForHeadlessAdvisorDrain: () => {},
+		waitForIdle: async () => {},
+		setTextOutputCommitted: () => {},
+		waitForAdvisorCatchup: async () => true,
+		prompt: async () => {},
+		...overrides,
+	} as unknown as AgentSession;
 }
 
-describe("print-mode error exit disposes the session before exit", () => {
-	it("disposes on the assistant-error path before process.exit(1)", async () => {
-		const order: string[] = [];
-		const errorMsg: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "openai-responses",
-			provider: "openai",
-			model: "gpt-test",
-			usage: {} as AssistantMessage["usage"],
-			stopReason: "error",
-			errorMessage: "boom",
-			timestamp: 1,
-		};
-		const session = {
-			extensionRunner: undefined,
-			subscribe: () => {},
-			settings: { get: () => false },
-			sessionManager: { buildSessionContext: () => ({ messages: [] }), getEntries: () => [] },
-			state: { messages: [errorMsg] },
-			getLastAssistantMessage: () => errorMsg,
-			prepareForHeadlessAdvisorDrain: () => {},
-			setTextOutputCommitted: () => {},
-			waitForAdvisorCatchup: async () => {
-				order.push("catchup");
-				return true;
-			},
-			dispose: async () => {
-				order.push("dispose");
-			},
-		} as unknown as AgentSession;
+const terminalMessage: Omit<AssistantMessage, "stopReason"> = {
+	role: "assistant",
+	api: "openai-responses",
+	provider: "openai",
+	model: "gpt-test",
+	content: [],
+	timestamp: 1,
+	usage: {} as AssistantMessage["usage"],
+};
 
-		const flushSpy = spyOn(telemetryExport, "flushTelemetryExport").mockImplementation(async () => {
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+describe("print mode shutdown (#11498)", () => {
+	it("disposes on the assistant-error path before returning exit code 1", async () => {
+		const order: string[] = [];
+		const failed = session(
+			{ ...terminalMessage, stopReason: "error", errorMessage: "boom" },
+			{
+				waitForAdvisorCatchup: async () => {
+					order.push("catchup");
+					return true;
+				},
+				dispose: async () => {
+					order.push("dispose");
+				},
+			},
+		);
+		spyOn(telemetryExport, "flushTelemetryExport").mockImplementation(async () => {
 			order.push("flush");
 		});
-		const exitSpy = spyOn(process, "exit").mockImplementation(((code: number) => {
-			order.push("exit");
-			throw new ProcessExit(code);
-		}) as never);
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation((() => true) as never);
+		const stderrLines: string[] = [];
+		spyOn(process.stderr, "write").mockImplementation(chunk => {
+			order.push("stderr");
+			stderrLines.push(String(chunk));
+			return true;
+		});
+		expect(await runPrintMode(failed, { mode: "text", messages: ["continue"] })).toBe(1);
 
-		try {
-			await runPrintMode(session, { mode: "text" });
-		} catch (err) {
-			if (!(err instanceof ProcessExit)) throw err;
-		} finally {
-			exitSpy.mockRestore();
-			stderrSpy.mockRestore();
-			flushSpy.mockRestore();
+		// "Working..." (the text-mode admission indicator) precedes the
+		// terminal error line; dispose still lands before the error stderr.
+		expect(order).toEqual(["stderr", "catchup", "flush", "dispose", "stderr"]);
+		expect(stderrLines.join("")).toContain("boom");
+	});
+
+	// Windows cannot deliver a catchable SIGTERM via process.kill: libuv terminates the process outright.
+	it.skipIf(process.platform === "win32")("disposes an active print session before SIGTERM exits", async () => {
+		using tempDir = TempDir.createSync("omp-print-signal-");
+		const marker = tempDir.join("disposed");
+		const fixture = path.join(import.meta.dir, "..", "fixtures", "print-mode-signal.js");
+		const child = Bun.spawn([process.execPath, fixture, marker], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const exitCode = await child.exited;
+		const stderr = await new Response(child.stderr).text();
+		const markerFile = Bun.file(marker);
+
+		if (!(await markerFile.exists())) {
+			throw new Error(`Print session was not disposed before signal exit ${exitCode}: ${stderr}`);
 		}
+		expect(await markerFile.text()).toBe("sigterm");
+	});
 
-		expect(order).toEqual(["catchup", "flush", "dispose", "exit"]);
+	it("defers to signal shutdown instead of reporting an ordinary failure when a signal aborts the turn", async () => {
+		let signalCallback: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
+		let disposeReason: postmortem.Reason | "dispose" | undefined;
+		const aborted = session(
+			{ ...terminalMessage, stopReason: "aborted", errorMessage: "Request aborted" },
+			{
+				prompt: async () => {
+					await signalCallback!(postmortem.Reason.SIGTERM);
+					return true;
+				},
+				dispose: async options => {
+					disposeReason ??= options?.reason ?? "dispose";
+				},
+			},
+		);
+		spyOn(postmortem, "register").mockImplementation((_id, callback) => {
+			signalCallback = callback;
+			return () => {};
+		});
+		spyOn(process.stderr, "write").mockReturnValue(true);
+		expect(await runPrintMode(aborted, { mode: "text", initialMessage: "go" })).toBe(0);
+
+		expect(disposeReason).toBe(postmortem.Reason.SIGTERM);
 	});
 });

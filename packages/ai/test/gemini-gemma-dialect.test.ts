@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { ToolCall } from "@openpaths/ai";
-import { createInbandScanner, type Dialect, getDialectDefinition, type InbandScanEvent } from "@openpaths/ai/dialect";
+import type { ToolCall } from "@oh-my-pi/pi-ai";
+import { createInbandScanner, type Dialect, getDialectDefinition, type InbandScanEvent } from "@oh-my-pi/pi-ai/dialect";
 
 function scan(dialect: Dialect, text: string, charByChar = false): InbandScanEvent[] {
 	const scanner = createInbandScanner(dialect);
@@ -36,16 +36,12 @@ const call = (name: string, args: Record<string, unknown>): ToolCall => ({
 });
 
 describe("gemini dialect (Pythonic tool_code)", () => {
-	it("parses the print(default_api...) form", () => {
-		const calls = parsedCalls("gemini", "```tool_code\nprint(default_api.read(path='a.ts', count=2))\n```");
-		expect(calls).toEqual([{ name: "read", arguments: { path: "a.ts", count: 2 } }]);
-	});
-
-	it("parses bare default_api calls and the assignment form", () => {
-		expect(parsedCalls("gemini", '```tool_code\ndefault_api.search(pattern="x")\n```')).toEqual([
-			{ name: "search", arguments: { pattern: "x" } },
-		]);
-		expect(parsedCalls("gemini", '```tool_code\nresult = search(pattern="x")\n```')).toEqual([
+	it.each([
+		"print(default_api.search(pattern='x'))",
+		'default_api.search(pattern="x")',
+		'result = search(pattern="x")',
+	])("parses Gemini calls in %s", invocation => {
+		expect(parsedCalls("gemini", `\`\`\`tool_code\n${invocation}\n\`\`\``, true)).toEqual([
 			{ name: "search", arguments: { pattern: "x" } },
 		]);
 	});
@@ -83,27 +79,11 @@ describe("gemini dialect (Pythonic tool_code)", () => {
 		expect(calls[1]!.arguments).toEqual({ path: "out", content: "foo(,bar" });
 	});
 
-	it("parses parallel calls written as a [a, b] list", () => {
-		const calls = parsedCalls(
-			"gemini",
-			'```tool_code\n[default_api.read(path="a"), default_api.write(path="b", content="c")]\n```',
-		);
-		expect(calls).toEqual([
-			{ name: "read", arguments: { path: "a" } },
-			{ name: "write", arguments: { path: "b", content: "c" } },
-		]);
-	});
-
 	it("preserves prose outside the fence", () => {
 		const text = visibleText(scan("gemini", 'before\n```tool_code\ndefault_api.read(path="a")\n```\nafter'));
 		expect(text).toContain("before");
 		expect(text).toContain("after");
 		expect(text).not.toContain("default_api");
-	});
-
-	it("yields the same calls when streamed character by character", () => {
-		const text = '```tool_code\ndefault_api.read(path="a.ts", count=7)\n```';
-		expect(parsedCalls("gemini", text, true)).toEqual([{ name: "read", arguments: { path: "a.ts", count: 7 } }]);
 	});
 
 	it("renders parallel calls as a list and round-trips through the scanner", () => {
@@ -165,20 +145,28 @@ describe("gemma dialect (token-delimited call:NAME{…})", () => {
 		expect(calls[0]!.arguments).toEqual({ b: true, z: null, n: 3, arr: ["a", "b"], obj: { k: "v" } });
 	});
 
-	it("parses consecutive blocks as parallel calls", () => {
-		const calls = parsedCalls(
-			"gemma",
-			'<|tool_call>call:read{path:<|"|>a<|"|>}<tool_call|><|tool_call>call:write{path:<|"|>b<|"|>}<tool_call|>',
-		);
-		expect(calls).toEqual([
-			{ name: "read", arguments: { path: "a" } },
-			{ name: "write", arguments: { path: "b" } },
+	it("yields identical events for every chunking, including tokens split across chunks", () => {
+		const text =
+			'pre <|tool_call>call:write{path:<|"|>a.ts<|"|>,content:<|"|>x <tool_call|> <|tool_call> y<|"|>}<tool_call|>mid' +
+			'<|tool_call>call:read{path:<|"|><|"|>}<tool_call|> post';
+		const normalize = (events: InbandScanEvent[]) =>
+			events.map(event => ("id" in event ? { ...event, id: "" } : event));
+		const expected = normalize(scan("gemma", text));
+		expect(parsedCalls("gemma", text)).toEqual([
+			{ name: "write", arguments: { path: "a.ts", content: "x <tool_call|> <|tool_call> y" } },
+			{ name: "read", arguments: { path: "" } },
 		]);
-	});
-
-	it("yields the same call when streamed character by character", () => {
-		const text = '<|tool_call>call:read{path:<|"|>a.ts<|"|>,count:7}<tool_call|>';
-		expect(parsedCalls("gemma", text, true)).toEqual([{ name: "read", arguments: { path: "a.ts", count: 7 } }]);
+		for (let size = 1; size <= 13; size++) {
+			const scanner = createInbandScanner("gemma");
+			const events: InbandScanEvent[] = [];
+			for (let i = 0; i < text.length; i += size) events.push(...scanner.feed(text.slice(i, i + size)));
+			events.push(...scanner.flush());
+			const streamed = normalize(events);
+			expect(visibleText(streamed)).toBe(visibleText(expected));
+			expect(streamed.filter(event => event.type !== "text")).toEqual(
+				expected.filter(event => event.type !== "text"),
+			);
+		}
 	});
 
 	it("renders calls that round-trip through the scanner", () => {

@@ -1,4 +1,4 @@
-"""Host tools exposed to the agent through `op_rpc.host_tool`.
+"""Host tools exposed to the agent through `omp_rpc.host_tool`.
 
 The agent uses these for any side effect that touches GitHub, the
 reproduction transcript store, or the orchestrator's bookkeeping.
@@ -14,12 +14,12 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
 
-from op_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
+from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
 from robomp import persona
 from robomp.config import Settings
@@ -27,7 +27,7 @@ from robomp.db import Database, IssueState, issue_key
 from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
-from robomp.issue_index import parse_search_query
+from robomp.issue_index import entry_state, parse_search_query
 from robomp.sandbox import (
     GitTransport,
     Workspace,
@@ -44,6 +44,7 @@ from robomp.sandbox import (
 log = logging.getLogger(__name__)
 _PRE_PR_FIX_COMMAND = ("bun", "run", "fix")
 _PRE_PR_CHECK_COMMAND = ("bun", "check")
+_PRE_PR_TEST_COMMAND = ("bun", "run", "test")
 _BUN_INSTALL_COMMAND = ("bun", "install", "--frozen-lockfile", "--ignore-scripts")
 _BUN_INSTALL_TIMEOUT_SECONDS = 300.0
 _REPO_COMMAND_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
@@ -57,6 +58,11 @@ _AGENT_HOME = Path("/srv/agent-home")
 _PRE_PR_FIX_TIMEOUT_SECONDS = 600.0
 _PRE_PR_CHECK_TIMEOUT_SECONDS = 600.0
 _PRE_PR_CHECK_MAX_OUTPUT = 12_000
+# The suite is the slowest gate by an order of magnitude — CI splits this repo's
+# run across five 20-25 minute jobs — so it gets its own budget rather than
+# sharing the formatter/typecheck one.
+_PRE_PR_TEST_TIMEOUT_SECONDS = 3600.0
+_DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 @dataclass(slots=True)
@@ -64,7 +70,7 @@ class AbortController:
     """Mutable handoff between the `abort_task` host tool and the worker.
 
     `signal()` is called from the host-tool thread to request an irrecoverable
-    teardown of the op subprocess. The worker pre-populates `stop` with a
+    teardown of the omp subprocess. The worker pre-populates `stop` with a
     thread-safe terminator (the same one used for queue cancellation and the
     hard-timeout watchdog), and inspects `triggered` after `prompt_and_wait`
     unblocks to decide whether the resulting `RpcError` is an intentional
@@ -88,6 +94,18 @@ class AbortController:
 
 
 @dataclass(slots=True, frozen=True)
+class ReleaseToolContext:
+    """Release identity and remote-drift snapshot for host tools."""
+
+    repo: str
+    tag: str
+    version: str
+    key: str
+    expected_sha: str
+    default_branch: str
+
+
+@dataclass(slots=True, frozen=True)
 class ToolBindings:
     """Per-task closure that the host tools capture."""
 
@@ -95,7 +113,7 @@ class ToolBindings:
     github: GitHubBackend
     git_transport: GitTransport
     repo: RepoInfo
-    issue: IssueInfo
+    issue: IssueInfo | None
     workspace: Workspace
     loop: asyncio.AbstractEventLoop
     author_name: str
@@ -120,18 +138,28 @@ class ToolBindings:
     # authorizes implementation. Gates first-PR creation on non-bug/doc issues.
     impl_authorized: bool = False
     slot_uid: int | None = None
-    # Set by the worker before launching op. Carries the abort-task signal
+    # Set by the worker before launching omp. Carries the abort-task signal
     # back out to the worker; `None` for unit tests that exercise tools
     # without a live RpcClient.
     abort: AbortController | None = None
+    release: ReleaseToolContext | None = None
+    # Tool call ids whose `execute()` was entered, recorded by the wrapper in
+    # `build`. The worker consults it on an errored `tool_execution_end` to
+    # tell calls rejected before `execute()` (no audit row yet) from failures
+    # `execute()` already audited, then drops the id.
+    entered_tool_calls: set[str] = field(default_factory=set)
 
     @property
     def issue_key(self) -> str:
-        return issue_key(self.issue.repo, self.issue.number)
+        if self.release is not None:
+            return self.release.key
+        issue = _require_issue(self)
+        return issue_key(issue.repo, issue.number)
 
     @property
     def default_comment_number(self) -> int:
-        return self.inbound_thread_number if self.inbound_thread_number is not None else self.issue.number
+        issue = _require_issue(self)
+        return self.inbound_thread_number if self.inbound_thread_number is not None else issue.number
 
 
 def _run_coro(loop: asyncio.AbstractEventLoop, coro: Any) -> Any:
@@ -153,7 +181,9 @@ def _remove_needs_info_label(bindings: ToolBindings) -> bool:
     try:
         _run_coro(
             bindings.loop,
-            bindings.github.remove_issue_label(bindings.repo.full_name, bindings.issue.number, _NEEDS_INFO_LABEL),
+            bindings.github.remove_issue_label(
+                bindings.repo.full_name, _require_issue(bindings).number, _NEEDS_INFO_LABEL
+            ),
         )
     except GitHubError as exc:
         if exc.status == 404:
@@ -191,6 +221,18 @@ def _audit(
 
 def _raise_command(message: str) -> NoReturn:
     raise RpcCommandError(message, error={"message": message})
+
+
+def _require_issue(bindings: ToolBindings) -> IssueInfo:
+    if bindings.issue is None:
+        _raise_command("this tool requires issue context")
+    return bindings.issue
+
+
+def _require_release(bindings: ToolBindings) -> ReleaseToolContext:
+    if bindings.release is None:
+        _raise_command("this tool requires release context")
+    return bindings.release
 
 
 def _git_identity_env(author_name: str, author_email: str) -> dict[str, str]:
@@ -296,7 +338,7 @@ def ensure_workspace_dependencies(bindings: ToolBindings) -> None:
     A per-issue worktree is a bare source checkout (``git worktree add`` off
     the shared clone pool): it has the repo's ``package.json``/``bun.lock`` but
     no ``node_modules``. With bun's ``hoisted`` linker the workspace links
-    (``@openpaths/*``) only exist after an install, so without one any
+    (``@oh-my-pi/pi-*``) only exist after an install, so without one any
     ``bun test``/``bun check`` the agent runs fails instantly with "Cannot find
     package" — the agent then reports it could not verify. We install before
     the agent starts, mirroring how the natives cache pre-populates ``.node``
@@ -341,6 +383,17 @@ def ensure_workspace_dependencies(bindings: ToolBindings) -> None:
         )
         return
     log.info("bun_install bootstrap ok", extra={"issue": bindings.issue_key})
+
+
+def _publish_base(bindings: ToolBindings, args: Mapping[str, Any]) -> str:
+    """Branch the publish gates diff against: `gh_open_pr`'s `base` override, else the repo default.
+
+    Every pre-publish range (`origin/<base>..HEAD`) — formatter amend, commit
+    message repair, identity gate — and the PR itself must agree on this
+    branch; otherwise a non-default base drags its whole history into the
+    bot-only checks.
+    """
+    return str(args.get("base") or bindings.repo.default_branch)
 
 
 def _run_pre_publish_bun_fix(
@@ -437,7 +490,7 @@ def _run_pre_publish_bun_fix(
     # branch. Amending a commit `origin/<base>` contains would rewrite
     # shared history; amending a foreign-authored commit would bury our
     # diff in someone else's work.
-    base = bindings.repo.default_branch
+    base = _publish_base(bindings, args)
     ahead = _run_repo_command(bindings, ["git", "rev-list", "-n", "1", f"origin/{base}..HEAD"])
     if ahead.returncode != 0 or not ahead.stdout.strip():
         msg = (
@@ -528,6 +581,59 @@ def _run_pre_publish_bun_check(
         _raise_command(msg)
 
 
+def _run_pre_publish_bun_test(
+    bindings: ToolBindings,
+    args: Mapping[str, Any],
+    *,
+    tool_name: str,
+    stage: str,
+    skip_checks: bool = False,
+) -> None:
+    """Run `bun run test` before opening a PR.
+
+    Same shape as the `bun check` gate: no-op when the repository defines no
+    `scripts.test`, bypassed by `skip_checks=True` for breakage the agent's
+    diff did not cause, and any failure comes back to the agent as a
+    `RpcCommandError` instead of becoming a red PR.
+    """
+    if skip_checks:
+        _audit(
+            bindings,
+            tool_name,
+            args,
+            result={"skipped": "bun_run_test", "reason": "skip_checks=true"},
+        )
+        return
+    if not _has_bun_script(bindings.workspace.repo_dir, "test"):
+        return
+    try:
+        proc = _run_repo_command(bindings, _PRE_PR_TEST_COMMAND, timeout=_PRE_PR_TEST_TIMEOUT_SECONDS)
+    except FileNotFoundError:
+        msg = f"refusing to {stage}: `bun run test` is required before {stage}, but `bun` is not on PATH."
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
+    except subprocess.TimeoutExpired as exc:
+        output = _format_process_output(exc.stdout, exc.stderr)
+        msg = (
+            f"refusing to {stage}: `bun run test` timed out after "
+            f"{_PRE_PR_TEST_TIMEOUT_SECONDS:.0f}s.\n"
+            f"{output}\n\n"
+            f"Investigate the hang (a test that never exits blocks every future run), "
+            f"rerun `bun run test`, and retry."
+        )
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
+    if proc.returncode != 0:
+        output = _format_process_output(proc.stdout, proc.stderr)
+        msg = (
+            f"refusing to {stage}: `bun run test` failed before {stage} (exit {proc.returncode}).\n"
+            f"{output}\n\n"
+            f"Fix the failing tests, commit, and retry — no PR is opened while the suite is red."
+        )
+        _audit(bindings, tool_name, args, error=msg)
+        _raise_command(msg)
+
+
 _AUTOCLOSE_INELIGIBLE_STATES: frozenset[str] = frozenset({"closed", "merged", "needs_info", "abandoned"})
 
 
@@ -543,7 +649,7 @@ def _should_schedule_autoclose(bindings: ToolBindings, target_number: int) -> fl
     hours = float(settings.question_autoclose_hours)
     if hours <= 0:
         return None
-    if target_number != bindings.issue.number:
+    if target_number != _require_issue(bindings).number:
         return None
     if bindings.inbound_is_pr:
         return None
@@ -567,10 +673,10 @@ def _schedule_autoclose(bindings: ToolBindings, *, comment_id: int, hours: float
     try:
         bindings.db.upsert_pending_closure(
             issue_key=bindings.issue_key,
-            repo=bindings.issue.repo,
-            number=bindings.issue.number,
+            repo=_require_issue(bindings).repo,
+            number=_require_issue(bindings).number,
             comment_id=comment_id,
-            issue_author=bindings.issue.author,
+            issue_author=_require_issue(bindings).author,
             close_at=close_at,
         )
     except Exception as exc:  # pragma: no cover - defensive
@@ -674,6 +780,7 @@ def _repair_commit_message_escapes(bindings: ToolBindings, args: Mapping[str, An
     itself only ever moves via the compare-and-swap ``update-ref`` at the
     very end, so a refusal never leaves partial state).
     """
+    base = _publish_base(bindings, args)
 
     def fail(step: str, proc: subprocess.CompletedProcess[str]) -> NoReturn:
         err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
@@ -681,13 +788,12 @@ def _repair_commit_message_escapes(bindings: ToolBindings, args: Mapping[str, An
             f"refusing to push: commit messages contain literal `\\n` escapes and the "
             f"automatic repair failed at `{step}`: {err}\n"
             "Reword the affected commits yourself (`git rebase -i origin/"
-            + bindings.repo.default_branch
+            + base
             + "`, real newlines via `git commit -F <file>` or multiple `-m` flags) and retry."
         )
         _audit(bindings, tool_name, args, error=msg)
         _raise_command(msg)
 
-    base = bindings.repo.default_branch
     rev_list = _run_repo_command(bindings, ["git", "rev-list", "--reverse", f"origin/{base}..HEAD"])
     if rev_list.returncode != 0:
         return
@@ -789,7 +895,7 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
     # Identity gate: every commit between the base branch and HEAD must
     # carry the configured author. Refuse to push otherwise so the agent
     # fixes it (`git commit --amend --reset-author --no-edit`).
-    base = bindings.repo.default_branch
+    base = _publish_base(bindings, args)
     identities = _run_repo_command(
         bindings,
         ["git", "log", "--format=%H%x09%ae%x09%an", f"origin/{base}..HEAD"],
@@ -839,7 +945,7 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
     try:
         result = bindings.git_transport.push_branch(
             repo=bindings.repo.full_name,
-            workspace_key=workspace_key(bindings.repo.full_name, bindings.issue.number),
+            workspace_key=workspace_key(bindings.repo.full_name, _require_issue(bindings).number),
             repo_dir=repo_dir_path,
             branch=branch,
             expected_head=head_sha,
@@ -865,6 +971,277 @@ def _guarded_push_branch(bindings: ToolBindings, args: Mapping[str, Any], tool_n
     return result.head
 
 
+_NON_FAILURE_JOB_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+
+
+# ---------- release_ci_status ----------
+def _build_release_ci_status(bindings: ToolBindings) -> HostTool[Any, Any]:
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        release = _require_release(bindings)
+        try:
+            runs = _run_coro(
+                bindings.loop,
+                bindings.github.list_workflow_runs(release.repo, head_sha=release.expected_sha),
+            )
+            rendered_runs: list[dict[str, Any]] = []
+            for run in runs:
+                jobs = _run_coro(
+                    bindings.loop,
+                    bindings.github.list_workflow_jobs(release.repo, run.id),
+                )
+                failed_jobs = [
+                    {
+                        "id": job.id,
+                        "name": job.name,
+                        "conclusion": job.conclusion,
+                        "failed_steps": list(job.failed_steps),
+                        "url": job.html_url,
+                    }
+                    for job in jobs
+                    if job.conclusion not in _NON_FAILURE_JOB_CONCLUSIONS
+                ]
+                rendered_runs.append(
+                    {
+                        "id": run.id,
+                        "name": run.name,
+                        "status": run.status,
+                        "conclusion": run.conclusion,
+                        "url": run.html_url,
+                        "failed_jobs": failed_jobs,
+                    }
+                )
+        except GitHubError as exc:
+            msg = f"GitHub Actions lookup failed: {exc.status} {exc.message}"
+            _audit(bindings, "release_ci_status", args, error=msg)
+            _raise_command(msg)
+        result = {"sha": release.expected_sha, "runs": rendered_runs}
+        _audit(bindings, "release_ci_status", args, result=result)
+        return json.dumps(result)
+
+    return host_tool(
+        name="release_ci_status",
+        description=persona.host_tool_description("release_ci_status"),
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        execute=execute,
+    )
+
+
+# ---------- release_job_log ----------
+def _build_release_job_log(bindings: ToolBindings) -> HostTool[Any, Any]:
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        release = _require_release(bindings)
+        job_id = args.get("job_id")
+        if not isinstance(job_id, int) or isinstance(job_id, bool):
+            _raise_command("release_job_log requires an integer 'job_id'.")
+        tail_raw = args.get("tail_lines", 200)
+        if not isinstance(tail_raw, int) or isinstance(tail_raw, bool):
+            _raise_command("release_job_log 'tail_lines' must be an integer.")
+        tail_lines = max(1, min(tail_raw, 1000))
+        try:
+            log_tail = _run_coro(
+                bindings.loop,
+                bindings.github.get_job_log_tail(release.repo, job_id, tail_lines=tail_lines),
+            )
+        except GitHubError as exc:
+            msg = f"GitHub Actions log lookup failed: {exc.status} {exc.message}"
+            _audit(bindings, "release_job_log", args, error=msg)
+            _raise_command(msg)
+        _audit(
+            bindings,
+            "release_job_log",
+            args,
+            result={"job_id": job_id, "tail_lines": tail_lines, "returned_lines": len(log_tail.splitlines())},
+        )
+        return log_tail
+
+    return host_tool(
+        name="release_job_log",
+        description=persona.host_tool_description("release_job_log"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("release_job_log", "job_id"),
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("release_job_log", "tail_lines"),
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
+# ---------- release_retag ----------
+def _build_release_retag(bindings: ToolBindings) -> HostTool[Any, Any]:
+    def refuse(args: Mapping[str, Any], message: str) -> NoReturn:
+        _audit(bindings, "release_retag", args, error=message)
+        _raise_command(message)
+
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> dict[str, Any]:
+        release = _require_release(bindings)
+        summary = args.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            _raise_command("release_retag requires a non-empty 'summary'.")
+        summary = summary.strip()
+        if bindings.workspace.branch != release.default_branch:
+            refuse(
+                args,
+                "refusing to retag: workspace branch "
+                f"{bindings.workspace.branch!r} does not match release branch {release.default_branch!r}.",
+            )
+
+        skip_checks = bool(args.get("skip_checks", False))
+        _run_pre_publish_bun_fix(
+            bindings,
+            args,
+            tool_name="release_retag",
+            stage="retag",
+            skip_checks=skip_checks,
+        )
+        _run_pre_publish_bun_check(
+            bindings,
+            args,
+            tool_name="release_retag",
+            stage="retag",
+            skip_checks=skip_checks,
+        )
+
+        status = _run_repo_command(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
+        if status.returncode != 0:
+            err = (status.stderr or status.stdout).strip() or f"exit {status.returncode}"
+            refuse(args, f"refusing to retag: could not inspect working tree: {err}")
+        if status.stdout.strip():
+            dirty = "\n  ".join(status.stdout.strip().splitlines())
+            refuse(
+                args,
+                "refusing to retag: working tree is dirty.\n  "
+                f"{dirty}\n"
+                "Commit (or `git stash`) every change before retagging.",
+            )
+
+        identities = _run_repo_command(
+            bindings,
+            ["git", "log", "--format=%H%x09%ae%x09%an", f"origin/{release.default_branch}..HEAD"],
+        )
+        if identities.returncode != 0:
+            err = (identities.stderr or identities.stdout).strip() or f"exit {identities.returncode}"
+            refuse(
+                args,
+                f"refusing to retag: could not inspect commit authors for origin/{release.default_branch}..HEAD: {err}",
+            )
+        offending: list[str] = []
+        for line in identities.stdout.strip().splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            sha, email, name = parts[0], parts[1], parts[2]
+            if email != bindings.author_email or name != bindings.author_name:
+                offending.append(f"{sha[:12]} {name} <{email}>")
+        if offending:
+            details = "\n  ".join(offending)
+            refuse(
+                args,
+                "refusing to retag: commit author identity mismatch. "
+                f"Expected `{bindings.author_name} <{bindings.author_email}>`. "
+                f"Offending commits:\n  {details}\n"
+                "Amend each commit with `git commit --amend --reset-author --no-edit` "
+                f"(or rebase with `git rebase -i origin/{release.default_branch} --exec "
+                "'git commit --amend --reset-author --no-edit'`) and try again.",
+            )
+
+        subject_proc = _run_repo_command(bindings, ["git", "log", "-1", "--format=%s"])
+        if subject_proc.returncode != 0:
+            err = (subject_proc.stderr or subject_proc.stdout).strip() or f"exit {subject_proc.returncode}"
+            refuse(args, f"refusing to retag: could not inspect HEAD subject: {err}")
+        prefix = bindings.settings.release_commit_prefix if bindings.settings is not None else "chore: bump version to "
+        if not subject_proc.stdout.strip().startswith(prefix):
+            refuse(
+                args,
+                f"refusing to retag: HEAD subject must start with {prefix!r} — "
+                "CI's release concurrency group keys on it (#2564); reword the body, not the subject.",
+            )
+
+        head_proc = _run_repo_command(bindings, ["git", "rev-parse", "HEAD"])
+        if head_proc.returncode != 0:
+            err = (head_proc.stderr or head_proc.stdout).strip() or f"exit {head_proc.returncode}"
+            refuse(args, f"refusing to retag: git rev-parse failed: {err}")
+        new_head = head_proc.stdout.strip()
+        if new_head == release.expected_sha:
+            refuse(args, "refusing to retag: HEAD still points at the failing release sha; commit the fix first.")
+
+        try:
+            remote_tag_sha = _run_coro(
+                bindings.loop,
+                bindings.github.get_tag_sha(release.repo, release.tag),
+            )
+        except GitHubError as exc:
+            refuse(args, f"GitHub tag lookup failed: {exc.status} {exc.message}")
+        if remote_tag_sha != release.expected_sha:
+            refuse(args, "refusing to retag: tag moved remotely — a human intervened; aborting.")
+
+        try:
+            pushed = bindings.git_transport.push_release(
+                repo=release.repo,
+                workspace_key=workspace_key(release.repo, "release"),
+                repo_dir=bindings.workspace.repo_dir,
+                branch=release.default_branch,
+                tag=release.tag,
+                expected_head=new_head,
+                slot_uid=bindings.slot_uid,
+            )
+        except HeadDriftError:
+            refuse(
+                args,
+                "refusing to retag: HEAD changed between preflight and push "
+                "(another commit landed; rerun the gate by re-issuing release_retag).",
+            )
+        except GitCommandError as exc:
+            err = (exc.stderr or exc.stdout).strip() or f"exit {exc.returncode}"
+            refuse(args, f"git push failed: {err}")
+        except GitHubError as exc:
+            refuse(args, f"gh-proxy rejected push: {exc.status} {exc.message}")
+
+        _share_git_metadata_with_slots(bindings.workspace.repo_dir, bindings.slot_uid)
+        row = bindings.db.get_release(release.key)
+        if row is None:
+            refuse(args, f"release state missing for {release.key}")
+        bindings.db.set_release_sha(release.key, pushed.head)
+        bindings.db.set_release_state(release.key, "awaiting_ci")
+        result: dict[str, Any] = {
+            "pushed": pushed.head,
+            "tag": release.tag,
+            "round": row.rounds,
+        }
+        _audit(bindings, "release_retag", args, result={**result, "summary": summary})
+        return result
+
+    return host_tool(
+        name="release_retag",
+        description=persona.host_tool_description("release_retag"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("release_retag", "summary"),
+                },
+                "skip_checks": {
+                    "type": "boolean",
+                    "description": persona.host_tool_parameter_description("release_retag", "skip_checks"),
+                },
+            },
+            "required": ["summary"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
 # ---------- gh_push_branch ----------
 def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
@@ -880,6 +1257,9 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
         # pass auto-commits any formatter diff so the push includes it.
         # `skip_checks=true` bypasses the formatter/check (e.g. when `main`
         # itself is broken); dirty-tree gate still runs unconditionally.
+        # The suite itself is gated at `gh_open_pr`, not here: a push is not
+        # yet a PR, and running it on every intermediate push would cost an
+        # hour each time.
         _run_pre_publish_bun_fix(bindings, args, tool_name="gh_push_branch", stage="push", skip_checks=skip)
         _run_pre_publish_bun_check(bindings, args, tool_name="gh_push_branch", stage="push", skip_checks=skip)
         head = _guarded_push_branch(bindings, args, "gh_push_branch", branch)
@@ -895,6 +1275,10 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
                 "branch": {
                     "type": "string",
                     "description": persona.host_tool_parameter_description("gh_push_branch", "branch"),
+                },
+                "base": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("gh_push_branch", "base"),
                 },
                 "skip_checks": {
                     "type": "boolean",
@@ -929,7 +1313,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                 )
         # Auto-close keyword. GitHub closes the linked issue on merge only when
         # one of `Fixes / Closes / Resolves #<n>` is present in the PR body.
-        n = bindings.issue.number
+        n = _require_issue(bindings).number
         accepted = [f"{kw} #{n}" for kw in ("Fixes", "Closes", "Resolves", "fixes", "closes", "resolves")]
         if not any(form in body for form in accepted):
             _raise_command(
@@ -940,9 +1324,12 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         skip = bool(args.get("skip_checks", False))
         _run_pre_publish_bun_fix(bindings, args, tool_name="gh_open_pr", stage="open PR", skip_checks=skip)
         _run_pre_publish_bun_check(bindings, args, tool_name="gh_open_pr", stage="open PR", skip_checks=skip)
+        # Last and slowest: the suite runs against the tree that is actually
+        # published, after the formatter amend, so a red PR cannot be created.
+        _run_pre_publish_bun_test(bindings, args, tool_name="gh_open_pr", stage="open PR", skip_checks=skip)
         # Make sure the branch is pushed (idempotent) using the same preflight as gh_push_branch.
         _guarded_push_branch(bindings, args, "gh_open_pr", bindings.workspace.branch)
-        base = args.get("base") or bindings.repo.default_branch
+        base = _publish_base(bindings, args)
         was_needs_info = _issue_needs_info(bindings)
         try:
             pr = _run_coro(
@@ -950,7 +1337,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                 bindings.github.open_pull_request(
                     repo=bindings.repo.full_name,
                     head=bindings.workspace.branch,
-                    base=str(base),
+                    base=base,
                     title=title,
                     body=body,
                     draft=bool(args.get("draft", False)),
@@ -1137,7 +1524,7 @@ def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
         try:
             comment = _run_coro(
                 bindings.loop,
-                bindings.github.post_comment(bindings.repo.full_name, bindings.issue.number, body),
+                bindings.github.post_comment(bindings.repo.full_name, _require_issue(bindings).number, body),
             )
         except GitHubError as exc:
             _audit(bindings, "mark_unable_to_reproduce", args, error=str(exc))
@@ -1146,7 +1533,9 @@ def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
         try:
             labels = _run_coro(
                 bindings.loop,
-                bindings.github.add_issue_labels(bindings.repo.full_name, bindings.issue.number, [_NEEDS_INFO_LABEL]),
+                bindings.github.add_issue_labels(
+                    bindings.repo.full_name, _require_issue(bindings).number, [_NEEDS_INFO_LABEL]
+                ),
             )
             result["labels"] = list(labels)
         except GitHubError as exc:
@@ -1187,13 +1576,16 @@ def _build_abort_task(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("abort_task requires a non-empty 'reason' string.")
         reason = reason.strip()
         # Audit FIRST so the diagnosis is durable even if anything below
-        # races against the imminent op teardown.
+        # races against the imminent omp teardown.
         _audit(bindings, "abort_task", args, result={"reason": reason})
         log.warning(
             "task_aborted",
             extra={"issue": bindings.issue_key, "reason": reason},
         )
-        bindings.db.set_issue_state(bindings.issue_key, "abandoned")
+        if bindings.release is not None:
+            bindings.db.set_release_state(bindings.release.key, "failed", error=reason)
+        else:
+            bindings.db.set_issue_state(bindings.issue_key, "abandoned")
         if bindings.abort is not None:
             bindings.abort.signal(reason)
         return "aborted"
@@ -1215,21 +1607,21 @@ def _build_abort_task(bindings: ToolBindings) -> HostTool[Any, Any]:
 
 # ---------- fetch_issue_thread ----------
 def _build_fetch_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
+    """Read an issue/PR thread of the current repo: the originating issue, or
+    `number` (e.g. a duplicate candidate) so triage compares bodies, not titles."""
+
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        number = args["number"] if isinstance(args.get("number"), int) else _require_issue(bindings).number
         try:
-            issue = _run_coro(
-                bindings.loop,
-                bindings.github.get_issue(bindings.repo.full_name, bindings.issue.number),
-            )
-            comments = _run_coro(
-                bindings.loop,
-                bindings.github.list_comments(bindings.repo.full_name, bindings.issue.number),
-            )
+            issue = _run_coro(bindings.loop, bindings.github.get_issue(bindings.repo.full_name, number))
+            comments = _run_coro(bindings.loop, bindings.github.list_comments(bindings.repo.full_name, number))
         except GitHubError as exc:
             _audit(bindings, "fetch_issue_thread", args, error=str(exc))
             _raise_command(f"GitHub fetch failed: {exc.status} {exc.message}")
+        kind = "PR" if issue.is_pull_request else "issue"
+        state = f"{issue.state}, {issue.state_reason}" if issue.state_reason else issue.state
         lines = [
-            f"# {issue.repo}#{issue.number} ({issue.state})",
+            f"# {issue.repo}#{issue.number} ({kind}, {state})",
             f"title: {issue.title}",
             f"author: @{issue.author}",
             f"labels: {', '.join(issue.labels) if issue.labels else '(none)'}",
@@ -1250,7 +1642,12 @@ def _build_fetch_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
         description=persona.host_tool_description("fetch_issue_thread"),
         parameters={
             "type": "object",
-            "properties": {},
+            "properties": {
+                "number": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("fetch_issue_thread", "number"),
+                },
+            },
             "additionalProperties": False,
         },
         execute=execute,
@@ -1310,16 +1707,11 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
                 author=parsed.author,
                 limit=limit + 1,  # headroom for the self-filter below
             )
-            entries = [e for e in entries if e.is_pull_request or e.number != bindings.issue.number][:limit]
-            rows = []
-            for e in entries:
-                if e.is_pull_request and e.merged_at:
-                    state = "merged"
-                elif e.state_reason:
-                    state = f"{e.state} ({e.state_reason})"
-                else:
-                    state = e.state
-                rows.append((e.is_pull_request, e.number, state, e.title, e.author, e.labels, e.updated_at))
+            entries = [e for e in entries if e.is_pull_request or e.number != _require_issue(bindings).number][:limit]
+            rows = [
+                (e.is_pull_request, e.number, entry_state(e), e.title, e.author, e.labels, e.updated_at)
+                for e in entries
+            ]
             source = "local"
         else:
             # Index not backfilled yet — fall through to the GitHub search API.
@@ -1331,7 +1723,7 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
             except GitHubError as exc:
                 _audit(bindings, "gh_search_issues", args, error=str(exc))
                 _raise_command(f"GitHub search failed: {exc.status} {exc.message}")
-            found = [s for s in found if s.is_pull_request or s.number != bindings.issue.number]
+            found = [s for s in found if s.is_pull_request or s.number != _require_issue(bindings).number]
             rows = [
                 (
                     s.is_pull_request,
@@ -1377,6 +1769,13 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
 _COMMIT_SEARCH_TIMEOUT_SECONDS = 120.0
 
 
+def _default_branch_rev(bindings: ToolBindings) -> str:
+    """`origin/<default>` when the worktree has it, else `HEAD` (branched from the default)."""
+    rev = f"origin/{bindings.repo.default_branch}"
+    probe = _run_repo_command(bindings, ["git", "rev-parse", "--verify", "--quiet", rev], timeout=30.0)
+    return rev if probe.returncode == 0 else "HEAD"
+
+
 def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Local `git log` search over the default branch's history.
 
@@ -1403,10 +1802,7 @@ def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
         limit = max(1, min(int(limit_raw), 30)) if isinstance(limit_raw, int) else 10
         paths = [p for p in (args.get("paths") or ()) if isinstance(p, str) and p.strip()]
 
-        rev = f"origin/{bindings.repo.default_branch}"
-        probe = _run_repo_command(bindings, ["git", "rev-parse", "--verify", "--quiet", rev], timeout=30.0)
-        if probe.returncode != 0:
-            rev = "HEAD"
+        rev = _default_branch_rev(bindings)
         cmd = ["git", "log", rev, "-n", str(limit), "--date=short", "--pretty=format:%h %ad %an — %s"]
         if mode == "message":
             cmd += [f"--grep={query}", "--regexp-ignore-case"]
@@ -1465,6 +1861,138 @@ def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+# ---------- gh_close_duplicate ----------
+_COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+def _default_branch_commit(bindings: ToolBindings, ref: str) -> str | None:
+    """Full SHA of `ref` when it names a commit on the default branch, else None."""
+    if not _COMMIT_SHA_RE.fullmatch(ref):
+        return None
+    resolved = _run_repo_command(
+        bindings, ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], timeout=30.0
+    )
+    if resolved.returncode != 0:
+        return None
+    sha = resolved.stdout.strip()
+    on_default = _run_repo_command(
+        bindings, ["git", "merge-base", "--is-ancestor", sha, _default_branch_rev(bindings)], timeout=30.0
+    )
+    return sha if on_default.returncode == 0 else None
+
+
+def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
+    """Close the originating issue because another issue/PR tracks it or a commit already fixed it.
+
+    Posts one comment headed `Duplicate of #N` (GitHub's duplicate-marking
+    syntax, which links both threads) or `Fixed in <sha>`, labels it
+    `duplicate`, then closes it with `state_reason` `duplicate` / `completed`.
+    Refuses an issue whose live `state_reason` is `reopened`: a human reopen
+    overrides a close, so the bot never re-closes what a maintainer reopened.
+    """
+
+    def refuse(args: Mapping[str, Any], message: str) -> NoReturn:
+        _audit(bindings, "gh_close_duplicate", args, error=message)
+        _raise_command(message)
+
+    def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        if bindings.inbound_is_pr:
+            refuse(args, "gh_close_duplicate closes issues only; this thread is a PR.")
+        issue = _require_issue(bindings)
+        row = bindings.db.get_issue(bindings.issue_key)
+        if row is None or not row.classification:
+            refuse(args, "Call classify_issue before gh_close_duplicate.")
+        body = args.get("body")
+        if not isinstance(body, str) or not body.strip():
+            refuse(args, "gh_close_duplicate requires a non-empty 'body'.")
+        duplicate_of = args.get("duplicate_of")
+        fixed_in = args.get("fixed_in")
+        # Placeholder `0` / "" count as absent: some models fill every property.
+        by_number = isinstance(duplicate_of, int) and duplicate_of > 0
+        by_commit = isinstance(fixed_in, str) and bool(fixed_in.strip())
+        if by_number == by_commit:
+            refuse(args, "Pass exactly one of 'duplicate_of' (issue/PR number) or 'fixed_in' (commit SHA).")
+        repo = bindings.repo.full_name
+
+        if by_number:
+            if duplicate_of == issue.number:
+                refuse(args, f"'duplicate_of' must name another issue or PR, not #{duplicate_of} itself.")
+            try:
+                _run_coro(bindings.loop, bindings.github.get_issue(repo, duplicate_of))
+            except GitHubError as exc:
+                if exc.status == 404:
+                    refuse(args, f"#{duplicate_of} is not an issue or PR in {repo}.")
+                refuse(args, f"GitHub lookup of #{duplicate_of} failed: {exc.status} {exc.message}")
+            header = f"Duplicate of #{duplicate_of}"
+            reason = "duplicate"
+        else:
+            sha = _default_branch_commit(bindings, fixed_in.strip())
+            if sha is None:
+                refuse(
+                    args,
+                    f"{fixed_in!r} is not a commit on `{bindings.repo.default_branch}`; pass a SHA from search_commits.",
+                )
+            header = f"Fixed in {sha[:12]}"
+            reason = "completed"
+
+        try:
+            live = _run_coro(bindings.loop, bindings.github.get_issue(repo, issue.number))
+        except GitHubError as exc:
+            refuse(args, f"GitHub fetch of #{issue.number} failed: {exc.status} {exc.message}")
+        if live.state != "open":
+            refuse(args, f"#{issue.number} is already closed.")
+        if live.state_reason == "reopened":
+            refuse(
+                args,
+                f"#{issue.number} was reopened after an earlier close, so it stays open. If it still "
+                "duplicates another issue, say so in one gh_post_comment and leave the call to the maintainer.",
+            )
+
+        comment_body = persona.duplicate_close_comment(header=header, body=body.strip())
+        try:
+            comment = _run_coro(bindings.loop, bindings.github.post_comment(repo, issue.number, comment_body))
+        except GitHubError as exc:
+            refuse(args, f"GitHub rejected the comment: {exc.status} {exc.message}")
+        try:
+            if "duplicate" not in live.labels:
+                _run_coro(bindings.loop, bindings.github.add_issue_labels(repo, issue.number, ["duplicate"]))
+            _run_coro(bindings.loop, bindings.github.close_issue(repo, issue.number, reason=reason))
+        except GitHubError as exc:
+            refuse(
+                args,
+                f"Comment {comment.id} posted, but closing failed: {exc.status} {exc.message}. "
+                "Do not call gh_close_duplicate again; the maintainer will close it.",
+            )
+        bindings.db.set_issue_classification(bindings.issue_key, "duplicate")
+        _audit(bindings, "gh_close_duplicate", args, result={"comment_id": comment.id, "reason": reason})
+        return f"#{issue.number} closed as {reason} ({header}); comment id={comment.id}. Nothing else to do."
+
+    return host_tool(
+        name="gh_close_duplicate",
+        description=persona.host_tool_description("gh_close_duplicate"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "duplicate_of": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("gh_close_duplicate", "duplicate_of"),
+                },
+                "fixed_in": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("gh_close_duplicate", "fixed_in"),
+                },
+                "body": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("gh_close_duplicate", "body"),
+                },
+            },
+            "required": ["body"],
+            "additionalProperties": False,
+        },
+        execute=execute,
+    )
+
+
 _PRIMARY_TYPES = ("bug", "enhancement", "question", "proposal", "documentation", "wontfix", "invalid", "duplicate")
 _AUTO_PR_CLASSIFICATIONS = frozenset({"bug", "documentation"})
 _PRIORITIES = ("prio:p0", "prio:p1", "prio:p2", "prio:p3")
@@ -1498,7 +2026,7 @@ def _enforce_impl_authorization(
         classification = None
     classification_phrase = f"classified `{classification}`" if classification else "not classified"
     msg = (
-        f"refusing to {action}: issue #{bindings.issue.number} is {classification_phrase}; "
+        f"refusing to {action}: issue #{_require_issue(bindings).number} is {classification_phrase}; "
         "a repo OWNER or allowlisted maintainer must @-mention you with an explicit go-ahead "
         "before any branch/PR. Post your analysis with `gh_post_comment` and stop."
     )
@@ -1741,9 +2269,92 @@ def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+def _diff_anchorable_lines(patch: str) -> tuple[frozenset[int], frozenset[int]]:
+    """Map a unified-diff patch to (RIGHT, LEFT) anchorable line sets.
+
+    RIGHT = new-file line numbers of added (+) lines and in-hunk context
+    lines; LEFT = old-file line numbers of deleted (-) lines and in-hunk
+    context lines. GitHub only anchors review comments on lines inside a
+    hunk; a comment elsewhere 422s the whole review.
+    """
+    right: set[int] = set()
+    left: set[int] = set()
+    new_line: int | None = None
+    old_line: int | None = None
+    for raw in patch.splitlines():
+        m = _DIFF_HUNK_RE.match(raw)
+        if m:
+            old_line = int(m.group(1))
+            new_line = int(m.group(2))
+            continue
+        if raw.startswith("\\"):
+            continue
+        # `+++`/`---` are file headers only before the first hunk. Inside a
+        # hunk a diff line's *content* may start with `++` (added) or `--`
+        # (removed), and those lines must advance the counters.
+        in_hunk = new_line is not None and old_line is not None
+        if raw.startswith(("+++", "---")) and not in_hunk:
+            continue
+        if not in_hunk:
+            continue
+        if raw.startswith("+"):
+            right.add(new_line)
+            new_line += 1
+        elif raw.startswith("-"):
+            left.add(old_line)
+            old_line += 1
+        else:
+            right.add(new_line)
+            left.add(old_line)
+            new_line += 1
+            old_line += 1
+    return frozenset(right), frozenset(left)
+
+
+def _filter_anchorable_comments(staged: list[Any], files: list[PullRequestFileInfo]) -> tuple[list[Any], list[Any]]:
+    """Partition staged comments into (anchorable, dropped) by diff hunk membership."""
+    by_path = {f.path: f for f in files}
+    cache: dict[str, tuple[frozenset[int], frozenset[int]]] = {}
+    anchorable: list[Any] = []
+    dropped: list[Any] = []
+    for c in staged:
+        entry = by_path.get(c.path)
+        if entry is None:
+            dropped.append(c)  # path not in the PR diff (stale/renamed path)
+            continue
+        if entry.path not in cache:
+            cache[entry.path] = _diff_anchorable_lines(entry.patch)
+        right, left = cache[entry.path]
+        if not entry.patch:
+            # Platform omitted the patch (binary file, no-op, API gap) —
+            # fail open per handoff §3c; a genuine rejection is caught by
+            # the 422/500 fallback after submit.
+            anchorable.append(c)
+            continue
+        side = str(c.side or "RIGHT").upper()
+        lines = right if side == "RIGHT" else left
+        if c.start_line is not None:
+            start_side = str(c.start_side or side).upper()
+            if start_side != side or c.start_line > c.line:
+                dropped.append(c)
+                continue
+            if c.start_line not in lines or c.line not in lines:
+                dropped.append(c)
+                continue
+        elif c.line not in lines:
+            dropped.append(c)
+            continue
+        anchorable.append(c)
+    return anchorable, dropped
+
+
 def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
         _require_review_mode(bindings, "submit_pr_review", args)
+        if not bindings.db.has_successful_tool_call(bindings.issue_key, "classify_pr"):
+            msg = "submit_pr_review requires a prior successful classify_pr for this PR; call classify_pr first."
+            _audit(bindings, "submit_pr_review", args, error=msg)
+            _raise_command(msg)
         body = args.get("body")
         if not isinstance(body, str) or not body.strip():
             msg = "submit_pr_review requires a non-empty 'body'."
@@ -1751,27 +2362,132 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command(msg)
         staged = bindings.db.list_staged_review_comments(bindings.issue_key)
         comments = [_review_comment_to_payload(comment) for comment in staged]
+        # commit_id is only needed by Forgejo to anchor inline review comments.
+        # GitHub's reviews endpoint ignores it, so skip the extra API call.
+        commit_id: str | None = None
+        if getattr(bindings.github, "_platform", "github") == "forgejo":
+            try:
+                pr = _run_coro(
+                    bindings.loop,
+                    bindings.github.get_pull_request(
+                        repo=bindings.repo.full_name,
+                        number=bindings.default_comment_number,
+                    ),
+                )
+                commit_id = pr.head_sha or None
+            except GitHubError:
+                commit_id = None
+        body = body.strip()
+        dropped: list[Any] = []
+        if staged:
+            try:
+                pr_files = _run_coro(
+                    bindings.loop,
+                    bindings.github.list_pr_files(
+                        repo=bindings.repo.full_name,
+                        pr_number=bindings.default_comment_number,
+                    ),
+                )
+            except GitHubError as exc:
+                # Fail open: patch fetch failed, submit unfiltered — the
+                # 422/500 fallback below still catches a bad batch.
+                _audit(
+                    bindings,
+                    "submit_pr_review",
+                    args,
+                    error=f"anchor validation skipped: {exc.status} {exc.message}",
+                )
+            else:
+                # Dropped anchors ride on the terminal audit row: an early
+                # error-free row would satisfy `has_successful_tool_call` and
+                # mark the PR reviewed even if the POST below fails.
+                filtered, dropped = _filter_anchorable_comments(staged, pr_files)
+                if dropped:
+                    body += "\n\n## Not anchored to diff"
+                    for c in dropped:
+                        body += f"\n- **`{c.path}:{c.line}`** — {c.body}"
+                    comments = [_review_comment_to_payload(c) for c in filtered]
+        dropped_anchors = [f"{c.path}:{c.line}" for c in dropped]
         try:
             review = _run_coro(
                 bindings.loop,
                 bindings.github.submit_pr_review(
                     repo=bindings.repo.full_name,
                     pr_number=bindings.default_comment_number,
-                    body=body.strip(),
+                    body=body,
                     event="COMMENT",
                     comments=comments,
+                    commit_id=commit_id,
                 ),
             )
         except GitHubError as exc:
             _audit(bindings, "submit_pr_review", args, error=str(exc))
-            _raise_command(f"GitHub rejected PR review: {exc.status} {exc.message}")
+            # 422 = validation rejection (e.g. Forgejo can't anchor inline
+            # comments). 500 = Forgejo internal error on the reviews endpoint
+            # (observed on certain PRs — the server crashes instead of returning
+            # a proper 422). Both mean the batched review can't land as-is.
+            # Degrade to visible issue comments (mirrors mira) so findings still
+            # surface and the model doesn't retry and degrade its own output.
+            # Without this fallback, a 500 propagates to the model as a raw
+            # error, triggering a retry-and-simplify loop where the model
+            # strips newlines from its review body on subsequent attempts.
+            if exc.status not in (422, 500):
+                _raise_command(f"GitHub rejected PR review: {exc.status} {exc.message}")
+
+            def _note(comment: Any) -> str:
+                return f"**`{comment.path}:{comment.line}`**\n\n{comment.body}"
+
+            posted_inline = 0
+            try:
+                _run_coro(
+                    bindings.loop,
+                    bindings.github.post_comment(bindings.repo.full_name, bindings.default_comment_number, body),
+                )
+                for comment in staged:
+                    _run_coro(
+                        bindings.loop,
+                        bindings.github.post_comment(
+                            bindings.repo.full_name, bindings.default_comment_number, _note(comment)
+                        ),
+                    )
+                    posted_inline += 1
+            except GitHubError as fexc:
+                _audit(bindings, "submit_pr_review", args, error=str(fexc))
+                _raise_command(
+                    f"Review rejected ({exc.status}) and fallback comment posting failed: {fexc.status} {fexc.message}"
+                )
+
+            cleared = bindings.db.clear_staged_review_comments(bindings.issue_key)
+            _audit(
+                bindings,
+                "submit_pr_review",
+                args,
+                result={
+                    "fallback": "issue_comments",
+                    "summary": True,
+                    "inline": posted_inline,
+                    "dropped": dropped_anchors,
+                    "cleared": cleared,
+                },
+            )
+            return (
+                f"review rejected ({exc.status}); posted summary + {posted_inline} inline comment(s) as issue comments"
+            )
         cleared = bindings.db.clear_staged_review_comments(bindings.issue_key)
         _audit(
             bindings,
             "submit_pr_review",
             args,
-            result={"review_id": review.id, "comments": len(comments), "cleared": cleared, "event": "COMMENT"},
+            result={
+                "review_id": review.id,
+                "comments": len(comments),
+                "dropped": dropped_anchors,
+                "cleared": cleared,
+                "event": "COMMENT",
+            },
         )
+        if dropped:
+            return f"submitted PR review id={review.id}; comments={len(comments)}; dropped={len(dropped)} not anchored to diff"
         return f"submitted PR review id={review.id}; comments={len(comments)}"
 
     return host_tool(
@@ -1814,7 +2530,7 @@ def _build_set_issue_labels(bindings: ToolBindings) -> HostTool[Any, Any]:
         cleaned = [str(lbl).strip() for lbl in labels if isinstance(lbl, str) and lbl.strip()]
         if not cleaned:
             _raise_command("set_issue_labels requires at least one non-empty label.")
-        target_number = bindings.issue.number
+        target_number = _require_issue(bindings).number
         if isinstance(args.get("number"), int):
             target_number = int(args["number"])
         try:
@@ -1857,7 +2573,7 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
         if bindings.inbound_is_pr:
             note = (
                 f"no-op: classify_issue is not applicable on PR threads. "
-                f"Issue #{bindings.issue.number} is already classified"
+                f"Issue #{_require_issue(bindings).number} is already classified"
             )
             if existing is not None and existing.classification:
                 note += f" as {existing.classification!r}"
@@ -1867,7 +2583,7 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
         if existing is not None and existing.classification:
             _audit(bindings, "classify_issue", args, result={"skipped": "already_classified"})
             return (
-                f"no-op: issue #{bindings.issue.number} is already classified as "
+                f"no-op: issue #{_require_issue(bindings).number} is already classified as "
                 f"{existing.classification!r}. Continue with that workflow; do not re-classify."
             )
         primary = args.get("primary")
@@ -1947,7 +2663,7 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
                 bindings.loop,
                 bindings.github.add_issue_labels(
                     bindings.repo.full_name,
-                    bindings.issue.number,
+                    _require_issue(bindings).number,
                     labels,
                 ),
             )
@@ -2029,7 +2745,7 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
     already-classified guards inside `_build_classify_issue` /
     `_build_set_issue_labels`.
     """
-    return (
+    tools = (
         _build_classify_issue(bindings),
         _build_set_issue_labels(bindings),
         _build_fetch_pr(bindings),
@@ -2037,7 +2753,11 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_pr_review_comment(bindings),
         _build_submit_pr_review(bindings),
         _build_post_comment(bindings),
+        _build_close_duplicate(bindings),
         _build_push_branch(bindings),
+        _build_release_ci_status(bindings),
+        _build_release_job_log(bindings),
+        _build_release_retag(bindings),
         _build_open_pr(bindings),
         _build_request_review(bindings),
         _build_repro_record(bindings),
@@ -2047,6 +2767,18 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         _build_search_issues(bindings),
         _build_search_commits(bindings),
     )
+    return tuple(_track_entry(bindings, tool) for tool in tools)
 
 
-__all__ = ["AbortController", "ToolBindings", "build"]
+def _track_entry(bindings: ToolBindings, tool: HostTool[Any, Any]) -> HostTool[Any, Any]:
+    """Record each call id that reaches `execute()` in `bindings.entered_tool_calls`."""
+    inner = tool.execute
+
+    def execute(args: Any, ctx: HostToolContext[Any]) -> Any:
+        bindings.entered_tool_calls.add(ctx.tool_call_id)
+        return inner(args, ctx)
+
+    return replace(tool, execute=execute)
+
+
+__all__ = ["AbortController", "ReleaseToolContext", "ToolBindings", "build"]

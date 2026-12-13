@@ -1,4 +1,4 @@
-import { mmrRerankIndices } from "@openpaths/natives";
+import { mmrRerankIndices } from "@oh-my-pi/pi-natives";
 
 export interface MmrResult {
 	readonly content?: string;

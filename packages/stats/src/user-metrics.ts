@@ -611,6 +611,19 @@ function stripStructuredContent(text: string): string {
 		.replace(ANSI_ESCAPE_RE, "");
 }
 
+/** Cap on the judge-facing prose stored per user message; longer prose is truncated. */
+export const PROSE_MAX_CHARS = 4000;
+
+/**
+ * The prose a user message contributes to frustration judging: the same
+ * structured-content strip the regex signals score on, trimmed and capped at
+ * {@link PROSE_MAX_CHARS}. Empty when the message was nothing but markup.
+ */
+export function judgeProse(text: string): string {
+	const prose = stripStructuredContent(text.trim()).trim();
+	return prose.length > PROSE_MAX_CHARS ? prose.slice(0, PROSE_MAX_CHARS) : prose;
+}
+
 function countNonEmptyLines(text: string): number {
 	let count = 0;
 	for (const line of text.split("\n")) {
@@ -681,15 +694,3 @@ export function computeUserMessageMetrics(text: string): UserMessageMetrics {
 		blame,
 	};
 }
-
-/** Empty metrics constant for callers that need a default. */
-export const EMPTY_USER_METRICS: UserMessageMetrics = Object.freeze({
-	chars: 0,
-	words: 0,
-	yelling: 0,
-	profanity: 0,
-	anguish: 0,
-	negation: 0,
-	repetition: 0,
-	blame: 0,
-});

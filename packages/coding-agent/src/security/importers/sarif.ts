@@ -19,6 +19,7 @@ import {
 	encodeSecurityProjectKey,
 	parseSecurityScanBundle,
 } from "../contracts";
+import { pathIsWithin } from "../preflight";
 
 interface SarifRegion {
 	startLine?: number;
@@ -90,10 +91,6 @@ function severityFromSarif(result: SarifResult): SecuritySeverityLevel {
 		default:
 			return "informational";
 	}
-}
-
-function pathIsWithin(candidate: string, root: string): boolean {
-	return candidate === root || candidate.startsWith(`${root}${path.sep}`);
 }
 
 async function resolveSarifArtifactPath(
@@ -318,7 +315,7 @@ export async function importSarif(input: unknown, options: SarifImportOptions): 
 	if (options.sourcePath) scanProvenance.metadata = { sourcePath: options.sourcePath };
 	return parseSecurityScanBundle({
 		scan: {
-			documentType: "op-security.scan",
+			documentType: "omp-security.scan",
 			schemaVersion: "1.0",
 			id: scanId,
 			projectKey: encodeSecurityProjectKey(canonicalRoot),

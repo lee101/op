@@ -18,7 +18,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $env, isEnoent, logger } from "@openpaths/utils";
+import { $env, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { FetchImpl } from "../types";
 import { raceWithSignal } from "../utils/abort";
@@ -228,8 +228,8 @@ async function resolveProfileChain(
 	// Static credentials live in ~/.aws/credentials; SSO/role config lives in
 	// ~/.aws/config under `[profile foo]`. Merge into a single view.
 	const merged: Record<string, string> = {
-		...(ctx.configIni?.[profile] ?? {}),
-		...(ctx.credentialsIni?.[profile] ?? {}),
+		...ctx.configIni?.[profile],
+		...ctx.credentialsIni?.[profile],
 	};
 	if (Object.keys(merged).length === 0) return undefined;
 
@@ -250,7 +250,7 @@ async function resolveProfileChain(
 	}
 
 	if (merged.sso_account_id && merged.sso_role_name) {
-		return readSsoCredentials(merged, ctx.configIni, ctx.region, ctx.signal, ctx.fetchImpl);
+		return readSsoCredentials(merged, ctx.configIni, ctx.signal, ctx.fetchImpl);
 	}
 
 	if (merged.credential_process) {
@@ -304,7 +304,7 @@ async function assumeRoleFromProfile(
 			);
 		}
 	} else if (merged.credential_source) {
-		base = await resolveCredentialSource(merged.credential_source, region, ctx.signal, ctx.fetchImpl);
+		base = await resolveCredentialSource(merged.credential_source, ctx.signal, ctx.fetchImpl);
 		if (!base) {
 			throw new AIError.AwsCredentialsError(
 				`AWS profile '${profile}' credential_source '${merged.credential_source}' produced no credentials.`,
@@ -335,7 +335,6 @@ async function assumeRoleFromProfile(
 /** Resolve the base credentials named by a profile `credential_source` directive. */
 async function resolveCredentialSource(
 	source: string,
-	_region: string,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 ): Promise<ResolvedCredentials | undefined> {
@@ -369,7 +368,7 @@ async function stsAssumeRole(
 		Action: "AssumeRole",
 		Version: "2011-06-15",
 		RoleArn: roleArn,
-		RoleSessionName: opts.sessionName || `op-${process.pid}`,
+		RoleSessionName: opts.sessionName || `omp-${process.pid}`,
 	});
 	if (opts.durationSeconds) body.set("DurationSeconds", opts.durationSeconds);
 	if (opts.externalId) body.set("ExternalId", opts.externalId);
@@ -407,12 +406,26 @@ interface SsoCachedToken {
 	expiresAt?: string;
 	startUrl?: string;
 	region?: string;
+	/** Present when the token was minted with the refresh_token grant enabled. */
+	refreshToken?: string;
+	clientId?: string;
+	clientSecret?: string;
+	/** Client registration expiry; refresh is impossible once this passes. */
+	registrationExpiresAt?: string;
 }
+
+/** A cache hit plus the filename it came from, so a refresh can be written back. */
+interface SsoCacheEntry {
+	token: SsoCachedToken;
+	file: string;
+}
+
+/** Refresh this long before `expiresAt` so a request in flight cannot age out. */
+const SSO_TOKEN_REFRESH_SKEW_MS = 60_000;
 
 async function readSsoCredentials(
 	profileCfg: Record<string, string>,
 	configIni: AwsIniFile | undefined,
-	defaultRegion: string,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 ): Promise<ResolvedCredentials | undefined> {
@@ -431,19 +444,29 @@ async function readSsoCredentials(
 	}
 	if (!startUrl || !ssoRegion) return undefined;
 
-	const token = await loadSsoCachedToken(startUrl, sessionName);
-	if (!token?.accessToken) {
+	const cached = await loadSsoCachedToken(startUrl, sessionName);
+	if (!cached?.token.accessToken) {
 		throw new AIError.AwsCredentialsError(
 			`AWS SSO token for ${startUrl} not found in ~/.aws/sso/cache. Run 'aws sso login' first.`,
 			"sso-token-missing",
 		);
 	}
-	const expiresAt = token.expiresAt ? Date.parse(token.expiresAt) : Number.POSITIVE_INFINITY;
-	if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
-		throw new AIError.AwsCredentialsError(
-			`AWS SSO token for ${startUrl} has expired. Run 'aws sso login' to refresh.`,
-			"sso-token-expired",
-		);
+	let accessToken = cached.token.accessToken;
+	const expiresAt = cached.token.expiresAt ? Date.parse(cached.token.expiresAt) : Number.POSITIVE_INFINITY;
+	const expired = Number.isFinite(expiresAt) && expiresAt <= Date.now();
+	// Access tokens are short-lived (often 1 h) but ship with a refresh token whose
+	// client registration lasts weeks. The AWS CLI refreshes transparently, so a
+	// profile that works under `aws` must not fail here; only a genuinely
+	// unrefreshable token warrants sending the user back to `aws sso login`.
+	if (Number.isFinite(expiresAt) && expiresAt - SSO_TOKEN_REFRESH_SKEW_MS <= Date.now()) {
+		const refreshed = await refreshSsoToken(cached.token, cached.file, ssoRegion, signal, fetchImpl);
+		if (refreshed?.accessToken) accessToken = refreshed.accessToken;
+		else if (expired) {
+			throw new AIError.AwsCredentialsError(
+				`AWS SSO token for ${startUrl} has expired. Run 'aws sso login' to refresh.`,
+				"sso-token-expired",
+			);
+		}
 	}
 
 	const url =
@@ -452,7 +475,7 @@ async function readSsoCredentials(
 		`&role_name=${encodeURIComponent(profileCfg.sso_role_name)}`;
 	const response = await fetchImpl(url, {
 		method: "GET",
-		headers: { "x-amz-sso_bearer_token": token.accessToken },
+		headers: { "x-amz-sso_bearer_token": accessToken },
 		signal,
 	});
 	if (!response.ok) {
@@ -472,10 +495,6 @@ async function readSsoCredentials(
 			"sso-role",
 		);
 
-	// region is honored at the caller; we only consume defaultRegion to keep the
-	// param wired for symmetry with other resolution paths.
-	void defaultRegion;
-
 	return {
 		accessKeyId: role.accessKeyId,
 		secretAccessKey: role.secretAccessKey,
@@ -487,7 +506,7 @@ async function readSsoCredentials(
 async function loadSsoCachedToken(
 	startUrl: string,
 	sessionName: string | undefined,
-): Promise<SsoCachedToken | undefined> {
+): Promise<SsoCacheEntry | undefined> {
 	const cacheDir = path.join(os.homedir(), ".aws", "sso", "cache");
 	let entries: string[];
 	try {
@@ -499,7 +518,7 @@ async function loadSsoCachedToken(
 	// Prefer the deterministic hash for legacy `sso_start_url` profiles or the
 	// session name for the newer `sso-session` shape; otherwise scan.
 	const candidates: string[] = [];
-	const hash = await sha1Hex(sessionName || startUrl);
+	const hash = Bun.SHA1.hash(sessionName || startUrl, "hex");
 	candidates.push(`${hash}.json`);
 	for (const entry of entries) {
 		if (entry.endsWith(".json") && !candidates.includes(entry)) candidates.push(entry);
@@ -510,7 +529,7 @@ async function loadSsoCachedToken(
 			const text = await fs.promises.readFile(path.join(cacheDir, file), "utf8");
 			const parsed = JSON.parse(text) as SsoCachedToken;
 			if (parsed.startUrl === startUrl || (sessionName && file === `${hash}.json`)) {
-				return parsed;
+				return { token: parsed, file };
 			}
 		} catch (err) {
 			logger.debug("aws-credentials: failed to read SSO cache", { file, err: String(err) });
@@ -519,12 +538,92 @@ async function loadSsoCachedToken(
 	return undefined;
 }
 
-async function sha1Hex(input: string): Promise<string> {
-	const digest = await globalThis.crypto.subtle.digest("SHA-1", new TextEncoder().encode(input));
-	const bytes = new Uint8Array(digest);
-	let out = "";
-	for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
-	return out;
+/**
+ * Exchange the cached refresh token for a fresh access token via SSO OIDC
+ * `CreateToken`, which is what the AWS CLI does transparently on every command.
+ *
+ * Returns `undefined` when refresh is impossible (no refresh grant material, or
+ * the client registration itself has expired) or when the exchange fails, so a
+ * broken refresh surfaces the existing "run aws sso login" remedy rather than an
+ * opaque network error.
+ */
+async function refreshSsoToken(
+	token: SsoCachedToken,
+	file: string,
+	ssoRegion: string,
+	signal: AbortSignal | undefined,
+	fetchImpl: FetchImpl,
+): Promise<SsoCachedToken | undefined> {
+	if (!token.refreshToken || !token.clientId || !token.clientSecret) return undefined;
+	const registrationExpiresAt = token.registrationExpiresAt ? Date.parse(token.registrationExpiresAt) : Number.NaN;
+	if (Number.isFinite(registrationExpiresAt) && registrationExpiresAt <= Date.now()) {
+		logger.debug("aws-credentials: SSO client registration expired; cannot refresh");
+		return undefined;
+	}
+
+	let response: Response;
+	try {
+		response = await fetchImpl(`https://oidc.${ssoRegion}.amazonaws.com/token`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				clientId: token.clientId,
+				clientSecret: token.clientSecret,
+				grantType: "refresh_token",
+				refreshToken: token.refreshToken,
+			}),
+			signal,
+		});
+	} catch (err) {
+		logger.debug("aws-credentials: SSO token refresh request failed", { err: String(err) });
+		return undefined;
+	}
+	if (!response.ok) {
+		const body = await response.text().catch(() => "");
+		logger.debug("aws-credentials: SSO token refresh rejected", {
+			status: response.status,
+			body: body.slice(0, 200),
+		});
+		return undefined;
+	}
+	const json = (await response.json().catch(() => undefined)) as
+		| { accessToken?: string; expiresIn?: number; refreshToken?: string }
+		| undefined;
+	if (!json?.accessToken) {
+		logger.debug("aws-credentials: SSO token refresh returned no accessToken");
+		return undefined;
+	}
+
+	const updated: SsoCachedToken = {
+		...token,
+		accessToken: json.accessToken,
+		// `expiresIn` is seconds from now; the cache records an absolute instant.
+		// Trim milliseconds to match the format the AWS CLI writes.
+		expiresAt: new Date(Date.now() + (json.expiresIn ?? 0) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+		// The service may rotate the refresh token; persisting the new one keeps
+		// the following refresh working.
+		refreshToken: json.refreshToken ?? token.refreshToken,
+	};
+	await writeSsoCachedToken(file, updated);
+	return updated;
+}
+
+/**
+ * Persist a refreshed token so the AWS CLI, other SDKs, and the next OMP process
+ * all start from a live token. Written via temp file + rename so a concurrent
+ * reader never observes a half-written cache entry; a failure here is logged and
+ * ignored, since the in-memory token is still usable for this run.
+ */
+async function writeSsoCachedToken(file: string, token: SsoCachedToken): Promise<void> {
+	const target = path.join(os.homedir(), ".aws", "sso", "cache", file);
+	const tmp = `${target}.${process.pid}.tmp`;
+	try {
+		await fs.promises.writeFile(tmp, JSON.stringify(token), { mode: 0o600 });
+		await fs.promises.rename(tmp, target);
+	} catch (err) {
+		logger.debug("aws-credentials: failed to persist refreshed SSO token", { file, err: String(err) });
+		await fs.promises.rm(tmp, { force: true }).catch(() => {});
+	}
 }
 
 // ---------- credential_process ----------
@@ -624,14 +723,74 @@ function isBatchScript(executable: string): boolean {
 	return lower.endsWith(".cmd") || lower.endsWith(".bat");
 }
 
+/** Split a `credential_process` command into argv the way botocore's
+ * `compat_shell_split` does: Windows command-line (CRT) rules on `win32`,
+ * POSIX shell rules everywhere else. */
+export function tokenizeCredentialProcessCommand(cmd: string, platform: NodeJS.Platform = process.platform): string[] {
+	return platform === "win32" ? tokenizeWindowsCommand(cmd) : tokenizePosixCommand(cmd);
+}
+
+/** Windows C-runtime argv rules (botocore `_windows_shell_split`): only space
+ * and tab delimit, only double quotes group, and backslashes are literal unless
+ * a run of them precedes a `"` — then each pair yields one backslash and an odd
+ * trailing backslash escapes the quote. Keeps `C:\path\tool.exe` intact. */
+function tokenizeWindowsCommand(cmd: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let hasToken = false;
+	let quoted = false;
+	let backslashes = 0;
+	for (const ch of cmd) {
+		if (ch === "\\") {
+			backslashes++;
+			continue;
+		}
+		if (ch === '"') {
+			current += "\\".repeat(backslashes >> 1);
+			hasToken = true;
+			const escaped = (backslashes & 1) === 1;
+			backslashes = 0;
+			if (escaped) current += '"';
+			else quoted = !quoted;
+			continue;
+		}
+		if (backslashes > 0) {
+			current += "\\".repeat(backslashes);
+			hasToken = true;
+			backslashes = 0;
+		}
+		if ((ch === " " || ch === "\t") && !quoted) {
+			if (hasToken) {
+				tokens.push(current);
+				current = "";
+				hasToken = false;
+			}
+			continue;
+		}
+		current += ch;
+		hasToken = true;
+	}
+	if (quoted) {
+		throw new AIError.AwsCredentialsError(
+			"AWS credential_process command has an unterminated quote.",
+			"credential-process",
+		);
+	}
+	if (backslashes > 0) {
+		current += "\\".repeat(backslashes);
+		hasToken = true;
+	}
+	if (hasToken) tokens.push(current);
+	return tokens;
+}
+
 /** POSIX-shell-style tokenizer used by the AWS CLI for `credential_process`.
  *
  * Outside quotes a backslash escapes the next character. Inside single quotes
  * everything is literal (no escapes, cannot contain `'`). Inside double quotes
  * a backslash only escapes `$`, `` ` ``, `"`, and `\` — every other backslash
- * is preserved verbatim, which is what makes Windows paths like
- * `"C:\Program Files\tool\auth.exe"` survive tokenization. */
-export function tokenizeCredentialProcessCommand(cmd: string): string[] {
+ * is preserved verbatim. */
+function tokenizePosixCommand(cmd: string): string[] {
 	const tokens: string[] = [];
 	let current = "";
 	let hasToken = false;
@@ -778,7 +937,7 @@ async function assumeRoleWithWebIdentity(
 		Action: "AssumeRoleWithWebIdentity",
 		Version: "2011-06-15",
 		RoleArn: params.roleArn,
-		RoleSessionName: params.sessionName || `op-${process.pid}`,
+		RoleSessionName: params.sessionName || `omp-${process.pid}`,
 		WebIdentityToken: token,
 	});
 	const response = await fetchImpl(stsEndpoint(region), {

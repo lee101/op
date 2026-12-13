@@ -1,120 +1,84 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { AuthStorage } from "@openpaths/ai";
-import { SelectorController } from "@openpaths/coding-agent/modes/controllers/selector-controller";
-import {
-	resolveProviderCandidates,
-	resolveProviderChain,
-	setExcludedSearchProviders,
-	setSearchProviderOrder,
-} from "@openpaths/coding-agent/web/search/provider";
-import { SEARCH_PROVIDER_ORDER } from "@openpaths/coding-agent/web/search/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resolveModelRoleValue, resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
-const authStorage = {
-	hasAuth(provider: string): boolean {
-		return provider === "jina" && Boolean(process.env.JINA_API_KEY);
-	},
-} as AuthStorage;
-const originalBraveApiKey = process.env.BRAVE_API_KEY;
-const originalJinaApiKey = process.env.JINA_API_KEY;
+const savedEnv = {
+	PERPLEXITY_API_KEY: process.env.PERPLEXITY_API_KEY,
+	PERPLEXITY_COOKIES: process.env.PERPLEXITY_COOKIES,
+};
+const storages = new Set<AuthStorage>();
 
-function enableKeyBackedProviders(): void {
-	process.env.BRAVE_API_KEY = "test-brave-key";
-	process.env.JINA_API_KEY = "test-jina-key";
-}
-
-function restoreEnv(): void {
-	if (originalBraveApiKey === undefined) {
-		delete process.env.BRAVE_API_KEY;
-	} else {
-		process.env.BRAVE_API_KEY = originalBraveApiKey;
-	}
-
-	if (originalJinaApiKey === undefined) {
-		delete process.env.JINA_API_KEY;
-	} else {
-		process.env.JINA_API_KEY = originalJinaApiKey;
-	}
+/** A web role candidate pool over isolated settings; `keys` are stored runtime credentials. */
+function createRuntime(overrides: Parameters<typeof Settings.isolated>[0] = {}, keys: Record<string, string> = {}) {
+	const authStorage = createInMemoryAuthStorage();
+	storages.add(authStorage);
+	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]!);
+	const settings = Settings.isolated(overrides);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+	return { authStorage, settings, pool: roleCandidatePool("web", settings, modelRegistry) };
 }
 
 afterEach(() => {
-	setExcludedSearchProviders([]);
-	setSearchProviderOrder([]);
-	restoreEnv();
+	for (const authStorage of storages) authStorage.close();
+	storages.clear();
+	for (const key in savedEnv) {
+		const value = savedEnv[key as keyof typeof savedEnv];
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
 });
 
-describe("resolveProviderCandidates", () => {
-	it("orders the forced provider before configured and built-in fallbacks", () => {
-		setSearchProviderOrder(["gemini", "exa"]);
+describe("web model role resolution", () => {
+	it.each<{ selector: string; keys: Record<string, string>; model: object }>([
+		{ selector: "web/duckduckgo", keys: {}, model: { provider: "web", id: "duckduckgo", kind: "search" } },
+		{
+			selector: "openrouter/google/gemini-3.5-flash",
+			keys: { openrouter: "test-openrouter-key" },
+			model: { provider: "openrouter", id: "google/gemini-3.5-flash", webSearch: "openrouter" },
+		},
+	])("resolves $selector from the catalog pool", ({ selector, keys, model }) => {
+		const { pool, settings } = createRuntime({}, keys);
+		expect(resolveModelRoleValue(selector, pool, { settings }).model).toMatchObject(model);
+	});
 
-		const candidates = resolveProviderCandidates("perplexity");
+	it("admits supported direct OpenAI web models but excludes realtime from candidates", () => {
+		const openAi = createRuntime({}, { openai: "test-openai-key" }).pool.filter(model => model.provider === "openai");
+		expect(openAi.some(model => model.id === "gpt-6-luna")).toBe(true);
+		expect(openAi.some(model => model.id === "gpt-realtime-2.1")).toBe(false);
+	});
 
-		expect(candidates[0]).toEqual({ id: "perplexity", explicit: true });
-		expect(candidates.slice(1).map(candidate => candidate.id)).toEqual([
-			"gemini",
-			"exa",
-			...SEARCH_PROVIDER_ORDER.filter(id => id !== "perplexity" && id !== "gemini" && id !== "exa"),
+	it("marks configured primaries and configured fallbacks explicit", () => {
+		const { pool, settings } = createRuntime({
+			modelRoles: { web: "web/perplexity" },
+			"retry.fallbackChains": { web: ["web/duckduckgo"] },
+		});
+		expect(
+			resolveRoleChain("web", settings, pool).map(candidate => [candidate.model.id, candidate.explicit]),
+		).toEqual([
+			["perplexity", true],
+			["duckduckgo", true],
 		]);
 	});
-
-	it("marks configured-order entries explicit so hand-listed providers keep explicit-selection semantics", () => {
-		setSearchProviderOrder(["perplexity"]);
-
-		const candidates = resolveProviderCandidates();
-
-		expect(candidates[0]).toEqual({ id: "perplexity", explicit: true });
-		expect(candidates[1]?.explicit).toBe(false);
-	});
-
-	it("omits excluded providers without resolving them", () => {
-		setExcludedSearchProviders(["duckduckgo", "google"]);
-
-		const candidates = resolveProviderCandidates("exa");
-
-		expect(candidates.map(candidate => candidate.id)).not.toContain("duckduckgo");
-		expect(candidates.map(candidate => candidate.id)).not.toContain("google");
-	});
-
-	it("applies live settings edits, filtering invalid and duplicate provider IDs", () => {
-		const controller = new SelectorController({} as unknown as ConstructorParameters<typeof SelectorController>[0]);
-
-		controller.handleSettingChange("providers.webSearchOrder", ["exa", "not-a-provider", "exa", "gemini"]);
-
-		const candidates = resolveProviderCandidates();
-		expect(candidates.slice(0, 2).map(candidate => candidate.id)).toEqual(["exa", "gemini"]);
-		expect(candidates).toHaveLength(SEARCH_PROVIDER_ORDER.length);
-	});
 });
 
-describe("resolveProviderChain", () => {
-	it("omits excluded providers from the fallback chain", async () => {
-		enableKeyBackedProviders();
-		setExcludedSearchProviders(SEARCH_PROVIDER_ORDER.filter(id => id !== "jina"));
+describe("web model candidate availability", () => {
+	it("skips anonymous explicit-only engines in the default chain but admits a configured one explicitly", async () => {
+		delete process.env.PERPLEXITY_API_KEY;
+		delete process.env.PERPLEXITY_COOKIES;
+		const { authStorage, pool } = createRuntime();
+		const model = pool.find(candidate => candidate.provider === "web" && candidate.id === "perplexity")!;
+		const provider = await getSearchProvider(model.id);
+		expect(await provider.isAvailable(authStorage, model)).toBe(false);
+		expect(await provider.isExplicitlyAvailable(authStorage, model)).toBe(true);
 
-		const providers = await resolveProviderChain(authStorage);
-
-		expect(providers.map(provider => provider.id)).toEqual(["jina"]);
-	});
-
-	it("ignores the forced provider when it is excluded", async () => {
-		enableKeyBackedProviders();
-		setExcludedSearchProviders(SEARCH_PROVIDER_ORDER.filter(id => id !== "jina"));
-
-		const providers = await resolveProviderChain(authStorage, "brave");
-
-		expect(providers.map(provider => provider.id)).toEqual(["jina"]);
-	});
-
-	it("applies live settings edits to the exclusion chain", async () => {
-		enableKeyBackedProviders();
-		const controller = new SelectorController({} as unknown as ConstructorParameters<typeof SelectorController>[0]);
-
-		controller.handleSettingChange(
-			"providers.webSearchExclude",
-			SEARCH_PROVIDER_ORDER.filter(id => id !== "jina"),
-		);
-
-		const providers = await resolveProviderChain(authStorage);
-
-		expect(providers.map(provider => provider.id)).toEqual(["jina"]);
+		const configured = createRuntime({ modelRoles: { web: "web/perplexity" } });
+		const [candidate] = resolveRoleChain("web", configured.settings, configured.pool);
+		expect(candidate?.explicit).toBe(true);
+		expect(await provider.isExplicitlyAvailable(configured.authStorage, candidate!.model)).toBe(true);
 	});
 });

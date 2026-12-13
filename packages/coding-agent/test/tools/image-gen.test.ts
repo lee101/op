@@ -1,809 +1,415 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
-import type { Model } from "@openpaths/ai";
-import type { ModelRegistry } from "@openpaths/coding-agent/config/model-registry";
-import type { CustomToolContext } from "@openpaths/coding-agent/extensibility/custom-tools";
-import type { ReadonlySessionManager } from "@openpaths/coding-agent/session/session-manager";
-import {
-	getImageGenTools,
-	getImageGenToolsWithRegistry,
-	imageGenTool,
-	setImageProviderOrder,
-} from "@openpaths/coding-agent/tools/image-gen";
-import { removeWithRetries, USER_AGENT } from "@openpaths/utils";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
+import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
-const originalOpenRouterKey = Bun.env.OPENROUTER_API_KEY;
 const generatedImagePaths: string[] = [];
+const PNG_DATA = Buffer.from("catalog-image").toString("base64");
+const WEBP_DATA = Buffer.from("hosted-image").toString("base64");
+/** A real 3x2 PNG, for the paths that decode the image. */
+const REAL_PNG_DATA = encodeRawPng(new Uint8Array(3 * 2 * 3), 3, 2, 3).toBase64();
 
 afterAll(async () => {
 	await Promise.all(generatedImagePaths.map(imagePath => removeWithRetries(imagePath)));
 });
 
-afterEach(() => {
-	if (originalOpenRouterKey === undefined) {
-		delete Bun.env.OPENROUTER_API_KEY;
-	} else {
-		Bun.env.OPENROUTER_API_KEY = originalOpenRouterKey;
-	}
-	setImageProviderOrder([]);
-});
+function catalogModel(provider: string, id: string, api: Api, kind: "chat" | "image" = "image"): Model<Api> {
+	return buildModel({
+		id,
+		name: `${provider}/${id}`,
+		api,
+		provider,
+		baseUrl: `https://${provider}.example/v1`,
+		kind,
+		reasoning: false,
+		input: kind === "image" ? ["text", "image"] : ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	});
+}
 
-function createAntigravityXAIContext(model: Model | undefined, fetchMock: typeof fetch): CustomToolContext {
-	const antigravityCredentials = JSON.stringify({ token: "test-antigravity-token", projectId: "test-project" });
+function createRegistry(models: Model<Api>[], credentials: Record<string, string | undefined> = {}): ModelRegistry {
+	const authStorage = createInMemoryAuthStorage();
+	for (const model of models) {
+		const credential = credentials[model.provider];
+		if (credential !== undefined) authStorage.keys.setRuntime(model.provider, credential);
+		else if (!(model.provider in credentials)) authStorage.keys.setRuntime(model.provider, `key-${model.provider}`);
+	}
+	const registry = new ModelRegistry(authStorage);
+	registry.getAvailable = (kind = "chat") =>
+		kind === "all" ? [...models] : models.filter(model => modelKind(model) === kind);
+	registry.getAll = () => [...models];
+	registry.find = (provider, modelId) => models.find(model => model.provider === provider && model.id === modelId);
+	return registry;
+}
+
+interface ContextOptions {
+	models: Model<Api>[];
+	settings?: Settings;
+	fetch: FetchImpl;
+	activeModel?: Model<Api>;
+	credentials?: Record<string, string | undefined>;
+}
+
+function createContext(options: ContextOptions): CustomToolContext {
 	return {
-		fetch: fetchMock,
-		sessionManager: {
-			getCwd: () => "/tmp",
-			getSessionId: () => "test-session",
-		} as unknown as ReadonlySessionManager,
-		modelRegistry: {
-			getApiKey: async () => undefined,
-			getApiKeyForProvider: async (provider: string) => {
-				if (provider === "google-antigravity") return antigravityCredentials;
-				if (provider === "xai-oauth") return "test-xai-token";
-				return undefined;
-			},
-			getProviderBaseUrl: () => undefined,
-			getAll: () => [],
-			authStorage: {
-				hasNonEnvCredential: (provider: string) => provider === "xai-oauth",
-				rotateSessionCredential: async () => false,
-			},
-			resolver: (provider: string) => async () =>
-				provider === "google-antigravity" ? antigravityCredentials : "test-xai-token",
-		} as unknown as ModelRegistry,
-		model,
+		fetch: options.fetch,
+		sessionManager: SessionManager.inMemory("/tmp"),
+		modelRegistry: createRegistry(options.models, options.credentials),
+		model: options.activeModel,
+		settings: options.settings ?? Settings.isolated(),
 		isIdle: () => true,
 		hasQueuedMessages: () => false,
 		abort: () => {},
 	};
 }
 
-describe("imageGenTool", () => {
-	it("registers without resolving image provider credentials", async () => {
-		const modelRegistry = {
-			getApiKey: async () => {
-				throw new Error("active model credentials should not be resolved during registration");
-			},
-			getApiKeyForProvider: async () => {
-				throw new Error("provider credentials should not be resolved during registration");
-			},
-		} as unknown as ModelRegistry;
-
-		expect(await getImageGenTools(modelRegistry, undefined)).toEqual([imageGenTool]);
-		expect(await getImageGenToolsWithRegistry(modelRegistry, undefined)).toEqual([imageGenTool]);
+function imageResponse(mediaType = "image/png"): Response {
+	return new Response(JSON.stringify({ data: [{ b64_json: PNG_DATA, media_type: mediaType }] }), {
+		status: 200,
+		headers: { "content-type": "application/json" },
 	});
+}
 
-	it("resolves image provider credentials on execution", async () => {
-		setImageProviderOrder(["antigravity"]);
-		const ctx: CustomToolContext = {
-			fetch: async () => new Response(null),
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => undefined,
-				getApiKeyForProvider: async () => {
-					throw new Error("provider credentials resolved during execution");
+function hostedResponse(): Response {
+	return new Response(
+		JSON.stringify({
+			output: [
+				{
+					type: "image_generation_call",
+					result: WEBP_DATA,
+					revised_prompt: "catalog-hosted prompt",
+					status: "completed",
 				},
-			} as unknown as ModelRegistry,
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
+			],
+		}),
+		{ status: 200, headers: { "content-type": "application/json" } },
+	);
+}
 
-		await expect(imageGenTool.execute("call-registration", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
-			"provider credentials resolved during execution",
-		);
+async function generate(ctx: CustomToolContext, params: Partial<ImageGenParams> = {}) {
+	const result = await imageGenTool.execute("image-gen", { subject: "a lighthouse", ...params }, undefined, ctx);
+	generatedImagePaths.push(...(result.details?.imagePaths ?? []));
+	return result;
+}
+
+function imageRole(primary: Model<Api>, fallback?: Model<Api>): Settings {
+	return Settings.isolated({
+		modelRoles: { image: `${primary.provider}/${primary.id}` },
+		...(fallback ? { "retry.fallbackChains": { image: [`${fallback.provider}/${fallback.id}`] } } : {}),
 	});
+}
 
-	it("e2e writes OpenAI Responses image_generation WebP output to a temp file", async () => {
-		let requestUrl: string | undefined;
-		let requestBody: unknown;
-
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			requestBody = JSON.parse(String(init?.body));
-			return new Response(
-				JSON.stringify({
-					output: [
-						{
-							type: "image_generation_call",
-							result: Buffer.from("fake-webp").toString("base64"),
-							revised_prompt: "A crisp tabby cat portrait.",
-							status: "completed",
-						},
-					],
-					usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
-				}),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-
-		const model = {
-			api: "openai-responses",
-			provider: "openai",
-			id: "gpt-5.5",
-			name: "GPT 5.5",
-			baseUrl: "https://api.openai.com/v1",
-		} as Model;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => "test-openai-key",
-				getApiKeyForProvider: async () => undefined,
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: () => async () => "test-openai-key",
-			} as unknown as ModelRegistry,
-			model,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-1", { subject: "a cat", aspect_ratio: "16:9" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe("https://api.openai.com/v1/responses");
-		expect(requestBody).toMatchObject({
-			model: "gpt-5.5",
-			tools: [{ type: "image_generation", output_format: "webp", size: "1536x1024", action: "generate" }],
-			tool_choice: { type: "image_generation" },
-			store: false,
-		});
-		expect(result.details?.provider).toBe("openai");
-		expect(result.details?.imageCount).toBe(1);
-		expect(result.details?.images[0]?.mimeType).toBe("image/webp");
-		expect(result.details?.revisedPrompt).toBe("A crisp tabby cat portrait.");
-		expect(result.details?.imagePaths).toHaveLength(1);
-		const savedPath = result.details?.imagePaths[0];
-		if (!savedPath) throw new Error("Expected generated image path");
-		expect(savedPath.endsWith(".webp")).toBe(true);
-		expect(await Bun.file(savedPath).bytes()).toEqual(Buffer.from("fake-webp"));
-	});
-
-	it("routes OpenAI Images edits through the Responses image tool", async () => {
-		setImageProviderOrder(["openai"]);
-		let requestUrl: string | undefined;
-		let requestBody: Record<string, unknown> | undefined;
-
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-			return new Response(
-				JSON.stringify({
-					output: [
-						{
-							type: "image_generation_call",
-							result: Buffer.from("edited-webp").toString("base64"),
-							status: "completed",
-						},
-					],
-				}),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-
-		const model = {
-			api: "openai-responses",
-			provider: "openai",
-			id: "gpt-5.5",
-			name: "GPT 5.5",
-			baseUrl: "https://api.openai.com/v1",
-		} as Model;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => "test-openai-key",
-				getApiKeyForProvider: async (provider: string) => (provider === "openai" ? "test-openai-key" : undefined),
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: () => async () => "test-openai-key",
-			} as unknown as ModelRegistry,
-			model,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute(
-			"call-openai-edit",
-			{
-				subject: "a cat",
-				changes: ["make the reference noir"],
-				input: [{ data: Buffer.from("reference").toString("base64"), mime_type: "image/png" }],
-			},
-			undefined,
-			ctx,
-		);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe("https://api.openai.com/v1/responses");
-		expect(requestBody).toMatchObject({
-			model: "gpt-5.5",
-			tools: [{ type: "image_generation", output_format: "webp", action: "edit" }],
-		});
-		const input = requestBody?.input as Array<{ content?: Array<Record<string, unknown>> }> | undefined;
-		const content = input?.[0]?.content ?? [];
-		expect(content.some(part => part.type === "input_image")).toBe(true);
-		expect(result.details?.provider).toBe("openai");
-		expect(result.details?.imageCount).toBe(1);
-	});
-
-	it("routes image generation through a connected Codex (ChatGPT) subscription when the active model is not OpenAI", async () => {
-		setImageProviderOrder(["openai-codex"]);
-		let requestUrl: string | undefined;
-		let accountHeader: string | null | undefined;
-		let requestBody: Record<string, unknown> | undefined;
-
-		// A fake Codex JWT (header.payload.signature) so getCodexAccountId can read
-		// chatgpt_account_id from the base64 payload claim.
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-codex-1" } }),
-		).toString("base64");
-		const codexToken = `header.${payload}.signature`;
-
-		const sse = `data: ${JSON.stringify({
-			type: "response.completed",
-			response: {
-				output: [
-					{
-						type: "image_generation_call",
-						result: Buffer.from("codex-webp").toString("base64"),
-						revised_prompt: "A neon skyline.",
-						status: "completed",
-					},
-				],
-				usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
-			},
-		})}\n\n`;
-
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			accountHeader = new Headers(init?.headers).get("chatgpt-account-id");
-			requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-		}) as unknown as typeof fetch;
-
-		const codexModel = {
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			id: "gpt-5.5",
-			name: "GPT-5.5",
-			baseUrl: "https://chatgpt.com/backend-api",
-		} as Model;
-		// Active model is Claude — proves the codex subscription path is independent of it.
-		const activeModel = {
-			api: "anthropic-messages",
-			provider: "anthropic",
-			id: "claude-opus-4",
-			name: "Claude",
-		} as Model;
-
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				find: (provider: string, id: string) =>
-					provider === "openai-codex" && id === "gpt-5.5" ? codexModel : undefined,
-				getAll: () => [codexModel],
-				getApiKey: async () => codexToken,
-				getApiKeyForProvider: async (provider: string) => (provider === "openai-codex" ? codexToken : undefined),
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: () => async () => codexToken,
-			} as unknown as ModelRegistry,
-			model: activeModel,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute(
-			"call-codex",
-			{ subject: "a neon skyline", aspect_ratio: "1:1" },
-			undefined,
-			ctx,
-		);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe("https://chatgpt.com/backend-api/codex/responses");
-		expect(accountHeader).toBe("acct-codex-1");
-		expect(requestBody).toMatchObject({
-			model: "gpt-5.5",
-			tools: [{ type: "image_generation", output_format: "webp", size: "1024x1024", action: "generate" }],
-			stream: true,
-		});
-		expect(result.details?.provider).toBe("openai-codex");
-		expect(result.details?.model).toBe("gpt-5.5");
-		expect(result.details?.imageCount).toBe(1);
-		const savedPath = result.details?.imagePaths[0];
-		if (!savedPath) throw new Error("Expected generated image path");
-		expect(await Bun.file(savedPath).bytes()).toEqual(Buffer.from("codex-webp"));
-	});
-
-	it("falls back when an openai-codex API key lacks a subscription account claim", async () => {
-		const antigravityCredentials = JSON.stringify({ token: "test-antigravity-token", projectId: "test-project" });
-		let requestUrl: string | undefined;
-		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
-			requestUrl = input.toString();
-			return new Response(
-				`data: ${JSON.stringify({
-					response: {
-						candidates: [
-							{
-								content: {
-									parts: [
-										{
-											inlineData: {
-												data: Buffer.from("fallback-image").toString("base64"),
-												mimeType: "image/png",
-											},
-										},
-									],
-								},
-							},
-						],
-					},
-				})}\n\n`,
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		}) as unknown as typeof fetch;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => "plain-openai-key",
-				getApiKeyForProvider: async (provider: string) => {
-					if (provider === "openai-codex") return "plain-openai-key";
-					if (provider === "google-antigravity") return antigravityCredentials;
-					return undefined;
-				},
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: (provider: string) => async () =>
-					provider === "google-antigravity" ? antigravityCredentials : "plain-openai-key",
-			} as unknown as ModelRegistry,
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-codex-key-fallback", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
-		expect(result.details?.provider).toBe("antigravity");
-		expect(result.details?.imageCount).toBe(1);
-	});
-
-	it("honors a per-request provider override over the providers.imageOrder setting", async () => {
-		// Setting selects Codex and a Codex subscription IS connected...
-		setImageProviderOrder(["openai-codex"]);
-		let requestUrl: string | undefined;
-		const captured: { authorization: string | null } = { authorization: null };
-
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			captured.authorization = new Headers(init?.headers).get("authorization");
-			return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from("override-xai").toString("base64") }] }), {
-				status: 200,
-				headers: { "content-type": "application/json" },
+function imageClient(
+	opts: Omit<ContextOptions, "fetch">,
+	respond: (index: number) => Response = () => imageResponse(),
+) {
+	const requests: { url: string; body: Record<string, unknown>; headers: Headers }[] = [];
+	const ctx = createContext({
+		...opts,
+		fetch: async (input, init) => {
+			requests.push({
+				url: String(input),
+				body: JSON.parse(String(init?.body)),
+				headers: new Headers(init?.headers),
 			});
-		}) as unknown as typeof fetch;
-
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				// Both Codex (the setting) and xAI credentials exist; the per-request
-				// `provider: "xai"` override must still win over the setting.
-				getApiKeyForProvider: async (provider: string) =>
-					provider === "xai-oauth" || provider === "openai-codex" ? "test-token" : undefined,
-				getProviderBaseUrl: () => undefined,
-				getAll: () => [],
-				authStorage: {
-					hasNonEnvCredential: (provider: string) => provider === "xai-oauth",
-					rotateSessionCredential: async () => false,
-				},
-				resolver: () => async () => "test-xai-token",
-			} as unknown as ModelRegistry,
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-override", { subject: "a cat", provider: "xai" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		// Routed to xAI (the override), NOT the Codex subscription the setting selects.
-		expect(requestUrl).toBe("https://api.x.ai/v1/images/generations");
-		expect(captured.authorization).toBe("Bearer test-xai-token");
-		expect(result.details?.provider).toBe("xai");
+			return respond(requests.length - 1);
+		},
 	});
-	it("sends Codex hosted image requests with opaque proxy bearer keys", async () => {
-		let requestUrl: string | undefined;
-		let requestHeaders: Headers | undefined;
+	return { ctx, requests, run: (params?: Partial<ImageGenParams>) => generate(ctx, params) };
+}
 
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			requestHeaders = new Headers(init?.headers);
-			return new Response(
-				[
-					"event: response.output_item.done",
-					`data: ${JSON.stringify({
-						type: "response.output_item.done",
-						item: {
-							type: "image_generation_call",
-							result: Buffer.from("fake-codex-webp").toString("base64"),
-							status: "completed",
-						},
-					})}`,
-					"",
-					"event: response.completed",
-					`data: ${JSON.stringify({
-						type: "response.completed",
-						response: { output: [], status: "completed", error: null },
-					})}`,
-					"",
-				].join("\n"),
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		}) as unknown as typeof fetch;
-
-		const model = {
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			id: "gpt-5.5-codex",
-			name: "GPT Codex",
-			baseUrl: "https://example-proxy.invalid/backend-api",
-		} as Model;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => "opaque-proxy-key",
-				getApiKeyForProvider: async () => undefined,
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: () => async () => "opaque-proxy-key",
-			} as unknown as ModelRegistry,
-			model,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-codex-opaque", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe("https://example-proxy.invalid/backend-api/codex/responses");
-		expect(requestHeaders?.get("authorization")).toBe("Bearer opaque-proxy-key");
-		expect(requestHeaders?.has("chatgpt-account-id")).toBe(false);
-		expect(requestHeaders?.get("OpenAI-Beta")).toBe("responses=experimental");
-		expect(requestHeaders?.get("originator")).toBe("pi");
-		expect(result.details?.provider).toBe("openai-codex");
-		expect(result.details?.imageCount).toBe(1);
+const first = catalogModel("deepinfra", "first-image", "openai-images");
+const second = catalogModel("openrouter", "second-image", "openrouter-images");
+const xai = catalogModel("xai", "grok-imagine-image", "openai-images");
+const active = catalogModel("xai", "grok-4.5", "openai-responses", "chat");
+const xaiGenerate = "https://xai.example/v1/images/generations";
+const codexImage = catalogModel("openai-codex", "gpt-image-2", "openai-codex-responses");
+const codexCarrier = catalogModel("openai-codex", "gpt-5.5", "openai-codex-responses", "chat");
+const completed = (output: object[]) => ({ type: "response.completed", response: { output } });
+const imageItem = (result: string) => ({ type: "image_generation_call", result });
+function codexResponse(...events: object[]) {
+	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
 	});
+}
+function codexClient(respond: () => Response) {
+	return imageClient({ models: [codexImage, codexCarrier], settings: imageRole(codexImage) }, respond);
+}
 
-	it("adds Codex account headers when the bearer token exposes an account id", async () => {
-		let requestHeaders: Headers | undefined;
-		const tokenPayload = Buffer.from(
-			JSON.stringify({
-				"https://api.openai.com/auth": { chatgpt_account_id: "acc_test" },
-			}),
-		).toString("base64");
-		const codexJwt = `header.${tokenPayload}.signature`;
+const input = [{ data: PNG_DATA, mime_type: "image/png" }];
 
-		const fetchMock: typeof fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-			requestHeaders = new Headers(init?.headers);
-			return new Response(
-				[
-					"event: response.output_item.done",
-					`data: ${JSON.stringify({
-						type: "response.output_item.done",
-						item: {
-							type: "image_generation_call",
-							result: Buffer.from("fake-codex-jwt-webp").toString("base64"),
-							status: "completed",
-						},
-					})}`,
-					"",
-					"event: response.completed",
-					`data: ${JSON.stringify({
-						type: "response.completed",
-						response: { output: [], status: "completed", error: null },
-					})}`,
-					"",
-				].join("\n"),
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		}) as unknown as typeof fetch;
+describe("imageGenTool catalog routing", () => {
+	afterEach(() => vi.restoreAllMocks());
 
-		const model = {
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			id: "gpt-5.5-codex",
-			name: "GPT Codex",
-			baseUrl: "https://example-proxy.invalid/backend-api",
-		} as Model;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => codexJwt,
-				getApiKeyForProvider: async () => undefined,
-				authStorage: { rotateSessionCredential: async () => false },
-				resolver: () => async () => codexJwt,
-			} as unknown as ModelRegistry,
-			model,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-codex-jwt", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestHeaders?.get("authorization")).toBe(`Bearer ${codexJwt}`);
-		expect(requestHeaders?.get("chatgpt-account-id")).toBe("acc_test");
-		expect(result.details?.imageCount).toBe(1);
-	});
-	it("routes xAI image generation with xAI-only aspect ratios", async () => {
-		setImageProviderOrder(["xai"]);
-		let requestUrl: string | undefined;
-		let requestBody: Record<string, unknown> | undefined;
-		const captured: { authorization: string | null; userAgent: string | null } = {
-			authorization: null,
-			userAgent: null,
-		};
-
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-			const headers = new Headers(init?.headers);
-			captured.authorization = headers.get("authorization");
-			captured.userAgent = headers.get("user-agent");
-			return new Response(
-				JSON.stringify({
-					data: [{ b64_json: Buffer.from("fake-xai-image").toString("base64") }],
-				}),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKeyForProvider: async (provider: string) => (provider === "xai-oauth" ? "test-xai-token" : undefined),
-				getProviderBaseUrl: () => undefined,
-				getAll: () => [],
-				authStorage: {
-					hasNonEnvCredential: (provider: string) => provider === "xai-oauth",
-					rotateSessionCredential: async () => false,
-				},
-				resolver: () => async () => "test-xai-token",
-			} as unknown as ModelRegistry,
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-xai", { subject: "a cat", aspect_ratio: "3:2" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe("https://api.x.ai/v1/images/generations");
-		expect(captured.authorization).toBe("Bearer test-xai-token");
-		expect(captured.userAgent).toBe(USER_AGENT);
-		expect(requestBody).toMatchObject({
-			model: "grok-imagine-image",
-			prompt: "a cat.",
-			aspect_ratio: "3:2",
-			resolution: "1k",
-			n: 1,
-			response_format: "b64_json",
+	it("offline skips a foreign image backend and uses a same-provider fallback", async () => {
+		const settings = Settings.isolated({
+			"models.offline": true,
+			modelRoles: { image: "deepinfra/first-image" },
+			"retry.fallbackChains": { image: ["xai/grok-imagine-image"] },
 		});
-		expect(result.details?.provider).toBe("xai");
-		expect(result.details?.model).toBe("grok-imagine-image");
-		expect(result.details?.imageCount).toBe(1);
-		const savedPath = result.details?.imagePaths[0];
-		if (!savedPath) throw new Error("Expected generated image path");
-		expect(await Bun.file(savedPath).bytes()).toEqual(Buffer.from("fake-xai-image"));
+		const { run, requests } = imageClient({ models: [first, xai, active], settings, activeModel: active });
+		expect((await run()).details?.provider).toBe("xai");
+		expect(requests.map(req => req.url)).toEqual([xaiGenerate]);
 	});
 
-	it("prefers the active xAI provider over unrelated credentialed providers", async () => {
-		const requestUrls: string[] = [];
-		const fetchMock = (async (input: string | URL | Request) => {
-			const url = input.toString();
-			requestUrls.push(url);
-			if (!url.startsWith("https://api.x.ai/")) {
-				throw new Error(`Unexpected provider request: ${url}`);
-			}
-			return new Response(
-				JSON.stringify({ data: [{ b64_json: Buffer.from("active-xai-image").toString("base64") }] }),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-		const model = {
-			api: "openai-completions",
-			provider: "xai-oauth",
-			id: "grok-4.5",
-			name: "Grok 4.5",
-			baseUrl: "https://api.x.ai/v1",
-		} as Model;
-		const ctx = createAntigravityXAIContext(model, fetchMock);
-
-		const result = await imageGenTool.execute("call-active-xai", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrls).toEqual(["https://api.x.ai/v1/images/generations"]);
-		expect(result.details?.provider).toBe("xai");
+	it("uses an explicit model override ahead of the configured role", async () => {
+		const { run, requests } = imageClient({ models: [first, second], settings: imageRole(first, second) });
+		expect((await run({ model: "openrouter/second-image" })).details?.model).toBe("second-image");
+		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
-	it("falls back to xAI after the active OpenAI provider HTTP failure", async () => {
-		const requestUrls: string[] = [];
-		const fetchMock = (async (input: string | URL | Request) => {
-			const url = input.toString();
-			requestUrls.push(url);
-			if (url.startsWith("https://api.openai.com/")) {
-				return new Response(JSON.stringify({ error: { message: "model unavailable" } }), {
-					status: 404,
-					headers: { "content-type": "application/json" },
-				});
-			}
-			return new Response(
-				JSON.stringify({ data: [{ b64_json: Buffer.from("openai-fallback-xai-image").toString("base64") }] }),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-		const model = {
-			api: "openai-responses",
-			provider: "openai",
-			id: "gpt-5.5",
-			name: "GPT 5.5",
-			baseUrl: "https://api.openai.com/v1",
-		} as Model;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => "test-openai-key",
-				getApiKeyForProvider: async (provider: string) => (provider === "xai-oauth" ? "test-xai-token" : undefined),
-				getProviderBaseUrl: () => undefined,
-				getAll: () => [],
-				authStorage: {
-					hasNonEnvCredential: (provider: string) => provider === "xai-oauth",
-					rotateSessionCredential: async () => false,
-				},
-				resolver: () => async () => "test-openai-key",
-			} as unknown as ModelRegistry,
-			model,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
-
-		const result = await imageGenTool.execute("call-openai-fallback-xai", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrls).toEqual(["https://api.openai.com/v1/responses", "https://api.x.ai/v1/images/generations"]);
-		expect(result.details?.provider).toBe("xai");
+	it("tries the session model's image swap before the default chain", async () => {
+		const openai = catalogModel("openai", "gpt-image-2", "openai-responses");
+		const { run, requests } = imageClient({ models: [openai, xai, active], activeModel: active });
+		expect((await run()).details?.provider).toBe("xai");
+		expect(requests.map(req => req.url)).toEqual([xaiGenerate]);
 	});
 
-	it("falls back to xAI after an earlier provider HTTP failure", async () => {
-		const requestUrls: string[] = [];
-		const fetchMock = (async (input: string | URL | Request) => {
-			const url = input.toString();
-			requestUrls.push(url);
-			if (url.includes("streamGenerateContent")) {
-				return new Response(JSON.stringify({ error: { message: "image endpoint unavailable" } }), {
-					status: 404,
-					headers: { "content-type": "application/json" },
-				});
-			}
-			return new Response(
-				JSON.stringify({ data: [{ b64_json: Buffer.from("fallback-xai-image").toString("base64") }] }),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-		const ctx = createAntigravityXAIContext(undefined, fetchMock);
-
-		const result = await imageGenTool.execute("call-fallback-xai", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrls).toEqual([
-			"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-			"https://api.x.ai/v1/images/generations",
-		]);
-		expect(result.details?.provider).toBe("xai");
+	it.each([
+		[first, { deepinfra: undefined }],
+		[catalogModel("custom", "unsupported-image", "openai-completions"), {}],
+	] as const)("skips unusable $0.id and continues the chain", async (primary, credentials) => {
+		const { run, requests } = imageClient({
+			models: [primary, second],
+			settings: imageRole(primary, second),
+			credentials,
+		});
+		expect((await run()).details?.model).toBe("second-image");
+		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
-	it("skips active providers that do not support the requested aspect ratio", async () => {
-		const requestUrls: string[] = [];
-		const fetchMock = (async (input: string | URL | Request) => {
-			const url = input.toString();
-			requestUrls.push(url);
-			if (!url.startsWith("https://api.x.ai/")) {
-				throw new Error(`Unexpected provider request: ${url}`);
-			}
-			return new Response(
-				JSON.stringify({ data: [{ b64_json: Buffer.from("xai-aspect-ratio-image").toString("base64") }] }),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		}) as unknown as typeof fetch;
-		const model = {
-			api: "google-generative-ai",
-			provider: "google",
-			id: "gemini-3-pro-image-preview",
-			name: "Gemini 3 Pro Image",
-			baseUrl: "https://generativelanguage.googleapis.com",
-		} as Model;
-		const ctx: CustomToolContext = {
-			fetch: fetchMock,
-			sessionManager: {
-				getCwd: () => "/tmp",
-				getSessionId: () => "test-session",
-			} as unknown as ReadonlySessionManager,
-			modelRegistry: {
-				getApiKey: async () => undefined,
-				getApiKeyForProvider: async (provider: string) => {
-					if (provider === "google") return "test-gemini-token";
-					if (provider === "xai-oauth") return "test-xai-token";
-					return undefined;
-				},
-				getProviderBaseUrl: () => undefined,
-				getAll: () => [],
-				authStorage: {
-					hasNonEnvCredential: (provider: string) => provider === "xai-oauth",
-					rotateSessionCredential: async () => false,
-				},
-				resolver: (provider: string) => async () =>
-					provider === "google" ? "test-gemini-token" : "test-xai-token",
-			} as unknown as ModelRegistry,
-			model,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		};
 
-		const result = await imageGenTool.execute(
-			"call-gemini-aspect-ratio-fallback",
-			{ subject: "a cat", aspect_ratio: "3:2" },
-			undefined,
-			ctx,
+	it("advances after provider HTTP failures and aggregates an exhausted chain", async () => {
+		const opts = { models: [first, second], settings: imageRole(first, second) };
+		const succeeded = imageClient(opts, index =>
+			index === 0 ? new Response("first failed", { status: 503 }) : imageResponse(),
 		);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
+		expect((await succeeded.run()).details?.model).toBe("second-image");
 
-		expect(requestUrls).toEqual(["https://api.x.ai/v1/images/generations"]);
-		expect(result.details?.provider).toBe("xai");
+		const gatewayPage = `<!DOCTYPE html><body>${"<p>Bad gateway</p>\n".repeat(500)}</body>`;
+		const failed = imageClient(opts, index =>
+			index === 0
+				? Response.json({ error: { message: "Duplicate parameter: 'image'." } }, { status: 400 })
+				: new Response(gatewayPage, { status: 502 }),
+		);
+		const error = await failed.run().catch((cause: unknown) => cause);
+		if (!(error instanceof AggregateError)) throw new Error("Expected an exhausted image chain");
+		expect(error.errors).toHaveLength(2);
+		expect(error.message).toContain("deepinfra/first-image image request failed (400): Duplicate parameter: 'image'");
+		expect(error.message).toContain("openrouter/second-image image request failed (502)");
+		expect(error.message).not.toContain("\n");
+		expect(error.message.length).toBeLessThan(gatewayPage.length / 4);
 	});
+
+	it("propagates transport I/O failures without trying the next model", async () => {
+		const { run, requests } = imageClient({ models: [first, second], settings: imageRole(first, second) }, () => {
+			throw new TypeError("socket closed");
+		});
+		await expect(run()).rejects.toThrow("socket closed");
+		expect(requests).toHaveLength(1);
+	});
+
+	it("falls back from missing OpenAI edits to generations, forwarding the selected model and references", async () => {
+		const { run, requests } = imageClient({ models: [first], settings: imageRole(first) }, index =>
+			index === 0 ? new Response("missing edits", { status: 404 }) : imageResponse(),
+		);
+		await run({ input });
+		expect(requests.map(req => req.url)).toEqual([
+			"https://deepinfra.example/v1/images/edits",
+			"https://deepinfra.example/v1/images/generations",
+		]);
+		const [edit, fallback] = requests.map(req => req.body);
+		expect(edit).toMatchObject({
+			model: "first-image",
+			images: [{ image_url: `data:image/png;base64,${PNG_DATA}` }],
+		});
+		expect(edit).not.toHaveProperty("input_references");
+		expect(fallback).toEqual(edit);
+	});
+
+	it("uses OpenRouter native images with edit references and response media types", async () => {
+		const { run, requests } = imageClient({ models: [second], settings: imageRole(second) }, () =>
+			imageResponse("image/webp"),
+		);
+		const result = await run({ input, aspect_ratio: "16:9" });
+		expect(requests[0]?.body).toMatchObject({
+			model: "second-image",
+			n: 1,
+			aspect_ratio: "16:9",
+			input_references: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_DATA}` } }],
+		});
+		expect(result.content).toEqual([
+			expect.objectContaining({ type: "text" }),
+			{ type: "image", data: PNG_DATA, mimeType: "image/webp" },
+		]);
+		expect(result.details?.imagePaths).toHaveLength(1);
+	});
+
+	it("uses the selected Gemini catalog id and base URL", async () => {
+		const model = catalogModel("google", "gemini-selected-image", "google-generative-ai");
+		const { run, requests } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+			Response.json({
+				candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+			}),
+		);
+		expect((await run()).details?.model).toBe("gemini-selected-image");
+		expect(requests[0]?.url).toBe("https://google.example/v1/models/gemini-selected-image:generateContent");
+	});
+
+	it.each([
+		{ label: "explicit Factory role", explicit: true, alternate: false, id: "gpt-image-2.5-sunburst" },
+		{ label: "Factory login alone", explicit: false, alternate: false, id: "gpt-image-2.6-sunburst" },
+		{ label: "higher priority default", explicit: false, alternate: true, id: "grok-imagine-image" },
+	])("routes $label through the expected backend", async ({ explicit, alternate, id }) => {
+		const factory = factoryDroidRegistry()
+			.filter(({ spec }) => spec.id === "kimi-k3" || buildModel(spec).kind === "image")
+			.map(row => buildModel(buildFactoryDroidModel(row)));
+		const models = alternate ? [...factory, xai] : factory;
+		const chosen = factory.find(model => model.id === id);
+		const { run, requests } = imageClient({
+			models,
+			activeModel: factory.find(model => model.id === "kimi-k3"),
+			settings: explicit && chosen ? imageRole(chosen) : undefined,
+		});
+		expect((await run()).details?.model).toBe(id);
+		expect(requests.map(req => [req.url, req.body.model])).toEqual([
+			[alternate ? xaiGenerate : "https://api.factory.ai/api/llm/o/v1/images/generations", id],
+		]);
+	});
+
+	it("routes OpenAI hosted images through the active same-provider carrier", async () => {
+		const image = catalogModel("openai", "gpt-image-selected", "openai-responses");
+		const carrier = catalogModel("openai", "gpt-5.5", "openai-responses", "chat");
+		const { run, requests } = imageClient(
+			{ models: [image, carrier], activeModel: carrier, settings: imageRole(image) },
+			hostedResponse,
+		);
+		expect((await run()).details?.model).toBe("gpt-image-selected");
+		expect(requests[0]?.body).toMatchObject({
+			model: "gpt-5.5",
+			tools: [{ type: "image_generation", model: "gpt-image-selected" }],
+		});
+	});
+
+	it.each(["my-proxy", "litellm"])(
+		"lets %s generate via a hosted session model without its swap target",
+		async provider => {
+			const model = catalogModel(provider, "gpt-5.6-sol", "openai-responses", "chat");
+			const { ctx, run, requests } = imageClient({ models: [model], activeModel: model }, hostedResponse);
+			expect((await run()).details?.imageCount).toBe(1);
+			expect(requests[0]?.body).toMatchObject({ model: "gpt-5.6-sol", tools: [{ type: "image_generation" }] });
+			expect((requests[0]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("model");
+			if (provider === "litellm")
+				expect(requests[0]?.headers.get("x-litellm-session-id")).toBe(ctx.sessionManager.getSessionId());
+		},
+	);
+
+	it("uses a Codex carrier without sending an image tool model, and reports the backend configuration", async () => {
+		const { run, requests } = codexClient(() =>
+			codexResponse(
+				{ type: "response.output_item.done", item: { ...imageItem(WEBP_DATA), size: "1774x887", quality: "low" } },
+				{
+					type: "response.completed",
+					response: {
+						output: [],
+						tools: [{ type: "image_generation", model: "gpt-image-2-codex", size: "auto", quality: "auto" }],
+					},
+				},
+			),
+		);
+		const result = await run({ aspect_ratio: "16:9" });
+		expect(requests[0]?.body).toMatchObject({ model: "gpt-5.5", tools: [{ type: "image_generation" }] });
+		expect((requests[0]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("model");
+		expect(result.details?.model).toBe("gpt-image-2-codex");
+		expect(result.content[1]).toMatchObject({ type: "image", data: WEBP_DATA });
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(text).toContain("Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)");
+		expect(text).toContain("(1774x887, quality low)");
+	});
+
+	it("fails when Codex returns no image", async () => {
+		await expect(codexClient(() => codexResponse(completed([]))).run()).rejects.toThrow(/returned no image/);
+	});
+
+	it.each([
+		[{ aspect_ratio: "3:2" }, "landscape image, 3:2 aspect ratio", "1536x1024"],
+		[{ image_size: "1024x1536" }, "portrait image, 1024x1536 pixels", "1024x1536"],
+	] as const)("sends the Codex size in the prompt and tool: %j", async (param, description, size) => {
+		const { run, requests } = codexClient(() => codexResponse(completed([imageItem(REAL_PNG_DATA)])));
+		const result = await run({ subject: "apple", ...param });
+		expect(requests[0]?.body).toMatchObject({
+			input: [{ content: [{ text: `apple.\n\nOutput format: ${description}.` }] }],
+			tools: [{ size }],
+		});
+		if (!("image_size" in param)) return;
+		const image = result.content[1];
+		if (image?.type !== "image") throw new Error("Expected an image");
+		const dimensions = { width: 1024, height: 1536 };
+		expect(await new Bun.Image(Buffer.from(image.data, "base64")).metadata()).toMatchObject(dimensions);
+		expect(await new Bun.Image(fs.readFileSync(result.details!.imagePaths[0]!)).metadata()).toMatchObject(dimensions);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects a FIFO image input before reading or contacting the provider",
+		async () => {
+			// Real kernel FIFO I/O cannot be driven by fake timers; the race proves the async read rejects boundedly.
+			const tempDir = TempDir.createSync("omp-image-special-file-");
+			const fifo = path.join(tempDir.path(), "input.png");
+			try {
+				expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+				let fetchCalls = 0;
+				const model = catalogModel("deepinfra", "test-image", "openai-images");
+				const ctx = createContext({
+					models: [model],
+					settings: Settings.isolated(),
+					fetch: async () => {
+						fetchCalls++;
+						return imageResponse();
+					},
+				});
+				const loading = imageGenTool
+					.execute(
+						"special-image",
+						{ subject: "edit", model: "deepinfra/test-image", input: [{ path: fifo }] },
+						undefined,
+						ctx,
+					)
+					.then(
+						() => undefined,
+						error => error,
+					);
+				const outcome = await Promise.race([loading, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+				if (outcome === "HUNG") {
+					try {
+						fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+					} catch (error) {
+						if (!hasFsCode(error, "ENXIO")) throw error;
+					}
+					await loading;
+				}
+				expect(outcome).toBeInstanceOf(Error);
+				expect(outcome).toHaveProperty(
+					"message",
+					`Cannot load '${fifo}': it is a FIFO, not a regular file or directory.`,
+				);
+				expect(fetchCalls).toBe(0);
+			} finally {
+				tempDir.removeSync();
+			}
+		},
+		10_000,
+	);
 });

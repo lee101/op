@@ -1,9 +1,9 @@
 {
   "name": "hello-extension",
   "version": "1.0.0",
-  "description": "Minimal openpaths extension example",
-  "homepage": "https://openpaths.io",
-  "op": {
+  "description": "Minimal omp extension example",
+  "homepage": "https://omp.sh",
+  "omp": {
     "extensions": ["./index.ts"]
   }
 }

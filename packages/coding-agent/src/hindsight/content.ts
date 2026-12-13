@@ -5,13 +5,17 @@
  * (vectorize-io/hindsight @ hindsight-integrations/opencode/src/content.ts):
  *   - tag stripping for anti-feedback (a recalled <memories> block must
  *     never end up retained as a new memory)
- *   - recall query composition + truncation under a character budget
+ *   - recall query composition + truncation under character and token budgets
  *   - retention transcript framing
  */
+
+import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 
 export interface HindsightMessage {
 	role: string;
 	content: string;
+	/** Original SessionEntry.timestamp; omitted when the source had none. */
+	timestamp?: string;
 }
 
 export interface RecallResultLike {
@@ -25,7 +29,7 @@ const LEGACY_HINDSIGHT_MEMORIES_REGEX = /<hindsight_memories>[\s\S]*?<\/hindsigh
 const LEGACY_RELEVANT_MEMORIES_REGEX = /<relevant_memories>[\s\S]*?<\/relevant_memories>/g;
 const MENTAL_MODELS_REGEX = /<mental_models>[\s\S]*?<\/mental_models>/g;
 
-const RETENTION_PROTOCOL_MARKER_REGEX = /^\[(?:role:\s*[-_a-zA-Z0-9]+|[-_a-zA-Z0-9]+:end)\]$/;
+const RETENTION_PROTOCOL_MARKER_REGEX = /^\[(?:role:\s*[-_a-zA-Z0-9]+|[-_a-zA-Z0-9]+:end|timestamp:\s+.+)\]$/;
 /**
  * Strip `<memories>`, `<mental_models>`, and legacy memory blocks.
  *
@@ -122,30 +126,75 @@ export function composeRecallQuery(
 	if (recallContextTurns <= 1 || messages.length === 0) return latest;
 
 	const contextual = sliceLastTurnsByUserBoundary(messages, recallContextTurns);
-	const contextLines: string[] = [];
+	let trailingUserIndex = -1;
+	for (let i = contextual.length - 1; i >= 0; i--) {
+		if (contextual[i].role === "user") {
+			trailingUserIndex = i;
+			break;
+		}
+	}
 
-	for (const msg of contextual) {
+	const contextLines: string[] = [];
+	for (let i = 0; i < contextual.length; i++) {
+		const msg = contextual[i];
 		const content = stripMemoryTags(msg.content).trim();
-		if (!content) continue;
-		if (msg.role === "user" && content === latest) continue;
-		contextLines.push(`${msg.role}: ${content}`);
+		if (!content || (msg.role === "assistant" && !hasSubstantiveContent(content))) continue;
+		if (i === trailingUserIndex && content === latest) continue;
+		const safeContent = content.replace(/\n(?=(?:user|assistant|system|tool): )/g, "\n  ");
+		contextLines.push(`${msg.role}: ${safeContent}`);
 	}
 
 	if (contextLines.length === 0) return latest;
 	return ["Prior context:", contextLines.join("\n"), latest].join("\n\n");
 }
 
-/**
- * Truncate a composed recall query to `maxChars`.
- *
- * Always preserves the latest user message. Drops oldest context lines first
- * and degrades gracefully when even the latest message exceeds the budget.
- */
-export function truncateRecallQuery(query: string, latestQuery: string, maxChars: number): string {
-	if (maxChars <= 0 || query.length <= maxChars) return query;
+/** Hindsight's default recall query limit in `o200k_base` tokens; the server rejects a longer query with HTTP 400. */
+export const HINDSIGHT_RECALL_MAX_QUERY_TOKENS = 500;
 
+const countRecallTokens = (text: string): number => countTokens(text, Encoding.O200kBase);
+const countRecallChars = (text: string): number => text.length;
+const charPrefix = (text: string, limit: number): string => text.slice(0, limit);
+
+/** Longest prefix of `text` within `maxTokens`, never ending on half a surrogate pair. */
+function tokenPrefix(text: string, maxTokens: number): string {
+	// Counts grow with length up to whole-word jitter, so bisect; `lo` always fits, `hi` never does.
+	let lo = 0;
+	let hi = text.length;
+	while (hi - lo > 1) {
+		const mid = (lo + hi) >>> 1;
+		if (countRecallTokens(text.slice(0, mid)) <= maxTokens) lo = mid;
+		else hi = mid;
+	}
+	const last = text.charCodeAt(lo - 1);
+	return text.slice(0, last >= 0xd800 && last <= 0xdbff ? lo - 1 : lo);
+}
+
+/**
+ * Truncate a composed recall query to `maxChars` characters and, when `maxTokens`
+ * is given, to that many `o200k_base` tokens.
+ */
+export function truncateRecallQuery(query: string, latestQuery: string, maxChars: number, maxTokens?: number): string {
+	const bounded =
+		maxChars > 0 && query.length > maxChars
+			? trimRecallQuery(query, latestQuery, maxChars, countRecallChars, charPrefix)
+			: query;
+	if (maxTokens === undefined || countRecallTokens(bounded) <= maxTokens) return bounded;
+	return trimRecallQuery(bounded, latestQuery, maxTokens, countRecallTokens, tokenPrefix);
+}
+
+/**
+ * Always preserves the latest user message. Drops oldest context lines first
+ * and degrades gracefully when even the latest message exceeds the limit.
+ */
+function trimRecallQuery(
+	query: string,
+	latestQuery: string,
+	limit: number,
+	size: (text: string) => number,
+	prefix: (text: string, limit: number) => string,
+): string {
 	const latest = latestQuery.trim();
-	const latestOnly = latest.length > maxChars ? latest.slice(0, maxChars) : latest;
+	const latestOnly = size(latest) > limit ? prefix(latest, limit) : latest;
 
 	if (!query.includes("Prior context:")) return latestOnly;
 
@@ -156,16 +205,16 @@ export function truncateRecallQuery(query: string, latestQuery: string, maxChars
 	const suffix = `\n\n${latest}`;
 	const suffixIndex = query.lastIndexOf(suffix);
 	if (suffixIndex === -1) return latestOnly;
-	if (suffix.length >= maxChars) return latestOnly;
+	if (size(suffix) >= limit) return latestOnly;
 
 	const contextBody = query.slice(markerIndex + contextMarker.length, suffixIndex);
-	const contextLines = contextBody.split("\n").filter(Boolean);
+	const contextEntries = contextBody.split(/\n(?=(?:user|assistant|system|tool): )/).filter(Boolean);
 
 	const kept: string[] = [];
-	for (let i = contextLines.length - 1; i >= 0; i--) {
-		kept.unshift(contextLines[i]);
+	for (let i = contextEntries.length - 1; i >= 0; i--) {
+		kept.unshift(contextEntries[i]);
 		const candidate = `${contextMarker}${kept.join("\n")}${suffix}`;
-		if (candidate.length > maxChars) {
+		if (size(candidate) > limit) {
 			kept.shift();
 			break;
 		}
@@ -190,12 +239,20 @@ export interface RetentionTranscript {
  * Messages are tag-stripped before framing to break the recall→retain loop.
  * Returns `{ transcript: null }` when nothing meaningful survives.
  */
-function formatRetentionMessages(messages: HindsightMessage[]): RetentionTranscript {
+function formatRetentionMessage(msg: HindsightMessage, includeTimestamps = false): string | null {
+	const content = stripMemoryTags(msg.content).trim();
+	if (!hasSubstantiveContent(content)) return null;
+	const header = `[role: ${msg.role}]`;
+	const timestamp = includeTimestamps ? msg.timestamp?.trim() : undefined;
+	const stamped = timestamp ? `${header}\n[timestamp: ${timestamp}]` : header;
+	return `${stamped}\n${content}\n[${msg.role}:end]`;
+}
+
+function formatRetentionMessages(messages: HindsightMessage[], includeTimestamps = false): RetentionTranscript {
 	const parts: string[] = [];
 	for (const msg of messages) {
-		const content = stripMemoryTags(msg.content).trim();
-		if (!hasSubstantiveContent(content)) continue;
-		parts.push(`[role: ${msg.role}]\n${content}\n[${msg.role}:end]`);
+		const formatted = formatRetentionMessage(msg, includeTimestamps);
+		if (formatted) parts.push(formatted);
 	}
 
 	if (parts.length === 0) return { transcript: null, messageCount: 0 };
@@ -235,6 +292,7 @@ export function stripRetentionProtocolMarkers(content: string): string {
 export function prepareRetentionTranscript(
 	messages: HindsightMessage[],
 	retainFullWindow = false,
+	options?: { includeTimestamps?: boolean },
 ): RetentionTranscript {
 	if (messages.length === 0) return { transcript: null, messageCount: 0 };
 
@@ -253,7 +311,7 @@ export function prepareRetentionTranscript(
 		targetMessages = messages.slice(lastUserIdx);
 	}
 
-	return formatRetentionMessages(targetMessages);
+	return formatRetentionMessages(targetMessages, options?.includeTimestamps === true);
 }
 
 /** Format all retention messages without protocol markers for embedding, FTS, and recall display. */

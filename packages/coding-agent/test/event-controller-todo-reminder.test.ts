@@ -1,79 +1,71 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
-import { EventController } from "@openpaths/coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@openpaths/coding-agent/modes/theme/theme";
-import type { InteractiveModeContext } from "@openpaths/coding-agent/modes/types";
-import type { AgentSessionEvent } from "@openpaths/coding-agent/session/agent-session";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { initTheme } from "../src/ui/theme/service";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { emit } from "./helpers/t-coding-agen-1";
 
-beforeAll(async () => {
-	await initTheme(false);
+beforeAll(() => {
+	initTheme();
 });
 
-function createContext() {
-	const present = vi.fn();
-	const ctx = {
-		isInitialized: true,
-		init: vi.fn(async () => {}),
-		ui: { requestRender: vi.fn() },
-		transcriptMessageComponents: new WeakMap(),
-		pendingTools: new Map(),
-		statusLine: { invalidate: vi.fn(), markActivityStart: vi.fn() },
-		updateEditorTopBorder: vi.fn(),
-		clearPinnedError: vi.fn(),
-		ensureLoadingAnimation: vi.fn(),
-		// `viewSession.isStreaming` is read by `#ensureWorkingLoaderWhileStreaming`,
-		// which runs at the top of `tool_execution_end` (and other streaming-event
-		// handlers). Leaving it false matches the implicit assumption in this
-		// fixture: the todo HUD lifecycle is independent of the working loader.
-		viewSession: { isStreaming: false },
-		setTodos: vi.fn(),
-		present,
-	} as unknown as InteractiveModeContext;
-	return { ctx, present };
+function createFixture() {
+	const ctx = createInteractiveModeContext();
+	return { ctx, controller: new EventController(ctx), present: vi.spyOn(ctx, "presentEvent") };
 }
 
-function reminder(attempt: number, content = "pending task"): Extract<AgentSessionEvent, { type: "todo_reminder" }> {
-	return {
-		type: "todo_reminder",
-		todos: [{ content, status: "pending" }],
-		attempt,
-		maxAttempts: 3,
-	};
+function reminder(controller: EventController, attempt: number, content = "pending task") {
+	return emit(controller, "todo_reminder", { todos: [{ content, status: "pending" }], attempt, maxAttempts: 3 });
 }
 
 describe("EventController todo reminder", () => {
-	it("commits each reminder into durable chat history", async () => {
-		const { ctx, present } = createContext();
-		const controller = new EventController(ctx);
+	it("commits each reminder into durable chat history as its own block", async () => {
+		const { controller, present } = createFixture();
 
-		await controller.handleEvent(reminder(1, "old task"));
-		expect(present).toHaveBeenCalledTimes(1);
+		await reminder(controller, 1, "old task");
+		await reminder(controller, 2, "new task");
 
-		// A second reminder is a distinct escalation, committed as its own block —
-		// not merged into or replacing the first.
-		await controller.handleEvent(reminder(2, "new task"));
 		expect(present).toHaveBeenCalledTimes(2);
 		expect(present.mock.calls[0]![0]).not.toBe(present.mock.calls[1]![0]);
 	});
 
-	it("leaves committed reminders untouched when a todo tool succeeds", async () => {
-		const { ctx, present } = createContext();
-		const controller = new EventController(ctx);
+	it("leaves committed reminders untouched when a todo tool succeeds, updating only the HUD", async () => {
+		const { ctx, controller, present } = createFixture();
 		const phases = [{ name: "Implementation", tasks: [{ content: "done task", status: "completed" as const }] }];
+		await reminder(controller, 1);
 
-		await controller.handleEvent(reminder(1));
-		expect(present).toHaveBeenCalledTimes(1);
-
-		await controller.handleEvent({
-			type: "tool_execution_end",
+		await emit(controller, "tool_execution_end", {
 			toolCallId: "todo-1",
 			toolName: "todo",
 			isError: false,
 			result: { content: [{ type: "text", text: "" }], details: { phases } },
-		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
+		});
 
-		// The reminder stays in history (no retroactive removal); only the sticky
-		// HUD updates via setTodos.
 		expect(present).toHaveBeenCalledTimes(1);
 		expect(ctx.setTodos).toHaveBeenCalledWith(phases);
+	});
+
+	it("does not reveal a dismissed HUD for a read-only todo view", async () => {
+		const { ctx, controller } = createFixture();
+		const details = { op: "view", phases: [{ name: "Done", tasks: [{ content: "ship", status: "completed" }] }] };
+
+		await emit(controller, "tool_execution_end", {
+			toolCallId: "todo-view",
+			toolName: "todo",
+			isError: false,
+			result: { content: [{ type: "text", text: "Done" }], details },
+		});
+		await emit(controller, "message_end", {
+			message: {
+				role: "toolResult",
+				toolName: "todo",
+				toolCallId: "todo-view",
+				content: [],
+				isError: false,
+				timestamp: 1,
+				details,
+			},
+		});
+
+		expect(ctx.setTodos).not.toHaveBeenCalled();
 	});
 });

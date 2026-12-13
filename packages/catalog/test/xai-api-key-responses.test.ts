@@ -1,108 +1,110 @@
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 import * as path from "node:path";
-import { resolveProviderModels } from "@openpaths/catalog/model-manager";
-import { getBundledModels } from "@openpaths/catalog/models";
-import { CATALOG_PROVIDERS, DEFAULT_MODEL_PER_PROVIDER } from "@openpaths/catalog/provider-models/descriptors";
-import { xaiModelManagerOptions } from "@openpaths/catalog/provider-models/openai-compat";
-import type { ModelSpec } from "@openpaths/catalog/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { xaiModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { type Api, type Usage } from "@oh-my-pi/pi-catalog/types";
+import { applyPricingPeerFallback } from "../scripts/generated-policies";
 
-const XAI_RESPONSES_SPEC: ModelSpec<"openai-responses"> = {
-	id: "grok-4.5",
-	name: "Grok 4.5",
-	api: "openai-responses",
-	provider: "xai",
-	baseUrl: "https://api.x.ai/v1",
-	reasoning: true,
-	input: ["text", "image"],
-	cost: { input: 2, output: 6, cacheRead: 0.3, cacheWrite: 0 },
-	contextWindow: 500_000,
-	maxTokens: 500_000,
-};
-const XAI_COMPLETIONS_SPEC: ModelSpec<"openai-completions"> = {
-	id: "grok-4.5",
-	name: "Grok 4.5",
-	api: "openai-completions",
-	provider: "xai",
-	baseUrl: "https://api.x.ai/v1",
-	reasoning: true,
-	input: ["text", "image"],
-	cost: { input: 2, output: 6, cacheRead: 0.3, cacheWrite: 0 },
-	contextWindow: 500_000,
-	maxTokens: 500_000,
-};
+const baseUrl = "https://api.x.ai/v1";
+const id = "grok-4.5";
+const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const apiKey = "test-key";
+const card = { input: 2, output: 6, cacheRead: 0.3, cacheWrite: 0 };
+const spec = <T extends Api>(api: T, modelId = id) =>
+	fixtureModel(modelId, api, "xai", { baseUrl, cost: card, contextWindow: 500_000, maxTokens: 500_000 });
+const responses = spec("openai-responses");
+const completions = spec("openai-completions");
 
-describe("paid xai (XAI_API_KEY) Responses contract", () => {
-	it("registers xai on the catalog Responses discovery path", () => {
-		const entry = CATALOG_PROVIDERS.find(provider => provider.id === "xai");
-		expect(entry, "xai catalog descriptor").toBeDefined();
-		expect(entry!.defaultModel).toBe("grok-4.6");
-		expect(DEFAULT_MODEL_PER_PROVIDER.xai).toBe("grok-4.6");
-		expect(
-			getBundledModels("xai").find(model => model.id === "grok-4.6"),
-			"xai/grok-4.6 must be bundled for the default",
-		).toBeDefined();
-		expect(entry!.envVars).toContain("XAI_API_KEY");
-		const options = xaiModelManagerOptions({ apiKey: "test-key" });
-		expect(options.providerId).toBe("xai");
-		expect(options.fetchDynamicModels, "live /v1/models overlay").toBeTypeOf("function");
-		expect(options.dropCachedModelIdsOnStaticMismatch).toEqual(getBundledModels("xai").map(model => model.id));
-		expect(options.dropCachedModelIdsOnStaticMismatch).toContain("grok-4.6");
+describe("paid xAI Responses", () => {
+	it("keeps the image runner transport when the live chat roster repeats its id", async () => {
+		const options = xaiModelManagerOptions({
+			apiKey,
+			fetch: async input =>
+				String(input) === `${baseUrl}/models`
+					? Response.json({
+							data: [
+								{ id: "grok-imagine-image" },
+								{ id, name: "Grok 4.5 Live", context_length: 333_000, max_completion_tokens: 44_000 },
+							],
+						})
+					: new Response(null, { status: 404 }),
+		});
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.find(model => model.id === "grok-imagine-image")).toMatchObject({
+			api: "openai-images",
+			kind: "image",
+			supportsTools: false,
+		});
+		expect(models.find(model => model.id === id)).toMatchObject({
+			api: "openai-responses",
+			contextWindow: 333_000,
+			maxTokens: 44_000,
+		});
 	});
 
-	it("bundles every paid xai chat model on openai-responses", () => {
-		const models = getBundledModels("xai");
-		expect(models.length).toBeGreaterThan(0);
-		for (const model of models) {
-			expect(model.api, `${model.provider}/${model.id}`).toBe("openai-responses");
-			expect(model.baseUrl).toBe("https://api.x.ai/v1");
-		}
+	it.each([
+		[id, id, { input: 4, output: 12, cacheRead: 0.6, cacheWrite: 0 }],
+		[
+			"grok-4.20-multi-agent-beta-latest",
+			"grok-4.20-multi-agent-0309",
+			{ input: 2.5, output: 5, cacheRead: 0.4, cacheWrite: 0 },
+		],
+	] as const)("bridges paid %s to SuperGrok %s at the correct 200K tier (#18404)", (paidId, oauthId, tier) => {
+		const paidSpec = spec("openai-responses", paidId);
+		const oauthSpec = { ...paidSpec, id: oauthId, provider: "xai-oauth", cost: zero };
+		const composerSpec = { ...oauthSpec, id: "grok-composer-2.5-fast" };
+		const [paid, oauth, composer] = applyPricingPeerFallback([paidSpec, oauthSpec, composerSpec]);
+		if (!paid || !oauth || !composer) throw new Error("Pricing policy dropped a model");
+		expect(oauth.cost).toEqual(paid.cost);
+		const model = buildModel(oauth);
+		expect(model.cost).toEqual(buildModel(paid).cost);
+		expect(model.cost.longContext).toEqual({ ...tier, inputThreshold: 200_000, inputThresholdInclusive: true });
+		expect(buildModel(composer).cost).toEqual(zero);
+		const usage: Usage = {
+			input: 100_000,
+			output: 1_000,
+			cacheRead: 100_000,
+			cacheWrite: 0,
+			totalTokens: 201_000,
+			cost: { ...zero, total: 0 },
+		};
+		const bill = calculateCost(model, usage);
+		expect(bill.input).toBeCloseTo(tier.input / 10, 10);
+		expect(bill.output).toBeCloseTo(tier.output / 1000, 10);
+		expect(bill.cacheRead).toBeCloseTo(tier.cacheRead / 10, 10);
 	});
 
 	it("drops stale Chat Completions cache rows so Responses takes effect immediately", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-xai-completions-cache-"));
-		const dbPath = path.join(tempDir, "models.db");
-		try {
+		await withTempDir(async tempDir => {
+			const dbPath = path.join(tempDir, "models.db");
 			await resolveProviderModels(
 				{
 					providerId: "xai",
-					staticModels: [XAI_COMPLETIONS_SPEC],
-					fetchDynamicModels: async () => [XAI_COMPLETIONS_SPEC],
+					staticModels: [completions],
+					fetchDynamicModels: async () => [completions],
 					cacheDbPath: dbPath,
 				},
 				"online",
 			);
 
 			let fetches = 0;
-			const migrated = await resolveProviderModels(
-				{
-					...xaiModelManagerOptions(),
-					staticModels: [XAI_RESPONSES_SPEC],
-					cacheDbPath: dbPath,
-					fetchDynamicModels: async () => {
-						fetches += 1;
-						return [XAI_RESPONSES_SPEC];
-					},
+			const options = {
+				...xaiModelManagerOptions(),
+				staticModels: [responses],
+				cacheDbPath: dbPath,
+				fetchDynamicModels: async () => {
+					fetches++;
+					return [responses];
 				},
-				"online-if-uncached",
-			);
-
+			};
+			for (const strategy of ["online-if-uncached", "offline"] as const) {
+				const { models } = await resolveProviderModels(options, strategy);
+				expect(models.find(model => model.id === id)?.api).toBe("openai-responses");
+			}
 			expect(fetches).toBe(1);
-			expect(migrated.models.find(model => model.id === "grok-4.5")?.api).toBe("openai-responses");
-
-			const offline = await resolveProviderModels(
-				{
-					...xaiModelManagerOptions(),
-					staticModels: [XAI_RESPONSES_SPEC],
-					cacheDbPath: dbPath,
-					fetchDynamicModels: async () => null,
-				},
-				"offline",
-			);
-			expect(offline.models.find(model => model.id === "grok-4.5")?.api).toBe("openai-responses");
-		} finally {
-			await fs.rm(tempDir, { recursive: true, force: true });
-		}
+		});
 	});
 });

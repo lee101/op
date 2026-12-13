@@ -11,7 +11,8 @@
  *
  * The wrapper merges the resolved CA bundle into Bun's `RequestInit.tls.ca`.
  * Bun's `tls.ca` REPLACES the default trust store when set, so the wrapper
- * always seeds {@link tls.rootCertificates} when the caller has not already
+ * always seeds `tls.getCACertificates("default")` (bundled, system when
+ * `NODE_USE_SYSTEM_CA=1`, and extra roots) when the caller has not already
  * curated their own CA list.
  */
 import * as fs from "node:fs";
@@ -52,7 +53,7 @@ type BunTlsOptions = {
 
 type BunTlsRequestInit = RequestInit & { tls?: BunTlsOptions };
 
-const EXTRA_CA_FETCH_MARKER = Symbol("op.extraCaFetch");
+const EXTRA_CA_FETCH_MARKER = Symbol("omp.extraCaFetch");
 type ExtraCaFetch = FetchImpl & { [EXTRA_CA_FETCH_MARKER]?: true };
 
 /**
@@ -76,7 +77,7 @@ let cacheValue: string | undefined;
  *   path, matching Node's "extensionless filename is still a path" contract.
  *   `ENOENT` becomes {@link ExtraCaError}; other I/O errors bubble.
  */
-function resolveExtraCa(): string | undefined {
+export function resolveExtraCa(): string | undefined {
 	const raw = $env.NODE_EXTRA_CA_CERTS?.trim();
 	if (!raw) return undefined;
 
@@ -108,26 +109,20 @@ function resolveExtraCa(): string | undefined {
 	return cacheValue;
 }
 
-/** Test seam: drop the cached PEM so a follow-up call re-reads the env. */
-export function __resetExtraCaCache(): void {
-	cacheKey = undefined;
-	cacheValue = undefined;
-}
-
 /**
  * Merge `extraCa` into `init.tls.ca`. When the caller has not supplied a CA
- * list, the system root store is included alongside the extra bundle —
+ * list, the runtime default trust store is included alongside the extra bundle —
  * Bun's `tls.ca` replaces the default trust store, so omitting roots would
  * break every public host. When the caller already curated a list (e.g.
  * Anthropic Foundry's mTLS options, which already seed
- * `tls.rootCertificates`), only the extra CA is appended.
+ * `tls.getCACertificates("default")`), only the extra CA is appended.
  */
-function withExtraCaInit(init: RequestInit | undefined, extraCa: string): RequestInit {
+export function withExtraCaInit(init: RequestInit | undefined, extraCa: string): RequestInit {
 	const existingTls = (init as BunTlsRequestInit | undefined)?.tls;
 	const existingCa = existingTls?.ca;
 	let mergedCa: string[];
 	if (existingCa === undefined) {
-		mergedCa = [...tls.rootCertificates, extraCa];
+		mergedCa = [...tls.getCACertificates("default"), extraCa];
 	} else if (Array.isArray(existingCa)) {
 		mergedCa = [...existingCa, extraCa];
 	} else {
@@ -148,8 +143,7 @@ export function wrapFetchForExtraCa(fetchImpl: FetchImpl): FetchImpl {
 	if (maybeWrapped[EXTRA_CA_FETCH_MARKER]) return fetchImpl;
 	// Peek once at construction — if the env var is unset, skip the wrapper
 	// entirely so the hot fetch path stays a single function call. The env
-	// is evaluated again per request below to catch in-process updates from
-	// tests (`__resetExtraCaCache` + env mutation).
+	// is evaluated again per request below to catch in-process env updates.
 	if (!$env.NODE_EXTRA_CA_CERTS?.trim()) return fetchImpl;
 
 	const wrapped = Object.assign(
@@ -161,18 +155,4 @@ export function wrapFetchForExtraCa(fetchImpl: FetchImpl): FetchImpl {
 		{ [EXTRA_CA_FETCH_MARKER]: true as const },
 	);
 	return wrapped;
-}
-
-/**
- * Convenience for options-bag composition (e.g. the stream-entry path in
- * `@openpaths/ai`'s `stream.ts`, which mirrors `withRequestDebugFetch` so
- * the proxy/debug/extra-CA wrappers compose uniformly). No-op when the env
- * var is unset.
- */
-export function withExtraCaFetch<T extends { fetch?: FetchImpl } | undefined>(options: T): T {
-	if (!$env.NODE_EXTRA_CA_CERTS?.trim()) return options;
-	const fetchImpl = options?.fetch ?? (globalThis.fetch as FetchImpl);
-	const wrapped = wrapFetchForExtraCa(fetchImpl);
-	if (wrapped === fetchImpl && options?.fetch !== undefined) return options;
-	return { ...(options ?? {}), fetch: wrapped } as T;
 }

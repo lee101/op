@@ -1,6 +1,6 @@
-import { decodeJwt } from "@openpaths/ai/registry/oauth/openai-codex";
+import { decodeJwt } from "@oh-my-pi/pi-ai/registry/oauth/openai-codex";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { AuthStorage } from "../session/auth-storage";
-import * as git from "../utils/git";
 import { resolveExactSecurityOAuthAccess } from "./auth";
 import {
 	createSecurityEvidenceId,
@@ -8,6 +8,7 @@ import {
 	createSecurityFindingId,
 	createSecurityOccurrenceId,
 	createSecurityScanId,
+	repositoryRelativePath,
 	type SecurityAccountRef,
 	type SecurityConfidenceLevel,
 	type SecurityDispositionStatus,
@@ -25,7 +26,7 @@ import type { SecurityStore } from "./store";
 /**
  * ChatGPT's Codex Security cloud control plane. This authenticated web-app
  * contract is not a public OpenAI API: keep it isolated here, fail closed on
- * shape changes, and never use it as a fallback for OP-native inference.
+ * shape changes, and never use it as a fallback for OMP-native inference.
  */
 const DEFAULT_CLOUD_BASE_URL = "https://chatgpt.com/backend-api/aardvark";
 const ALL_FINDING_STATUSES = ["new", "triaged", "in_progress", "fixed", "wontfix", "duplicate", "false_positive"];
@@ -200,11 +201,15 @@ export class CodexSecurityCloudClient {
 		for (const [key, value] of Object.entries(options.query ?? {})) {
 			if (value !== undefined) url.searchParams.set(key, String(value));
 		}
+		let rejectedAccessToken: string | undefined;
 		for (let attempt = 0; attempt < 2; attempt += 1) {
 			const access = await resolveExactSecurityOAuthAccess(this.#authStorage, this.#account, {
 				forceRefresh: attempt > 0,
+				refreshReason: attempt > 0 ? "auth-recovery" : undefined,
+				rejectedAccessToken,
 				signal: options.signal,
 			});
+			rejectedAccessToken = access.accessToken;
 			const body = typeof options.body === "function" ? options.body(access.accessToken) : options.body;
 			const headers: Record<string, string> = {
 				Accept: "application/json",
@@ -369,16 +374,7 @@ export class CodexSecurityCloudClient {
 }
 
 function normalizePath(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.trim().replaceAll("\\", "/").replace(/^\.\//, "");
-	if (
-		!normalized ||
-		normalized.startsWith("/") ||
-		/^[a-zA-Z]:\//.test(normalized) ||
-		normalized.split("/").includes("..")
-	)
-		return undefined;
-	return normalized;
+	return typeof value === "string" ? repositoryRelativePath(value.trim()) : undefined;
 }
 
 function severity(value: unknown): SecuritySeverityLevel {
@@ -581,7 +577,8 @@ async function assertCloudRepositoryMatchesStore(
 	store: SecurityStore,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const origin = await git.remote.url(store.repositoryRoot, "origin", signal);
+	const repo = vcs.git(store.repositoryRoot);
+	const origin = repo ? await repo.remoteUrl("origin", signal).catch(() => null) : null;
 	if (!origin) {
 		throw new Error(
 			"Codex Security cloud import requires a verifiable repository identity; this project has no 'origin' remote",
@@ -629,7 +626,7 @@ export async function pullCodexSecurityCloudResults(
 	const revision = stats.lastScannedCommit;
 	const bundle: SecurityScanBundle = {
 		scan: {
-			documentType: "op-security.scan",
+			documentType: "omp-security.scan",
 			schemaVersion: "1.0",
 			id: scanId,
 			projectKey: input.store.projectKey,

@@ -1,8 +1,9 @@
-import { toNumber } from "@openpaths/catalog/utils";
+import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import {
 	ALIBABA_TOKEN_PLAN_CN_BASE_URL,
 	parseAlibabaTokenPlanCredential,
-} from "@openpaths/catalog/wire/alibaba-token-plan";
+} from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 import type {
 	CredentialRankingStrategy,
 	UsageFetchContext,
@@ -16,8 +17,6 @@ import { HOUR_MS, parsePositiveTimestamp, WEEK_MS } from "./shared";
 
 const PROVIDER = "alibaba-token-plan";
 const USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage";
-const BROWSER_USER_AGENT =
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const INTERNATIONAL_CONSOLE = {
 	origin: "https://home.qwencloud.com",
 	dashboardUrl: "https://home.qwencloud.com/billing/subscription/token-plan-individual",
@@ -46,7 +45,6 @@ const CHINA_CONSOLE = {
 		protocol: "V2",
 		console: "ONE_CONSOLE",
 		productCode: "p_efm",
-		switchAgent: 12608464,
 		switchUserType: 3,
 		domain: "bailian.console.aliyun.com",
 		consoleSite: "BAILIAN_ALIYUN",
@@ -94,9 +92,9 @@ function usageStatus(usedFraction: number): UsageLimit["status"] {
 }
 
 function buildLimit(
-	id: "5h" | "7d",
+	id: "5h" | "7d" | "monthly",
 	label: string,
-	durationMs: number,
+	durationMs: number | undefined,
 	usedFraction: number | undefined,
 	resetsAt: number | undefined,
 	accountId: string | undefined,
@@ -106,7 +104,7 @@ function buildLimit(
 		id: `credits:${id}`,
 		label,
 		scope: { provider: PROVIDER, ...(accountId ? { accountId } : {}), windowId: id },
-		window: { id, label, durationMs, ...(resetsAt ? { resetsAt } : {}) },
+		window: { id, label, ...(durationMs !== undefined ? { durationMs } : {}), ...(resetsAt ? { resetsAt } : {}) },
 		amount: { used: usedFraction * 100, usedFraction, unit: "percent" },
 		status: usageStatus(usedFraction),
 	};
@@ -140,7 +138,7 @@ async function fetchAlibabaTokenPlanUsage(
 					: "application/json, text/plain, */*",
 				Cookie: cookie,
 				Referer: `${consoleConfig.origin}/`,
-				"User-Agent": BROWSER_USER_AGENT,
+				"User-Agent": chromeUserAgent("macos"),
 			},
 			redirect: "manual",
 			signal: params.signal,
@@ -179,7 +177,7 @@ async function fetchAlibabaTokenPlanUsage(
 			Cookie: cookie,
 			Origin: consoleConfig.origin,
 			Referer: consoleConfig.dashboardUrl,
-			"User-Agent": BROWSER_USER_AGENT,
+			"User-Agent": chromeUserAgent("macos"),
 			"X-Requested-With": "XMLHttpRequest",
 		};
 		if (csrf) {
@@ -221,6 +219,13 @@ async function fetchAlibabaTokenPlanUsage(
 			ctx.logger?.warn("Alibaba Token Plan usage response invalid", { provider: PROVIDER });
 			return null;
 		}
+		if (payload.data.success === false) {
+			ctx.logger?.warn("Alibaba Token Plan usage request rejected", {
+				provider: PROVIDER,
+				errorCode: typeof payload.data.errorCode === "string" ? payload.data.errorCode : "unknown",
+			});
+			return null;
+		}
 		const responseData = unwrapGatewayData(payload.data);
 		const limits = [
 			buildLimit(
@@ -237,6 +242,17 @@ async function fetchAlibabaTokenPlanUsage(
 				WEEK_MS,
 				parseUsedFraction(responseData.per1WeekPercentage),
 				parsePositiveTimestamp(responseData.per1WeekResetTime),
+				accountId,
+			),
+			// Monthly-only plans report just this bucket, and the console never
+			// states its span (calendar months differ), so the window carries a
+			// reset deadline without a duration.
+			buildLimit(
+				"monthly",
+				"Monthly Credits",
+				undefined,
+				parseUsedFraction(responseData.per1MonthPercentage),
+				parsePositiveTimestamp(responseData.per1MonthResetTime),
 				accountId,
 			),
 		].filter((limit): limit is UsageLimit => limit !== undefined);

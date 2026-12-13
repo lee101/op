@@ -1,12 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatAmzDate, getSigningKey, signRequest, toHex } from "@openpaths/ai/providers/aws-sigv4";
-
-// Canonical AWS SigV4 test vectors. Sourced from the
-// `aws-sig-v4-test-suite` published with the SigV4 spec.
-//
-// We hit the two most common shapes: a GET with no body and a POST with a JSON
-// body. Each vector pins the expected signature so any drift in canonicalization
-// is caught.
+import { canonicalQuery, formatAmzDate, getSigningKey, signRequest, toHex } from "@oh-my-pi/pi-ai/providers/aws-sigv4";
 
 const CREDS = {
 	accessKeyId: "AKIDEXAMPLE",
@@ -30,67 +23,60 @@ describe("aws-sigv4 helpers", () => {
 	});
 });
 
-describe("aws-sigv4 signRequest", () => {
-	test("GET with empty body matches @smithy/signature-v4 reference", async () => {
-		// Reference signatures cross-verified once against `@smithy/signature-v4`
-		// (with `@aws-crypto/sha256-js` as the hash) signing the same request
-		// with identical credentials/date/region/service. Pinned here so the test
-		// runs without those SDK deps.
-		const signed = await signRequest({
-			method: "GET",
-			host: "example.amazonaws.com",
-			path: "/",
-			body: new Uint8Array(0),
-			region: REGION,
-			service: SERVICE,
-			credentials: CREDS,
-			date: DATE,
-		});
-		expect(signed["x-amz-date"]).toBe("20150830T123600Z");
-		// SHA-256("") = e3b0c44...
-		expect(signed["x-amz-content-sha256"]).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-		expect(signed.authorization).toBe(
-			"AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, " +
-				"SignedHeaders=host;x-amz-content-sha256;x-amz-date, " +
-				"Signature=726c5c4879a6b4ccbbd3b24edbd6b8826d34f87450fbbf4e85546fc7ba9c1642",
-		);
-	});
+// AWS orders encoded parameter names by character code, then duplicate values.
+test.each([
+	["x=1&%7B=2", "%7B=2&x=1"],
+	["bar=2&Foo=1", "Foo=1&bar=2"],
+	["a=2&a=1", "a=1&a=2"],
+	[undefined, ""],
+])("canonicalizes the query %s", (query, expected) => {
+	expect(canonicalQuery(query)).toBe(expected);
+});
 
-	test("POST with JSON body matches @smithy/signature-v4 reference", async () => {
-		const body = new TextEncoder().encode('{"hello":"world"}');
-		const signed = await signRequest({
-			method: "POST",
-			host: "example.amazonaws.com",
-			path: "/",
-			body,
-			region: REGION,
-			service: SERVICE,
-			credentials: CREDS,
-			date: DATE,
-			headers: { "content-type": "application/json" },
-		});
-		// SHA-256('{"hello":"world"}') = 93a23971a914e5eacbf0a8d25154cda...
-		expect(signed["x-amz-content-sha256"]).toBe("93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588");
-		expect(signed.authorization).toBe(
-			"AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, " +
-				"SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, " +
-				"Signature=e9744044f72be2a6e5082cdcebb673e0a1daf890c82cc130d46abd3769ca15e0",
-		);
-	});
+const request = {
+	host: "example.amazonaws.com",
+	path: "/",
+	region: REGION,
+	service: SERVICE,
+	credentials: CREDS,
+	date: DATE,
+};
+const authPrefix = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, ";
 
-	test("session token is included when credentials carry one", async () => {
-		const signed = await signRequest({
-			method: "GET",
-			host: "example.amazonaws.com",
-			path: "/",
-			body: new Uint8Array(0),
-			region: REGION,
-			service: SERVICE,
-			credentials: { ...CREDS, sessionToken: "AQoDYXdzEJr..." },
-			date: DATE,
-		});
-		expect(signed["x-amz-security-token"]).toBe("AQoDYXdzEJr...");
-		// Token must appear in SignedHeaders too (it's signed).
-		expect(signed.authorization).toContain("x-amz-security-token");
+// Hashes and signatures cross-verified against @smithy/signature-v4.
+test.each([
+	[
+		"GET",
+		"",
+		{},
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"726c5c4879a6b4ccbbd3b24edbd6b8826d34f87450fbbf4e85546fc7ba9c1642",
+		"",
+	],
+	[
+		"POST",
+		'{"hello":"world"}',
+		{ "content-type": "application/json" },
+		"93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588",
+		"e9744044f72be2a6e5082cdcebb673e0a1daf890c82cc130d46abd3769ca15e0",
+		"content-type;",
+	],
+] as const)("signs %s like the reference SDK", async (method, body, headers, hash, signature, extra) => {
+	const signed = await signRequest({ ...request, method, body: new TextEncoder().encode(body), headers });
+	expect(signed["x-amz-date"]).toBe("20150830T123600Z");
+	expect(signed["x-amz-content-sha256"]).toBe(hash);
+	expect(signed.authorization).toBe(
+		`${authPrefix}SignedHeaders=${extra}host;x-amz-content-sha256;x-amz-date, Signature=${signature}`,
+	);
+});
+
+test("includes the session token in both headers and signature scope", async () => {
+	const signed = await signRequest({
+		...request,
+		method: "GET",
+		body: new Uint8Array(0),
+		credentials: { ...CREDS, sessionToken: "AQoDYXdzEJr..." },
 	});
+	expect(signed["x-amz-security-token"]).toBe("AQoDYXdzEJr...");
+	expect(signed.authorization).toContain("x-amz-security-token");
 });

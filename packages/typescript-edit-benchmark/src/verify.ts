@@ -1,10 +1,13 @@
 /**
  * File verification for edit benchmark.
  *
- * Compares output files against expected fixtures with byte-for-byte equality.
+ * Compares output files against expected fixtures after Prettier formatting.
+ * For code files the comparison additionally ignores blank-line count, so a
+ * stray seam blank left by an otherwise perfect edit does not fail the task;
+ * blank-sensitive formats (markdown, yaml) keep exact formatted equality.
  */
 import * as path from "node:path";
-import { diffLines } from "diff";
+import { diffLines } from "@oh-my-pi/pi-natives";
 import { formatContent } from "./formatter";
 import { listFiles } from "./shared";
 
@@ -137,7 +140,9 @@ export async function verifyExpectedFileSubset(
 				actualPath,
 				normalizeBlankLines(actualNormalizedWithPreservedWhitespace),
 			);
-			const formattedEquivalent = expectedFormatted.formatted === actualFormatted.formatted;
+			const formattedEquivalent = blankLineSensitive(file)
+				? expectedFormatted.formatted === actualFormatted.formatted
+				: stripBlankLines(expectedFormatted.formatted) === stripBlankLines(actualFormatted.formatted);
 
 			// Indent score: distance between agent's raw output and formatted output
 			// This measures how much the formatter had to fix the agent's indentation
@@ -194,43 +199,48 @@ function computeDiffStats(expected: string, actual: string): DiffStats {
 	return { linesChanged, charsChanged };
 }
 
-function computeIndentDistanceForDiff(expected: string, actual: string): number {
-	const changes = diffLines(expected, actual);
-	let totalDistance = 0;
-	let samples = 0;
-	let pendingRemoved: string[] = [];
-	let pendingAdded: string[] = [];
-
+/**
+ * Walks the line diff from `expected` to `actual`, handing each run of removed and added lines to
+ * `onChangeRun` once an unchanged block (or the end) closes it, then each unchanged block to `onUnchanged`.
+ */
+function forEachChangeRun(
+	expected: string,
+	actual: string,
+	onChangeRun: (removed: string[], added: string[]) => void,
+	onUnchanged?: (lines: string[]) => void,
+): void {
+	let removed: string[] = [];
+	let added: string[] = [];
 	const flush = () => {
-		const max = Math.max(pendingRemoved.length, pendingAdded.length);
-		for (let i = 0; i < max; i++) {
-			const removedLine = pendingRemoved[i] ?? "";
-			const addedLine = pendingAdded[i] ?? "";
-			totalDistance += Math.abs(countIndent(removedLine) - countIndent(addedLine));
-			samples += 1;
-		}
-		pendingRemoved = [];
-		pendingAdded = [];
+		if (removed.length === 0 && added.length === 0) return;
+		onChangeRun(removed, added);
+		removed = [];
+		added = [];
 	};
-
-	for (const change of changes) {
+	for (const change of diffLines(expected, actual)) {
 		const lines = splitLines(change.value);
 		if (change.removed) {
-			pendingRemoved.push(...lines);
-			continue;
-		}
-		if (change.added) {
-			pendingAdded.push(...lines);
-			continue;
-		}
-		if (pendingRemoved.length > 0 || pendingAdded.length > 0) {
+			removed.push(...lines);
+		} else if (change.added) {
+			added.push(...lines);
+		} else {
 			flush();
+			onUnchanged?.(lines);
 		}
 	}
-	if (pendingRemoved.length > 0 || pendingAdded.length > 0) {
-		flush();
-	}
+	flush();
+}
 
+function computeIndentDistanceForDiff(expected: string, actual: string): number {
+	let totalDistance = 0;
+	let samples = 0;
+	forEachChangeRun(expected, actual, (removed, added) => {
+		const max = Math.max(removed.length, added.length);
+		for (let i = 0; i < max; i++) {
+			totalDistance += Math.abs(countIndent(removed[i] ?? "") - countIndent(added[i] ?? ""));
+			samples += 1;
+		}
+	});
 	return samples > 0 ? totalDistance / samples : 0;
 }
 
@@ -243,44 +253,50 @@ function normalizeBlankLines(text: string): string {
 	return text.replace(/\n{3,}/g, "\n\n");
 }
 
-function restoreWhitespaceOnlyLineDiffs(expected: string, actual: string): string {
-	const changes = diffLines(expected, actual);
-	const out: string[] = [];
-	let pendingRemoved: string[] = [];
-	let pendingAdded: string[] = [];
+/** Formats where blank lines are semantic (paragraph/document structure). */
+const BLANK_SENSITIVE_EXTENSIONS: Record<string, true> = {
+	".md": true,
+	".mdx": true,
+	".yml": true,
+	".yaml": true,
+};
 
-	const flush = () => {
-		const pairs = Math.min(pendingRemoved.length, pendingAdded.length);
-		for (let i = 0; i < pairs; i++) {
-			const removedLine = pendingRemoved[i]!;
-			const addedLine = pendingAdded[i]!;
-			out.push(
-				removedLine !== addedLine && equalsIgnoringWhitespace(removedLine, addedLine) ? removedLine : addedLine,
-			);
-		}
-		// Unmatched added lines (insertions beyond the removal window) stay as-is.
-		for (let i = pairs; i < pendingAdded.length; i++) {
-			out.push(pendingAdded[i]!);
-		}
-		// Unmatched removed lines have no counterpart in actual — drop them.
-		pendingRemoved = [];
-		pendingAdded = [];
-	};
+function blankLineSensitive(file: string): boolean {
+	return BLANK_SENSITIVE_EXTENSIONS[path.extname(file).toLowerCase()] === true;
+}
 
-	for (const change of changes) {
-		const lines = splitLines(change.value);
-		if (change.removed) {
-			pendingRemoved.push(...lines);
-			continue;
-		}
-		if (change.added) {
-			pendingAdded.push(...lines);
-			continue;
-		}
-		flush();
-		out.push(...lines);
+/** Drop empty/whitespace-only lines so blank-line count differences never fail code comparisons. */
+function stripBlankLines(text: string): string {
+	const lines = text.split("\n");
+	const kept: string[] = [];
+	for (const line of lines) {
+		if (line.trim() !== "") kept.push(line);
 	}
-	flush();
+	return kept.join("\n");
+}
+
+function restoreWhitespaceOnlyLineDiffs(expected: string, actual: string): string {
+	const out: string[] = [];
+	forEachChangeRun(
+		expected,
+		actual,
+		(removed, added) => {
+			const pairs = Math.min(removed.length, added.length);
+			for (let i = 0; i < pairs; i++) {
+				const removedLine = removed[i]!;
+				const addedLine = added[i]!;
+				out.push(
+					removedLine !== addedLine && equalsIgnoringWhitespace(removedLine, addedLine) ? removedLine : addedLine,
+				);
+			}
+			// Unmatched added lines (insertions beyond the removal window) stay as-is;
+			// unmatched removed lines have no counterpart in actual and are dropped.
+			for (let i = pairs; i < added.length; i++) {
+				out.push(added[i]!);
+			}
+		},
+		lines => out.push(...lines),
+	);
 
 	// Preserve trailing newline semantics: rejoin with "\n" and add a trailing
 	// newline iff actual originally ended with one.

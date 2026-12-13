@@ -1,19 +1,24 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { CollabHost } from "@openpaths/coding-agent/collab/host";
-import { resetSettingsForTest, Settings } from "@openpaths/coding-agent/config/settings";
-import { initTheme } from "@openpaths/coding-agent/modes/theme/theme";
-import type { InteractiveModeContext } from "@openpaths/coding-agent/modes/types";
-import {
-	type BuiltinSlashCommandRuntime,
-	executeBuiltinSlashCommand,
-} from "@openpaths/coding-agent/slash-commands/builtin-registry";
-import { CollabQrCodeComponent } from "@openpaths/coding-agent/slash-commands/helpers/collab-qrcode";
-import { Spacer } from "@openpaths/tui";
+import { CollabController } from "@oh-my-pi/pi-coding-agent/collab/controller";
+import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import "../../src/ui/styles/figures";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { tuiSlash } from "../helpers/codingagen-29";
+
+type Host = NonNullable<InteractiveModeContext["collabHost"]>;
+
+const restoreTheme = currentTheme();
+/** QR modules: black on white. */
+const QR_MODULES = /\x1b\[47m/;
 
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	await initTheme(false);
 });
 
 afterEach(() => {
@@ -22,133 +27,119 @@ afterEach(() => {
 
 afterAll(() => {
 	resetSettingsForTest();
+	setCurrentTheme(restoreTheme);
 });
 
-function fakeHost(options?: {
-	webLink?: string;
-	webViewLink?: string;
-}): NonNullable<InteractiveModeContext["collabHost"]> {
-	return {
+const fakeHost = (options: { webLink?: string; webViewLink?: string; access?: "view" | "control" } = {}) =>
+	({
 		link: "relay.example.com/r/full-control",
 		viewLink: "relay.example.com/r/read-only",
-		webLink: options?.webLink ?? "https://my.openpaths.io/#full-control",
-		webViewLink: options?.webViewLink ?? "https://my.openpaths.io/#read-only",
+		webLink: options.webLink ?? "https://my.omp.sh/#full-control",
+		webViewLink: options.webViewLink ?? "https://my.omp.sh/#read-only",
 		participants: [{ name: "host", role: "host" }],
-	} as unknown as NonNullable<InteractiveModeContext["collabHost"]>;
-}
+		access: options.access ?? "control",
+	}) as unknown as Host;
 
-function createRuntimeHarness(options?: { collabHost?: NonNullable<InteractiveModeContext["collabHost"]> }) {
-	const setText = vi.fn();
-	const showStatus = vi.fn();
-	const showError = vi.fn();
-	const present = vi.fn();
-	const settingsGet = vi.fn((key: string) => {
-		if (key === "collab.relayUrl") return "wss://relay.example.com";
-		if (key === "collab.webUrl") return "";
-		return "";
-	});
-	const ctx = {
-		editor: { setText },
-		showStatus,
-		showError,
-		present,
-		settings: { get: settingsGet },
-		collabHost: options?.collabHost,
-	} as unknown as InteractiveModeContext;
-	return {
-		ctx,
-		setText,
-		showStatus,
-		showError,
-		present,
-		runtime: { ctx } as BuiltinSlashCommandRuntime,
-	};
-}
-
-function mockStartedHostLinks() {
-	return vi.spyOn(CollabHost.prototype, "start").mockImplementation(function (this: CollabHost): Promise<void> {
-		Object.defineProperties(this, {
-			link: { value: "relay.example.com/r/full-control", configurable: true },
-			viewLink: { value: "relay.example.com/r/read-only", configurable: true },
-			webLink: { value: "https://my.openpaths.io/#started-full", configurable: true },
-			webViewLink: { value: "https://my.openpaths.io/#started-view", configurable: true },
-			participants: { value: [{ name: "host", role: "host" as const }], configurable: true },
-		});
+/** Makes every CollabHost started from now on publish `host`'s links. */
+function mockStartedHostLinks(
+	host = fakeHost({ webLink: "https://my.omp.sh/#started-full", webViewLink: "https://my.omp.sh/#started-view" }),
+) {
+	vi.spyOn(CollabHost.prototype, "start").mockImplementation(function (this: CollabHost): Promise<void> {
+		for (const key of ["link", "viewLink", "webLink", "webViewLink", "participants"] as const) {
+			Object.defineProperty(this, key, { value: host[key], configurable: true });
+		}
 		return Promise.resolve();
 	});
 }
 
+/** Runs `input`, hosting `collabHost` first when given; returns the first status and the presented block. */
+async function collab(input: string, collabHost?: Host) {
+	const h = tuiSlash({
+		present: vi.fn(),
+		settings: Settings.isolated({ "collab.relayUrl": "wss://relay.example.com" }),
+		session: { registerSessionChangeCallback: () => () => {} },
+		sessionManager: { getSessionId: () => "sess-qrcode", onPersistenceNotice: () => () => {} },
+		statusLine: { setCollabStatus: () => {}, invalidate: () => {} },
+		collabHost: undefined,
+	});
+	// `/collab` starts rooms through the controller, which builds a real CollabHost.
+	h.ctx.collabController = new CollabController(h.ctx);
+	if (collabHost) {
+		mockStartedHostLinks(collabHost);
+		await h.ctx.collabController.start({ access: collabHost.access });
+	}
+	const previous = h.ctx.collabController.host;
+	mockStartedHostLinks();
+	expect(await h.run(input)).toBe(true);
+	/** The terminal rows (with escapes) of the block `/collab` presented, at `columns`. */
+	const presented = (columns: number): string[] => {
+		const factory = h.present.mock.calls[0]?.[0] as (() => JSXNode) | undefined;
+		if (!factory) throw new Error("/collab presented nothing");
+		const term = createTestTerminal(() => ({ main: factory() }), {
+			columns,
+			rows: 80,
+			capabilities: { hyperlinks: true },
+		});
+		try {
+			return [...term.rows()];
+		} finally {
+			term.dispose();
+		}
+	};
+	return { ctx: h.ctx, previous, status: String(h.showStatus.mock.calls[0]?.[0]), presented };
+}
+
 describe("/collab slash command QR code rendering", () => {
+	it("status preserves a view-only room's published access", async () => {
+		const { status } = await collab("/collab status", fakeHost({ access: "view" }));
+		expect(status).toContain("my.omp.sh/#read-only");
+		expect(status).not.toContain("my.omp.sh/#full-control");
+	});
+
 	it("starts hosting and prints a one-shot full-control QR", async () => {
-		const startSpy = mockStartedHostLinks();
-		const harness = createRuntimeHarness();
-
-		const handled = await executeBuiltinSlashCommand("/collab", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.setText).toHaveBeenCalledWith("");
-		expect(startSpy).toHaveBeenCalledWith("wss://relay.example.com", "");
-		expect(harness.ctx.collabHost).toBeInstanceOf(CollabHost);
-		const statusText = harness.showStatus.mock.calls[0]?.[0] as string;
-		expect(statusText).toContain("my.openpaths.io/#started-full");
-		const presented = harness.present.mock.calls[0]?.[0] as readonly unknown[];
-		expect(presented[0]).toBeInstanceOf(Spacer);
-		expect(presented[1]).toBeInstanceOf(CollabQrCodeComponent);
-		const component = presented[1] as CollabQrCodeComponent;
-		expect(component.url).toBe("https://my.openpaths.io/#started-full");
-		expect(component.render(120).join("\n")).toMatch(/\x1b\[(?:47|40)m/);
+		const { status, presented } = await collab("/collab");
+		expect(status).toContain("my.omp.sh/#started-full");
+		expect(presented(120).join("\n")).toMatch(QR_MODULES);
 	});
 
 	it("starts hosting and prints a one-shot read-only QR", async () => {
-		const startSpy = mockStartedHostLinks();
-		const harness = createRuntimeHarness();
-
-		const handled = await executeBuiltinSlashCommand("/collab view", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(startSpy).toHaveBeenCalledWith("wss://relay.example.com", "");
-		expect(harness.ctx.collabHost).toBeInstanceOf(CollabHost);
-		const statusText = harness.showStatus.mock.calls[0]?.[0] as string;
-		expect(statusText).toContain("my.openpaths.io/#started-view");
-		expect(statusText).not.toContain("my.openpaths.io/#started-full");
-		const presented = harness.present.mock.calls[0]?.[0] as readonly unknown[];
-		expect(presented[0]).toBeInstanceOf(Spacer);
-		expect(presented[1]).toBeInstanceOf(CollabQrCodeComponent);
-		const component = presented[1] as CollabQrCodeComponent;
-		expect(component.url).toBe("https://my.openpaths.io/#started-view");
+		const { status, presented } = await collab("/collab view");
+		expect(status).toContain("my.omp.sh/#started-view");
+		expect(status).not.toContain("my.omp.sh/#started-full");
+		const fallback = presented(10).join("\n");
+		expect(fallback).toContain("https://my.omp.sh/#started-view");
+		expect(fallback).not.toContain("https://my.omp.sh/#started-full");
 	});
 
-	it("prints the active full-control browser QR when hosting", async () => {
-		const harness = createRuntimeHarness({ collabHost: fakeHost() });
+	it("prints the active full-control browser QR when hosting, with the URL on the first status row", async () => {
+		// The first row survives transcript clipping.
+		const webLink = `https://my.omp.sh/#${"long-collab-token".repeat(8)}`;
+		const { status, presented } = await collab("/collab", fakeHost({ webLink }));
+		expect(status.split("\n")[0]).toContain(webLink);
+		expect(presented(120).join("\n")).toMatch(QR_MODULES);
+	});
 
-		const handled = await executeBuiltinSlashCommand("/collab", harness.runtime);
+	it("replaces a view-only room with a control room when /collab asks for control", async () => {
+		const { ctx, previous, status } = await collab("/collab", fakeHost({ access: "view" }));
+		expect(previous?.stopped).toBe(true);
+		expect(ctx.collabHost?.access).toBe("control");
+		expect(status).toContain("my.omp.sh/#started-full");
+	});
 
-		expect(handled).toBe(true);
-		const statusText = harness.showStatus.mock.calls[0]?.[0] as string;
-		expect(statusText).toContain("my.openpaths.io/#full-control");
-		const presented = harness.present.mock.calls[0]?.[0] as readonly unknown[];
-		expect(presented[0]).toBeInstanceOf(Spacer);
-		expect(presented[1]).toBeInstanceOf(CollabQrCodeComponent);
-		const component = presented[1] as CollabQrCodeComponent;
-		expect(component.render(120).join("\n")).toMatch(/\x1b\[(?:47|40)m/);
+	it("re-prints the view link of a view-only room for /collab view without restarting", async () => {
+		const { previous, status } = await collab("/collab view", fakeHost({ access: "view" }));
+		expect(previous?.stopped).toBe(false);
+		expect(status).toContain("my.omp.sh/#read-only");
 	});
 
 	it("prints a one-shot read-only browser QR when hosting", async () => {
-		const webLink = "https://my.openpaths.io/#full-control";
-		const webViewLink = "https://my.openpaths.io/#read-only";
-		const harness = createRuntimeHarness({ collabHost: fakeHost({ webLink, webViewLink }) });
-
-		const handled = await executeBuiltinSlashCommand("/collab view", harness.runtime);
-
-		expect(handled).toBe(true);
-		const statusText = harness.showStatus.mock.calls[0]?.[0] as string;
-		expect(statusText).toContain(webViewLink);
-		expect(statusText).not.toContain(webLink);
-		const presented = harness.present.mock.calls[0]?.[0] as readonly unknown[];
-		expect(presented[0]).toBeInstanceOf(Spacer);
-		expect(presented[1]).toBeInstanceOf(CollabQrCodeComponent);
-		const component = presented[1] as CollabQrCodeComponent;
-		expect(component.url).toBe(webViewLink);
-		expect(component.render(10).join("\n")).toContain("QR code hidden");
+		const { status, presented } = await collab("/collab view", fakeHost());
+		expect(status).toContain("https://my.omp.sh/#read-only");
+		expect(status).not.toContain("https://my.omp.sh/#full-control");
+		const clipped = presented(10);
+		expect(clipped).toHaveLength(1);
+		expect(visibleWidth(clipped[0]!)).toBeLessThanOrEqual(10);
+		expect(clipped[0]).toContain("https://my.omp.sh/#read-only");
+		expect(clipped[0]).not.toContain("https://my.omp.sh/#full-control");
 	});
 });

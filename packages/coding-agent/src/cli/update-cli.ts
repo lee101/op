@@ -1,42 +1,68 @@
 /**
  * Update CLI command handler.
  *
- * Handles `op update` to check for and install updates.
- * Uses the installer that owns the active op executable when it can be detected.
+ * Handles `omp update` to check for and install updates.
+ * Uses the installer that owns the active omp executable when it can be detected.
  */
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { $env, $which, APP_NAME, compareVersions, isEnoent, VERSION } from "@openpaths/utils";
-import chalk from "@openpaths/utils/chalk";
-import { withFileLock } from "@openpaths/utils/file-lock";
+import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
+import {
+	$which,
+	APP_NAME,
+	compareVersions,
+	formatBytes,
+	getProjectDir,
+	getUpdateStateDir,
+	isCompiledBinary,
+	isEnoent,
+	isRecord,
+	logger,
+	pathIsWithinLexical,
+	ptree,
+	VERSION,
+	WhichCachePolicy,
+} from "@oh-my-pi/pi-utils";
+import chalk from "@oh-my-pi/pi-utils/chalk";
+import { type FileLockHandle, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { $ } from "bun";
-import { theme } from "../modes/theme/theme";
-import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
+import { Settings, settings } from "../config/settings";
+import {
+	isTimeoutError,
+	isUnsupportedProxyError,
+	unsupportedProxyMessage,
+	withTimeoutSignal,
+} from "../utils/fetch-timeout";
+import {
+	BUILD_DOWNLOAD_TIMEOUT_MS,
+	type BuildAnswer,
+	type BuildPatch,
+	downloadBuildFile,
+	type Fetch,
+	fetchBuild,
+	type UpdateChannel,
+} from "./build-service";
+import { isSourceCheckout, managedInstallName } from "./managed-install";
+import {
+	DEFAULT_NPM_REGISTRY,
+	loadNpmRegistryResolver,
+	type NpmRegistry,
+	type NpmRegistryResolver,
+	npmRegistryPackageUrl,
+} from "./npm-registry";
 
-const REPO = "lee101/op";
-const PACKAGE = "@openpaths/coding-agent";
-const HOMEBREW_FORMULA = "can1357/tap/op";
-const MISE_TOOL = "github:lee101/op";
+import { cfgUpdateChannel } from "../modes/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+export { isSourceCheckout };
+
+const PACKAGE = "@oh-my-pi/pi-coding-agent";
+const HOMEBREW_FORMULA = "can1357/tap/omp";
+const MISE_TOOL = "github:can1357/oh-my-pi";
 const NIX_STORE_DIR = "/nix/store";
-/**
- * Official npm registry origin.
- *
- * Pinned across both the version check and the bun install step so the two
- * agree on which catalog they are talking to. A user's bun may be pointed at
- * an unofficial mirror (corporate proxy, Taobao, etc.) that lags the upstream
- * registry by minutes-to-hours, in which case `getLatestRelease` would resolve
- * a version the mirror has not yet replicated and the install would fail with
- * `No version matching "X" found for specifier "<pkg>" (but package exists)`.
- * See #1686.
- */
-const NPM_REGISTRY = "https://registry.npmjs.org/";
-const GITHUB_API = "https://api.github.com";
 const RELEASE_METADATA_TIMEOUT_MS = 30_000;
-const BINARY_DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
+const UPDATE_PROBE_TIMEOUT_MS = 10_000;
 
 /**
  * Core native addon package. Bumped in lock-step with {@link PACKAGE} so the
@@ -44,11 +70,11 @@ const BINARY_DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
  * disk; see {@link buildBunInstallArgs} for why this must be installed
  * explicitly rather than inherited as a transitive dependency.
  */
-const NATIVES_PACKAGE = "@openpaths/natives";
+const NATIVES_PACKAGE = "@oh-my-pi/pi-natives";
 
 /**
  * Platform tags the release pipeline publishes as
- * `@openpaths/natives-<tag>` leaves. Mirrors `SUPPORTED_PLATFORMS` in
+ * `@oh-my-pi/pi-natives-<tag>` leaves. Mirrors `SUPPORTED_PLATFORMS` in
  * `packages/natives/native/loader-state.js` and `LEAF_TARGETS` in
  * `packages/natives/scripts/gen-npm-packages.ts`; kept here as the local
  * source of truth so the update path stays free of cross-package imports.
@@ -59,11 +85,24 @@ const SUPPORTED_NATIVE_TAGS: ReadonlySet<string> = new Set([
 	"darwin-x64",
 	"darwin-arm64",
 	"win32-x64",
+	"win32-arm64",
 ]);
 
 function currentNativeTag(): string {
 	return `${process.platform}-${process.arch}`;
 }
+
+/**
+ * Live progress of an install, for callers that display it (the auto-update
+ * banner). `installing` covers the binary swap and package-manager runs, which
+ * report no byte count.
+ */
+export type UpdateProgress =
+	| { phase: "downloading"; version: string; received: number; total: number }
+	| { phase: "installing"; version: string };
+
+/** Receives {@link UpdateProgress} while an update installs. */
+export type UpdateProgressListener = (progress: UpdateProgress) => void;
 
 /** Distribution channel advertised by a release's published npm manifest. */
 export type ReleaseDist = "npm" | "binary";
@@ -74,7 +113,7 @@ export interface ReleasePackages {
 	natives: string;
 }
 
-/** Parsed `op.rename` pointer: the new agent package name and optional new natives name. */
+/** Parsed `omp.rename` pointer: the new agent package name and optional new natives name. */
 export interface ReleaseRename {
 	pkg: string;
 	natives?: string;
@@ -82,62 +121,47 @@ export interface ReleaseRename {
 
 const CURRENT_PACKAGES: ReleasePackages = { pkg: PACKAGE, natives: NATIVES_PACKAGE };
 
-/**
- * Pre-rebrand npm names. The rebrand renamed the packages before the new
- * names were published, so the registry still serves releases under the old
- * names until the first `@openpaths/*` publish lands. The version lookup
- * falls back to these when the current names 404.
- */
-const LEGACY_PACKAGES: ReleasePackages = { pkg: "@oh-my-pi/pi-coding-agent", natives: "@oh-my-pi/pi-natives" };
-
 export interface ReleaseInfo {
 	tag: string;
 	version: string;
-	/** Parsed `op.dist` from the registry manifest; undefined when absent. */
+	/** Parsed `omp.dist` from the registry manifest; undefined when absent. */
 	dist?: ReleaseDist;
-	/** npm names to install, resolved after following any `op.rename` pointers. */
+	/** npm names to install, resolved after following any `omp.rename` pointers. */
 	packages: ReleasePackages;
-}
-
-export interface ReleaseBinaryAsset {
-	url: string;
-	size: number;
-	digest: string;
-}
-
-type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
+	/**
+	 * Registry URL the version was resolved from; bun/npm installs pin to it
+	 * so the install sees the same catalog as the check. See #1686.
+	 */
+	registry: string;
 }
 
 /**
- * Parse the `op.dist` field from a published package manifest.
+ * Parse the `omp.dist` field from a published package manifest.
  *
  * Forward-compatibility contract with future releases: a release that is not
  * installable as an npm package (e.g. a native rewrite) publishes
- * `"op": { "dist": "binary" }` in its package.json. Any value other than
+ * `"omp": { "dist": "binary" }` in its package.json. Any value other than
  * "npm" — including values this updater does not know yet — maps to "binary"
  * so already-deployed updaters never run a package-manager install against a
  * release that no longer supports it.
  */
 export function resolveReleaseDist(manifest: unknown): ReleaseDist | undefined {
-	if (!isRecord(manifest) || !isRecord(manifest.op)) return undefined;
-	const dist = manifest.op.dist;
+	if (!isRecord(manifest) || !isRecord(manifest.omp)) return undefined;
+	const dist = manifest.omp.dist;
 	if (dist === undefined) return undefined;
 	return dist === "npm" ? "npm" : "binary";
 }
 
 /**
- * Parse the `op.rename` pointer from a published package manifest.
+ * Parse the `omp.rename` pointer from a published package manifest.
  *
  * Forward-compatibility contract for renaming the npm package: the final
  * version published under an old name is a stub whose manifest carries
- * `"op": { "rename": { "package": "<new-agent-pkg>", "natives": "<new-natives-pkg>" }, "dist": "binary" }`.
+ * `"omp": { "rename": { "package": "<new-agent-pkg>", "natives": "<new-natives-pkg>" }, "dist": "binary" }`.
  * Updaters that understand `rename` follow the pointer and resolve the
  * release from the renamed package instead ({@link getLatestRelease});
  * older deployed updaters ignore it and take the `dist: "binary"` escape
- * hatch, replacing the install with the GitHub release binary rather than
+ * hatch, replacing the install with the standalone release binary rather than
  * installing the stub via bun/npm.
  *
  * The renamed package's own manifest MUST declare `"dist": "npm"` (so
@@ -146,8 +170,8 @@ export function resolveReleaseDist(manifest: unknown): ReleaseDist | undefined {
  * "already up to date" against the running build).
  */
 export function resolveReleaseRename(manifest: unknown): ReleaseRename | undefined {
-	if (!isRecord(manifest) || !isRecord(manifest.op)) return undefined;
-	const rename = manifest.op.rename;
+	if (!isRecord(manifest) || !isRecord(manifest.omp)) return undefined;
+	const rename = manifest.omp.rename;
 	if (!isRecord(rename) || typeof rename.package !== "string" || rename.package.length === 0) return undefined;
 	const natives = rename.natives;
 	return {
@@ -164,13 +188,13 @@ function majorVersion(version: string): number {
 /**
  * Whether the update must bypass bun/npm and install the release binary.
  *
- * An explicit `op.dist` wins in both directions. Without one, a release with
+ * An explicit `omp.dist` wins in both directions. Without one, a release with
  * a higher major than the running build is assumed not npm-installable: the
  * runtime may have changed out from under the package layout, and the pinned
- * `@openpaths/natives*` companions ({@link buildBunInstallArgs}) may not
+ * `@oh-my-pi/pi-natives*` companions ({@link buildBunInstallArgs}) may not
  * exist at that version, which would strand bun/npm-managed installs behind a
  * hard install failure. Homebrew and mise installs are unaffected — both
- * already pull GitHub release binaries.
+ * already install the standalone release binaries.
  */
 export function shouldForceBinaryUpdate(
 	release: { version: string; dist?: ReleaseDist },
@@ -178,164 +202,6 @@ export function shouldForceBinaryUpdate(
 ): boolean {
 	if (release.dist !== undefined) return release.dist === "binary";
 	return majorVersion(release.version) > majorVersion(currentVersion);
-}
-
-/**
- * Select and validate the binary asset from GitHub release metadata.
- */
-export function resolveReleaseBinaryAsset(
-	release: unknown,
-	expectedTag: string,
-	binaryName: string,
-): ReleaseBinaryAsset {
-	if (!isRecord(release)) {
-		throw new Error("Invalid GitHub release metadata");
-	}
-	if (release.tag_name !== expectedTag) {
-		throw new Error(`GitHub release tag mismatch: expected ${expectedTag}`);
-	}
-	if (release.draft !== false || release.prerelease !== false) {
-		throw new Error(`GitHub release ${expectedTag} is not a published stable release`);
-	}
-	if (!Array.isArray(release.assets)) {
-		throw new Error(`GitHub release ${expectedTag} has no asset list`);
-	}
-
-	const matches = release.assets.filter(asset => isRecord(asset) && asset.name === binaryName);
-	if (matches.length !== 1) {
-		throw new Error(`GitHub release ${expectedTag} has ${matches.length} assets named ${binaryName}`);
-	}
-
-	const asset = matches[0];
-	if (!isRecord(asset) || asset.state !== "uploaded") {
-		throw new Error(`GitHub release asset ${binaryName} is not fully uploaded`);
-	}
-	if (typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
-		throw new Error(`GitHub release asset ${binaryName} has an invalid size`);
-	}
-	if (typeof asset.digest !== "string") {
-		throw new Error(`GitHub release asset ${binaryName} has no digest`);
-	}
-	const digest = /^sha256:([0-9a-f]{64})$/i.exec(asset.digest)?.[1];
-	if (!digest) {
-		throw new Error(`GitHub release asset ${binaryName} has an unsupported digest`);
-	}
-
-	const expectedUrl = `https://github.com/${REPO}/releases/download/${expectedTag}/${binaryName}`;
-	if (asset.browser_download_url !== expectedUrl) {
-		throw new Error(`GitHub release asset ${binaryName} has an unexpected download URL`);
-	}
-
-	return {
-		url: expectedUrl,
-		size: asset.size,
-		digest: `sha256:${digest.toLowerCase()}`,
-	};
-}
-
-async function getReleaseBinaryAsset(
-	expectedVersion: string,
-	binaryName: string,
-	fetchImpl: Fetch = fetch,
-	githubToken: string | undefined = $env.GITHUB_TOKEN || $env.GH_TOKEN,
-): Promise<ReleaseBinaryAsset> {
-	const tag = `v${expectedVersion}`;
-	const headers: Record<string, string> = {
-		Accept: "application/vnd.github+json",
-		"X-GitHub-Api-Version": "2022-11-28",
-	};
-	if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
-
-	let response: Response;
-	try {
-		response = await fetchImpl(`${GITHUB_API}/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`, {
-			headers,
-			signal: withTimeoutSignal(RELEASE_METADATA_TIMEOUT_MS),
-		});
-	} catch (err) {
-		if (isTimeoutError(err)) {
-			throw new Error("Timed out fetching GitHub release metadata after 30s", { cause: err });
-		}
-		throw err;
-	}
-	if ((response.status === 403 && !githubToken) || response.status === 429) {
-		throw new Error(
-			"GitHub API rate limit exceeded while fetching release metadata; retry later or set GITHUB_TOKEN or GH_TOKEN",
-		);
-	}
-	if (!response.ok) {
-		throw new Error(`Failed to fetch GitHub release metadata: ${response.statusText}`);
-	}
-
-	return resolveReleaseBinaryAsset(await response.json(), tag, binaryName);
-}
-
-export interface VerifiedBinaryDownloadOptions {
-	url: string;
-	targetPath: string;
-	expectedSize: number;
-	expectedDigest: string;
-	fetchImpl?: Fetch;
-}
-
-/**
- * Download a binary and verify its GitHub-reported size and SHA-256 digest.
- */
-export async function downloadVerifiedBinary(options: VerifiedBinaryDownloadOptions): Promise<void> {
-	const fetchImpl = options.fetchImpl ?? fetch;
-	await unlinkIfExists(options.targetPath);
-
-	let response: Response;
-	try {
-		response = await fetchImpl(options.url, {
-			redirect: "follow",
-			signal: withTimeoutSignal(BINARY_DOWNLOAD_TIMEOUT_MS),
-		});
-	} catch (err) {
-		if (isTimeoutError(err)) {
-			throw new Error("Timed out downloading release binary after 15 minutes", { cause: err });
-		}
-		throw err;
-	}
-	if (!response.ok || !response.body) {
-		throw new Error(`Download failed: ${response.statusText}`);
-	}
-
-	const hash = createHash("sha256");
-	let size = 0;
-	const verifier = new Transform({
-		transform(chunk, _encoding, callback) {
-			size += chunk.byteLength;
-			if (size > options.expectedSize) {
-				callback(
-					new Error(
-						`Downloaded binary size mismatch: expected ${options.expectedSize} bytes, received at least ${size}`,
-					),
-				);
-				return;
-			}
-			hash.update(chunk);
-			callback(null, chunk);
-		},
-	});
-
-	try {
-		await pipeline(response.body, verifier, fs.createWriteStream(options.targetPath, { mode: 0o600 }));
-		const digest = `sha256:${hash.digest("hex")}`;
-		if (size !== options.expectedSize) {
-			throw new Error(`Downloaded binary size mismatch: expected ${options.expectedSize} bytes, received ${size}`);
-		}
-		if (digest !== options.expectedDigest) {
-			throw new Error(`Downloaded binary digest mismatch: expected ${options.expectedDigest}, received ${digest}`);
-		}
-		await fs.promises.chmod(options.targetPath, 0o755);
-	} catch (err) {
-		await unlinkIfExists(options.targetPath);
-		if (isTimeoutError(err)) {
-			throw new Error("Timed out downloading release binary after 15 minutes", { cause: err });
-		}
-		throw err;
-	}
 }
 
 /** Result from running the installed binary and parsing its reported version. */
@@ -352,22 +218,6 @@ export interface BinaryReplacementOptions {
 	backupPath: string;
 	expectedVersion: string;
 	verifyInstalledVersion: (expectedVersion: string) => Promise<InstalledVersionVerification>;
-}
-
-/**
- * Parse update subcommand arguments.
- * Returns undefined if not an update command.
- */
-export function parseUpdateArgs(args: string[]): { force: boolean; check: boolean; plugins: boolean } | undefined {
-	if (args.length === 0 || args[0] !== "update") {
-		return undefined;
-	}
-
-	return {
-		force: args.includes("--force") || args.includes("-f"),
-		check: args.includes("--check") || args.includes("-c"),
-		plugins: args.includes("--plugins") || args.includes("-l"),
-	};
 }
 
 async function getBunGlobalBinDir(): Promise<string | undefined> {
@@ -449,21 +299,55 @@ function tryRealpath(p: string): string | undefined {
 	}
 }
 
+/**
+ * Whether the running omp may install its own updates: not a source checkout
+ * (git updates it), not kept by a managing app (Tern updates its omp itself),
+ * and not in the Nix store. Judged from the running build alone, without the
+ * package-manager probes `omp update` runs.
+ */
+export async function canSelfUpdate(): Promise<boolean> {
+	if (isSourceCheckout()) return false;
+	if (isPathInDirectory(isCompiledBinary() ? process.execPath : import.meta.dir, NIX_STORE_DIR)) return false;
+	return (await managedInstallName(process.execPath)) === undefined;
+}
+
+function isSymlinkPath(p: string): boolean {
+	try {
+		return fs.lstatSync(p).isSymbolicLink();
+	} catch {
+		return false;
+	}
+}
+/** Windows script shims (npm's launchers) that a native executable cannot overwrite. */
+function isWindowsScriptLauncherPath(launcherPath: string): boolean {
+	const extension = path.extname(launcherPath).toLowerCase();
+	return extension === ".cmd" || extension === ".ps1" || extension === ".bat";
+}
+
+/**
+ * Path of bun's Windows launcher metadata sidecar for `launcherPath`.
+ *
+ * `bun install -g` writes a `<name>.bunx` / `<name>.exe` pair: the `.exe` is a
+ * generic shim and the `.bunx` names the package entrypoint it launches.
+ */
+function bunShimMarkerPath(launcherPath: string): string {
+	const base = path.basename(launcherPath, path.extname(launcherPath));
+	return path.join(path.dirname(launcherPath), `${base}.bunx`);
+}
 function isPathInDirectoryLexical(filePath: string, directoryPath: string): boolean {
 	const normalizedPath = normalizePathForComparison(path.resolve(filePath));
 	const normalizedDirectory = normalizePathForComparison(path.resolve(directoryPath));
-	const relativePath = path.relative(normalizedDirectory, normalizedPath);
-	return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+	return pathIsWithinLexical(normalizedDirectory, normalizedPath);
 }
 
 function isPathInDirectory(filePath: string, directoryPath: string): boolean {
 	if (isPathInDirectoryLexical(filePath, directoryPath)) return true;
 	// Layer realpath resolution on top of the lexical guard. On Windows, ~/.bun
 	// is a junction when Bun is installed via Scoop, so `bun pm bin -g` and the
-	// PATH-resolved op path can refer to the same directory through different
+	// PATH-resolved omp path can refer to the same directory through different
 	// strings. path.resolve does not traverse junctions/symlinks; realpath does.
 	// Resolve both the file and its parent directory: the file catches manager
-	// links like Homebrew's `bin/op -> Cellar/.../bin/op`; the parent fallback
+	// links like Homebrew's `bin/omp -> Cellar/.../bin/omp`; the parent fallback
 	// still tolerates fresh install paths where the file does not exist yet.
 	const dirReal = tryRealpath(path.resolve(directoryPath));
 	if (!dirReal) return false;
@@ -498,7 +382,7 @@ function isManagerOwnedBinEntry(linkTarget: string | undefined, nodeModulesDir: 
 
 type UpdateMethod = "brew" | "mise" | "nix" | "bun" | "npm" | "binary";
 
-interface UpdateMethodResolutionOptions {
+export interface UpdateMethodResolutionOptions {
 	homebrewPrefix?: string;
 	miseBinDirs?: readonly string[];
 	miseDataDir?: string;
@@ -506,7 +390,7 @@ interface UpdateMethodResolutionOptions {
 	/** Bun's configured global package directory, independent of its bin directory. */
 	bunGlobalDir?: string;
 	/**
-	 * Whether the resolved op path is a plain file (the standalone binary)
+	 * Whether the resolved omp path is a plain file (the standalone binary)
 	 * rather than a package-manager symlink. Stops a binary install from being
 	 * misrouted to npm/bun when the global bin dir overlaps the installer's
 	 * target directory.
@@ -517,6 +401,21 @@ interface UpdateMethodResolutionOptions {
 	 * preserves a global package symlink instead of resolving into its checkout.
 	 */
 	ompLinkTarget?: string;
+	/**
+	 * Whether bun's launcher metadata (`<name>.bunx`) sits beside the resolved
+	 * launcher. Bun writes that sidecar next to every `.exe` shim it installs, so
+	 * its presence is what makes a regular-file launcher in bun's bin dir
+	 * bun-managed rather than a standalone binary that took the launcher over.
+	 */
+	bunShimMarker?: boolean;
+	/**
+	 * Whether package-manager routing (bun/npm) is permitted. Binary-only
+	 * releases pass `false`: a manager launcher then resolves to `"binary"` and
+	 * is taken over in place rather than reinstalled through its manager. Defaults
+	 * to `true` in {@link resolveUpdateMethod} so callers that only classify need
+	 * not set it.
+	 */
+	allowPackageManagers?: boolean;
 }
 
 type UpdateTarget =
@@ -525,7 +424,7 @@ type UpdateTarget =
 	| { method: "nix" }
 	| { method: "bun"; path?: string }
 	| { method: "npm"; path?: string }
-	| { method: "binary"; path: string; replacesSymlink: boolean };
+	| { method: "binary"; path: string; replacesSymlink: boolean; validateExistingTarget: boolean };
 
 function resolveUpdateMethod(
 	ompPath: string,
@@ -533,7 +432,9 @@ function resolveUpdateMethod(
 	options: UpdateMethodResolutionOptions = {},
 ): UpdateMethod {
 	const {
+		allowPackageManagers = true,
 		bunGlobalDir,
+		bunShimMarker = false,
 		homebrewPrefix,
 		miseBinDirs = [],
 		miseDataDir,
@@ -542,8 +443,7 @@ function resolveUpdateMethod(
 		ompLinkTarget,
 	} = options;
 	const launcherExtension = path.extname(ompPath).toLowerCase();
-	const isWindowsScriptLauncher =
-		launcherExtension === ".cmd" || launcherExtension === ".ps1" || launcherExtension === ".bat";
+	const isWindowsScriptLauncher = isWindowsScriptLauncherPath(ompPath);
 	if (isPathInDirectory(ompPath, NIX_STORE_DIR)) return "nix";
 	if (homebrewPrefix && isPathInDirectory(ompPath, path.join(homebrewPrefix, "bin"))) return "brew";
 	if (miseBinDirs.some(dir => isPathInDirectory(ompPath, dir))) return "mise";
@@ -554,15 +454,22 @@ function resolveUpdateMethod(
 	// installer's default (~/.local/bin), classifying by directory alone routes
 	// a binary install through npm/bun, whose reinstall then collides with the
 	// existing file (npm EEXIST). Fall through to binary replacement instead.
-	// Windows is excluded: there package managers write regular-file shims
-	// (bun's .exe launcher, npm's .cmd/.ps1), so a regular file is NOT evidence
-	// of a standalone install and the override would hijack managed installs.
-	const isStandaloneRegularFile = ompIsRegularFile && process.platform !== "win32";
+	// On Windows every launcher is a regular file, so ownership keys off the
+	// manager's own artifacts instead: npm's script shims (`omp`, `omp.cmd`,
+	// `omp.ps1`) and bun's `omp.bunx` sidecar. A bare `.exe` with neither is the
+	// standalone binary a binary-only release installed over the launcher —
+	// routing that back through bun reinstalls a package which no longer owns
+	// the launcher, and bun silently tolerates failing to overwrite the running
+	// `.exe` (EBUSY), so the install would stay pinned to the old version.
+	const isWindowsManagedLauncher =
+		process.platform === "win32" && (isWindowsScriptLauncher || launcherExtension === "" || bunShimMarker);
+	const isStandaloneRegularFile = ompIsRegularFile && !isWindowsManagedLauncher;
 	const bunNodeModulesDir = resolveBunGlobalNodeModulesDirFromLocations({
 		globalDir: bunGlobalDir,
 		globalBinDir: bunBinDir,
 	});
 	if (
+		allowPackageManagers &&
 		bunBinDir &&
 		isPathInDirectory(ompPath, bunBinDir) &&
 		!isStandaloneRegularFile &&
@@ -572,6 +479,7 @@ function resolveUpdateMethod(
 	}
 	const npmNodeModulesDir = resolveNpmGlobalNodeModulesDir(npmBinDir);
 	if (
+		allowPackageManagers &&
 		npmBinDir &&
 		isPathInDirectory(ompPath, npmBinDir) &&
 		!isStandaloneRegularFile &&
@@ -601,6 +509,7 @@ export function resolveUpdateTargetFromPath(
 	let ompIsSymlink = false;
 	let ompLinkTarget: string | undefined;
 	let ompRealpath: string | undefined;
+	const bunShimMarker = process.platform === "win32" && fs.existsSync(bunShimMarkerPath(ompPath));
 	try {
 		const stat = fs.lstatSync(ompPath);
 		ompIsRegularFile = stat.isFile() && !stat.isSymbolicLink();
@@ -615,15 +524,37 @@ export function resolveUpdateTargetFromPath(
 
 	const method = resolveUpdateMethod(ompPath, bunBinDir, {
 		...options,
+		bunShimMarker,
 		ompIsRegularFile,
 		ompLinkTarget,
 	});
 	if (method === "binary") {
-		// A package-manager-enabled update follows a foreign alias to replace
-		// its standalone binary. Binary-only releases intentionally replace the
-		// selected manager launcher in place.
-		const binaryPath = options.allowPackageManagers && ompIsSymlink ? (ompRealpath ?? ompPath) : ompPath;
-		return { method, path: binaryPath, replacesSymlink: ompIsSymlink && binaryPath === ompPath };
+		// A symlinked launcher created by bun/npm is taken over in place on a
+		// binary-only release: routing through the manager is impossible, so the
+		// standalone binary replaces the launcher and keeps the PATH entry live.
+		// Every other symlink — a foreign alias, or an admin symlink into a
+		// shared install — is self-healing: update the real binary it resolves
+		// to and leave the launcher untouched, in every distribution channel.
+		// The old channel gate clobbered these foreign launchers on binary-only
+		// releases (EACCES on a root-owned link dir, or a stale split-brain copy
+		// of the binary shadowing the shared install).
+		const managerLauncher =
+			ompIsSymlink &&
+			!options.allowPackageManagers &&
+			resolveUpdateMethod(ompPath, bunBinDir, {
+				...options,
+				allowPackageManagers: true,
+				bunShimMarker,
+				ompIsRegularFile,
+				ompLinkTarget,
+			}) !== "binary";
+		const binaryPath = ompIsSymlink && !managerLauncher ? (ompRealpath ?? ompPath) : ompPath;
+		return {
+			method,
+			path: binaryPath,
+			replacesSymlink: ompIsSymlink && binaryPath === ompPath,
+			validateExistingTarget: ompIsSymlink && !managerLauncher,
+		};
 	}
 	if (method === "bun" || method === "npm") return { method, path: ompPath };
 	return { method };
@@ -631,25 +562,34 @@ export function resolveUpdateTargetFromPath(
 /**
  * Resolve how the running install should be updated.
  *
- * `allowPackageManagers: false` skips the `bun pm bin -g` / `npm prefix -g`
- * probes entirely — used for binary-only releases, where routing through a
- * package manager is never valid and the probes would be wasted subprocesses.
- * Homebrew/mise detection always runs: both managers install GitHub release
- * binaries and stay valid regardless of how the release is distributed.
+ * `allowPackageManagers: false` disables bun/npm routing — used for
+ * binary-only releases, where reinstalling through a package manager is never
+ * valid. The `bun pm bin -g` / `npm prefix -g` probes are then skipped unless
+ * the launcher is a symlink, whose bin dirs distinguish a manager launcher
+ * (taken over in place) from a foreign symlink (resolved to its real binary).
+ * Homebrew/mise detection always runs: both managers install the standalone
+ * release binaries and stay valid regardless of how the release is distributed.
  */
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
-	const bunBinDir = options.allowPackageManagers ? await getBunGlobalBinDir() : undefined;
-	const npmBinDir = options.allowPackageManagers ? await getNpmGlobalBinDir() : undefined;
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
 	const miseAvailable = $which("mise") !== undefined;
 	const miseBinDirs = miseAvailable ? await getMiseBinDirs() : [];
 	const miseDataDir = miseAvailable ? getMiseDataDir() : undefined;
 	const ompPath = resolveOmpPath();
 
+	// Binary-only releases skip package-manager routing, but a symlinked
+	// launcher still needs the manager bin dirs to tell a bun/npm launcher
+	// (taken over in place) from a foreign symlink (resolved to its real
+	// binary). A plain-file install never needs the distinction, so the common
+	// case stays probe-free.
+	const probeManagers = options.allowPackageManagers || (ompPath !== undefined && isSymlinkPath(ompPath));
+	const bunBinDir = probeManagers ? await getBunGlobalBinDir() : undefined;
+	const npmBinDir = probeManagers ? await getNpmGlobalBinDir() : undefined;
+
 	if (ompPath) {
 		return resolveUpdateTargetFromPath(ompPath, bunBinDir, {
 			allowPackageManagers: options.allowPackageManagers,
-			bunGlobalDir: options.allowPackageManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
+			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
 			miseBinDirs,
 			miseDataDir,
@@ -662,83 +602,128 @@ async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): 
 	throw new Error(`Could not resolve ${APP_NAME} binary path in PATH`);
 }
 
-/** Bound on `op.rename` hops so a broken pointer chain cannot loop forever. */
+/** Bound on `omp.rename` hops so a broken pointer chain cannot loop forever. */
 const MAX_RENAME_HOPS = 3;
-
-/** Thrown when the npm registry has no such package (HTTP 404 on `/latest`). */
-export class RegistryPackageNotFoundError extends Error {
-	readonly pkg: string;
-	constructor(pkg: string) {
-		super(`Failed to fetch release info for ${pkg}: Not Found`);
-		this.name = "RegistryPackageNotFoundError";
-		this.pkg = pkg;
-	}
-}
 
 async function fetchLatestManifest(
 	pkg: string,
+	registry: NpmRegistry,
 	timeoutMs: number,
+	channel: UpdateChannel,
 ): Promise<{ version: string; manifest: Record<string, unknown> }> {
-	let response: Response;
-	try {
-		response = await fetch(`${NPM_REGISTRY}${pkg}/latest`, {
-			signal: withTimeoutSignal(timeoutMs),
-		});
-	} catch (err) {
-		if (isTimeoutError(err)) {
-			throw new Error(`Timed out fetching release info for ${pkg} after ${Math.round(timeoutMs / 1000)}s`, {
-				cause: err,
-			});
+	const tag = channel === "canary" ? "canary" : "latest";
+	const headers: Record<string, string> = { accept: "application/json" };
+	if (registry.authorization) headers.authorization = registry.authorization;
+	const origin = registry.url === DEFAULT_NPM_REGISTRY ? "" : ` from ${registry.url} (${registry.source})`;
+	const get = async (url: string): Promise<Response> => {
+		try {
+			return await fetch(url, { headers, signal: withTimeoutSignal(timeoutMs) });
+		} catch (err) {
+			if (isTimeoutError(err)) {
+				throw new Error(
+					`Timed out fetching release info for ${pkg}${origin} after ${Math.round(timeoutMs / 1000)}s`,
+					{ cause: err },
+				);
+			}
+			if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });
+			throw err;
 		}
-		throw err;
+	};
+	const noCanary = () =>
+		new Error(`No canary release has been published for ${pkg} yet. Try \`${APP_NAME} update --stable\`.`);
+
+	const fromPackument = (packument: unknown): Record<string, unknown> => {
+		const distTags = isRecord(packument) ? packument["dist-tags"] : undefined;
+		const version = isRecord(distTags) ? distTags[tag] : undefined;
+		if (typeof version !== "string") {
+			if (channel === "canary") throw noCanary();
+			throw new Error(`Malformed npm registry response for ${pkg}${origin}: missing dist-tags.${tag}`);
+		}
+		const versions = isRecord(packument) ? packument.versions : undefined;
+		const manifest = isRecord(versions) ? versions[version] : undefined;
+		if (!isRecord(manifest)) {
+			throw new Error(`Malformed npm registry response for ${pkg}${origin}: missing versions.${version}`);
+		}
+		return manifest;
+	};
+
+	let response = await get(npmRegistryPackageUrl(registry, pkg, tag));
+	let data: unknown;
+	let useFullPackument = false;
+	if (response.ok) {
+		try {
+			data = await response.json();
+		} catch (err) {
+			// Only a malformed body falls back; body-read timeouts and resets must surface.
+			if (!origin || !(err instanceof SyntaxError)) throw err;
+			useFullPackument = true;
+		}
+		const distTags = isRecord(data) ? data["dist-tags"] : undefined;
+		if (isRecord(distTags)) {
+			if (typeof distTags[tag] === "string" || !origin) {
+				// Some registries answer the dist-tag shortcut with a full packument.
+				data = fromPackument(data);
+			} else {
+				// Artifactory can add empty packument fields to a tagged manifest;
+				// its full packument may select a different, installable version.
+				useFullPackument = true;
+			}
+		} else if (origin && !(isRecord(data) && typeof data.version === "string")) {
+			useFullPackument = true;
+		}
+	} else if (origin && [400, 404, 405].includes(response.status)) {
+		useFullPackument = true;
 	}
-	if (response.status === 404) {
-		throw new RegistryPackageNotFoundError(pkg);
+	if (useFullPackument) {
+		// Not every registry implementation serves npmjs's `/<pkg>/<dist-tag>`
+		// shortcut; the full packument is the one endpoint all of them share.
+		response = await get(npmRegistryPackageUrl(registry, pkg));
+		data = response.ok ? fromPackument(await response.json()) : undefined;
 	}
 	if (!response.ok) {
-		throw new Error(`Failed to fetch release info for ${pkg}: ${response.statusText}`);
+		if (response.status === 404 && channel === "canary") throw noCanary();
+		const authHint =
+			response.status === 401 || response.status === 403 ? "; check the registry credentials in your .npmrc" : "";
+		throw new Error(
+			`Failed to fetch release info for ${pkg}${origin}: ${response.status} ${response.statusText}${authHint}`,
+		);
 	}
 
-	const data: unknown = await response.json();
 	if (!isRecord(data) || typeof data.version !== "string") {
-		throw new Error(`Malformed npm registry response for ${pkg}: missing version`);
+		throw new Error(`Malformed npm registry response for ${pkg}${origin}: missing version`);
 	}
 	return { version: data.version, manifest: data };
 }
 
 /**
- * Get the latest release info from the npm registry, following `op.rename`
+ * Get the latest release info from the npm registry, following `omp.rename`
  * pointers ({@link resolveReleaseRename}) when the package has moved to a new
  * npm name. Version, dist, and install names all come from the final manifest
- * in the chain. Uses npm instead of GitHub API to avoid unauthenticated rate
- * limiting.
+ * in the chain. This is the version source of package-manager installs (bun,
+ * npm, Homebrew, mise, Nix); standalone binaries ask the build service
+ * ({@link fetchBuild}) instead.
  *
- * When the current names have never been published (the rebrand renamed the
- * packages before the first `@openpaths/*` publish), the lookup falls back
- * to the pre-rebrand names so `op update` keeps tracking the live release
- * line instead of failing with a 404.
+ * The registry comes from the user's npm/bun configuration
+ * ({@link loadNpmRegistryResolver}), so a configured feed is honored.
  */
-export async function getLatestRelease(options: { timeoutMs?: number } = {}): Promise<ReleaseInfo> {
+export async function getLatestRelease(
+	options: { timeoutMs?: number; channel?: UpdateChannel; registries?: NpmRegistryResolver } = {},
+): Promise<ReleaseInfo> {
 	const timeoutMs = options.timeoutMs ?? RELEASE_METADATA_TIMEOUT_MS;
+	const channel = options.channel ?? "stable";
+	const registries = options.registries ?? (await loadNpmRegistryResolver());
 	const packages: ReleasePackages = { ...CURRENT_PACKAGES };
 	const visited = new Set([packages.pkg]);
-	let latest: { version: string; manifest: Record<string, unknown> };
-	try {
-		latest = await fetchLatestManifest(packages.pkg, timeoutMs);
-	} catch (err) {
-		if (!(err instanceof RegistryPackageNotFoundError) || visited.has(LEGACY_PACKAGES.pkg)) throw err;
-		packages.pkg = LEGACY_PACKAGES.pkg;
-		packages.natives = LEGACY_PACKAGES.natives;
-		visited.add(packages.pkg);
-		latest = await fetchLatestManifest(packages.pkg, timeoutMs);
-	}
+	let registry = registries(packages.pkg);
+	let latest = await fetchLatestManifest(packages.pkg, registry, timeoutMs, channel);
 	for (let hop = 0; hop < MAX_RENAME_HOPS; hop++) {
 		const rename = resolveReleaseRename(latest.manifest);
 		if (!rename || visited.has(rename.pkg)) break;
 		visited.add(rename.pkg);
 		packages.pkg = rename.pkg;
 		if (rename.natives) packages.natives = rename.natives;
-		latest = await fetchLatestManifest(packages.pkg, timeoutMs);
+		registry = registries(packages.pkg);
+		latest = await fetchLatestManifest(packages.pkg, registry, timeoutMs, channel);
 	}
 
 	return {
@@ -746,6 +731,7 @@ export async function getLatestRelease(options: { timeoutMs?: number } = {}): Pr
 		version: latest.version,
 		dist: resolveReleaseDist(latest.manifest),
 		packages,
+		registry: registry.url,
 	};
 }
 
@@ -798,7 +784,9 @@ async function addBunCacheActualDir(
 	packageNames: Set<string> | undefined,
 ): Promise<void> {
 	try {
-		const manifest = (await Bun.file(path.join(dirPath, "package.json")).json()) as Partial<
+		// `fs.promises` rather than `Bun.file().json()`: on Windows, Bun's rejected read of a
+		// missing file holds no loop handle, so the loop can drain mid-await (#13470).
+		const manifest = JSON.parse(await fs.promises.readFile(path.join(dirPath, "package.json"), "utf8")) as Partial<
 			Record<"name" | "version", unknown>
 		>;
 		if (typeof manifest.name !== "string" || typeof manifest.version !== "string") return;
@@ -870,7 +858,7 @@ async function removeCacheEntries(paths: string[]): Promise<number> {
  *
  * Bun stores package cache entries as both a package marker directory
  * (`react/19.2.6@@@1`) and a materialized package directory
- * (`react@19.2.6@@@1`). Global `op` updates can leave one full copy per
+ * (`react@19.2.6@@@1`). Global `omp` updates can leave one full copy per
  * release. The marker and materialized entries are removed together so the
  * cache stays internally consistent.
  */
@@ -971,117 +959,111 @@ async function pruneBunCacheAfterGlobalInstall(): Promise<BunInstallCachePruneRe
 	const packageNames = globalNodeModulesDir
 		? await collectInstalledPackageNames(globalNodeModulesDir)
 		: new Set<string>();
-	if (packageNames.size === 0 && !path.basename(cacheDir).toLowerCase().includes("op")) return undefined;
+	if (packageNames.size === 0 && !path.basename(cacheDir).toLowerCase().includes("omp")) return undefined;
 	return await pruneBunInstallCache(cacheDir, packageNames.size === 0 ? undefined : packageNames);
 }
 
 /**
- * Detect a musl-libc Linux host (Alpine, Void-musl) so self-update replaces a
- * musl binary with the musl release asset instead of the glibc build, which
- * would fail to start on the next run. The loader file alone is not sufficient:
- * glibc hosts may have musl installed for cross-compilation.
- */
-interface MuslDetectionOptions {
-	platform?: NodeJS.Platform;
-	alpineRelease?: boolean;
-	lddOutput?: string;
-}
-
-function detectLddOutput(): string | undefined {
-	try {
-		const result = Bun.spawnSync(["ldd", "--version"], { stdout: "pipe", stderr: "pipe" });
-		return `${result.stdout.toString("utf-8")}\n${result.stderr.toString("utf-8")}`;
-	} catch {
-		return undefined;
-	}
-}
-
-function isMuslLinux(options: MuslDetectionOptions = {}): boolean {
-	if ((options.platform ?? process.platform) !== "linux") return false;
-	if (options.alpineRelease ?? fs.existsSync("/etc/alpine-release")) return true;
-	return /\bmusl\b/i.test(options.lddOutput ?? detectLddOutput() ?? "");
-}
-
-/** Test seam for libc detection. */
-export function isMuslLinuxForTest(options: Required<MuslDetectionOptions>): boolean {
-	return isMuslLinux(options);
-}
-
-/**
- * Get the appropriate binary name for this platform.
- */
-function getBinaryName(): string {
-	const platform = process.platform;
-	const arch = process.arch;
-
-	let os: string;
-	switch (platform) {
-		case "linux":
-			os = isMuslLinux() ? "linux-musl" : "linux";
-			break;
-		case "darwin":
-			os = "darwin";
-			break;
-		case "win32":
-			os = "windows";
-			break;
-		default:
-			throw new Error(`Unsupported platform: ${platform}`);
-	}
-
-	let archName: string;
-	switch (arch) {
-		case "x64":
-			archName = "x64";
-			break;
-		case "arm64":
-			archName = "arm64";
-			break;
-		default:
-			throw new Error(`Unsupported architecture: ${arch}`);
-	}
-
-	if (os === "windows") {
-		return `${APP_NAME}-${os}-${archName}.exe`;
-	}
-	return `${APP_NAME}-${os}-${archName}`;
-}
-
-/**
- * Resolve the path that `op` maps to in the user's PATH.
+ * Resolve the path that `omp` maps to in the user's PATH.
  */
 function resolveOmpPath(): string | undefined {
 	return $which(APP_NAME) ?? undefined;
 }
 
 /**
- * Run a specific binary and check if it reports the expected version.
+ * Parse the version a launcher reports from `omp --version` output
+ * (`omp/X.Y.Z`, or a prerelease such as `omp/X.Y.Z-canary.1`).
+ *
+ * The prerelease suffix is preserved so a correctly installed canary build
+ * verifies as up to date instead of appearing to report a stale `X.Y.Z` and
+ * being mistaken for an unreplaced launcher.
  */
-async function verifyBinaryAtPath(binaryPath: string, expectedVersion: string): Promise<InstalledVersionVerification> {
+export function parseReportedVersion(output: string): string | undefined {
+	if (!output.startsWith(`${APP_NAME}/`)) return undefined;
+	return output.slice(APP_NAME.length + 1).match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/)?.[1];
+}
+
+async function reportedVersionAtPath(binaryPath: string): Promise<string | undefined> {
 	try {
 		const result = await $`${binaryPath} --version`.quiet().nothrow();
-		if (result.exitCode !== 0) return { ok: false, path: binaryPath };
-		const output = result.text().trim();
-		// Output format: "op/X.Y.Z"
-		const match = output.match(/\/(\d+\.\d+\.\d+)/);
-		const actual = match?.[1];
-		return { ok: actual === expectedVersion, actual, path: binaryPath };
+		if (result.exitCode !== 0) return undefined;
+		return parseReportedVersion(result.text().trim());
 	} catch {
-		return { ok: false, path: binaryPath };
+		return undefined;
 	}
 }
 
-/**
- * Run the PATH-resolved op binary and check if it reports the expected version.
- */
-async function verifyInstalledVersion(expectedVersion: string): Promise<InstalledVersionVerification> {
-	const ompPath = resolveOmpPath();
-	if (!ompPath) return { ok: false };
-	return await verifyBinaryAtPath(ompPath, expectedVersion);
+/** Whether `filePath` starts like an ELF, PE, or Mach-O executable rather than a script. */
+async function isNativeExecutable(filePath: string): Promise<boolean> {
+	const head = Buffer.alloc(4);
+	try {
+		const file = await fs.promises.open(filePath, "r");
+		try {
+			if ((await file.read(head, 0, 4, 0)).bytesRead < 4) return false;
+		} finally {
+			await file.close();
+		}
+	} catch {
+		return false;
+	}
+	if (head.toString("latin1") === "\x7fELF" || head.toString("latin1", 0, 2) === "MZ") return true;
+	return [0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe].includes(head.readUInt32BE(0));
 }
 
-function printVerifiedVersion(expectedVersion: string): void {
-	console.log(chalk.green(`\n${theme.status.success} Updated to ${expectedVersion}`));
+/**
+ * The installed version a binary update names to the build service
+ * (`from_version`) so its answer carries a patch from that build: what
+ * `targetPath` reports when it is a native executable, else the running
+ * build's. A patch is applied only to a file whose SHA-256 is the patch's
+ * base, so a wrong guess costs a whole-file download, never a broken install.
+ */
+async function installedBuildVersion(targetPath: string): Promise<string> {
+	const real = tryRealpath(targetPath);
+	if (isCompiledBinary() && real !== undefined && real === tryRealpath(process.execPath)) return VERSION;
+	if (!(await isNativeExecutable(targetPath))) return VERSION;
+	return (await reportedVersionAtPath(targetPath)) ?? VERSION;
+}
+
+/**
+ * Run a specific binary and check if it reports the expected version.
+ */
+async function verifyBinaryAtPath(binaryPath: string, expectedVersion: string): Promise<InstalledVersionVerification> {
+	const actual = await reportedVersionAtPath(binaryPath);
+	return { ok: actual === expectedVersion, actual, path: binaryPath };
+}
+
+async function validateExistingUpdateTarget(targetPath: string): Promise<void> {
+	let hasShebang = false;
+	try {
+		hasShebang = (await Bun.file(targetPath).slice(0, 2).text()) === "#!";
+	} catch {}
+
+	if (!hasShebang && (await reportedVersionAtPath(targetPath)) !== undefined) return;
+
+	const reason = hasShebang
+		? "is a shebang script, not an OMP binary"
+		: "does not report an OMP version when run directly";
+	throw new Error(
+		`Refusing to replace ${targetPath}: the resolved foreign symlink target ${reason}. Point PATH directly at the OMP binary you want to update, or reinstall with: ${installerHint()}`,
+	);
+}
+
+/**
+ * Run the PATH-resolved omp binary and check if it reports the expected version.
+ */
+export async function verifyInstalledVersion(expectedVersion: string): Promise<InstalledVersionVerification> {
+	// A fresh lookup: the install may have moved what PATH resolves to (a Windows
+	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
+	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
+	if (!ompPath) return { ok: false };
+	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+	return await verifyBinaryAtPath(binaryPath, expectedVersion);
+}
+
+function printVerifiedVersion(expectedVersion: string, binaryPath?: string): void {
+	const icon = currentTheme().symbols.symbol("status.success");
+	const location = binaryPath ? ` at ${binaryPath}` : "";
+	console.log(chalk.green(`\n${icon} Updated to ${expectedVersion}${location}`));
 }
 
 function formatVerificationFailure(result: InstalledVersionVerification, expectedVersion: string): string {
@@ -1091,17 +1073,32 @@ function formatVerificationFailure(result: InstalledVersionVerification, expecte
 	return `could not verify updated version${result.path ? ` at ${result.path}` : ""}`;
 }
 
-/**
- * Print post-update verification result.
- */
-async function printVerification(expectedVersion: string): Promise<void> {
-	const result = await verifyInstalledVersion(expectedVersion);
+/** Publish extension assets from a verified launcher, not from the process that updated it. */
+export async function syncRelayAfterVerifiedUpdate(launcher: string | undefined): Promise<void> {
+	if (!launcher) return;
+	try {
+		const result = await $`${launcher} browser-relay sync`.quiet().nothrow();
+		if (result.exitCode !== 0) {
+			logger.warn("browser relay sync after update failed", {
+				launcher,
+				exitCode: result.exitCode,
+				error: result.stderr.toString().trim(),
+			});
+		}
+	} catch (error) {
+		logger.warn("browser relay sync after update failed", { launcher, error: String(error) });
+	}
+}
+
+/** Report verification and publish assets only when the requested installed version was confirmed. */
+async function finishVerifiedUpdate(result: InstalledVersionVerification, expectedVersion: string): Promise<void> {
 	if (result.ok) {
-		printVerifiedVersion(expectedVersion);
+		printVerifiedVersion(expectedVersion, result.path);
+		await syncRelayAfterVerifiedUpdate(result.path);
 		return;
 	}
 	console.log(chalk.yellow(`\nWarning: ${formatVerificationFailure(result, expectedVersion)}`));
-	console.log(chalk.yellow(`You may need to reinstall: curl -fsSL https://openpaths.io/install | sh`));
+	console.log(chalk.yellow(`You may need to reinstall: ${installerHint()}`));
 }
 
 async function unlinkIfExists(filePath: string): Promise<void> {
@@ -1112,17 +1109,42 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 	}
 }
 
+/** Best-effort image-use probe on macOS. Errors and warnings always retain the file. */
+async function executableAppearsUnused(filePath: string): Promise<boolean> {
+	try {
+		// Unlike -t, +w keeps lsof's diagnostics enabled.
+		const result = await ptree.exec(["/usr/sbin/lsof", "+w", "--", filePath], {
+			timeout: UPDATE_PROBE_TIMEOUT_MS,
+			allowNonZero: true,
+			stderr: "full",
+		});
+		return result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Remove a backup binary without letting the removal abort a completed update.
  *
  * On Windows the executable that was just moved aside is still mapped as the
  * running process image, so unlinking it fails with EPERM/EACCES until this
- * process exits (issue #845). The replacement and verification already
- * succeeded by the time we get here, so every error is swallowed; the leftover
- * is reclaimed by {@link sweepStaleUpdateArtifacts} on the next update once it
- * is no longer in use. Returns whether the file is gone.
+ * process exits (issue #845). On macOS the same unlink would instead succeed
+ * while breaking the live process's TCC permission attribution — macOS
+ * resolves grants against the executable's on-disk image path — so a `.bak`
+ * still mapped by any process is retained for a later sweep. The replacement
+ * and verification already succeeded by the time we get here, so every error
+ * is swallowed; the leftover is reclaimed by {@link sweepStaleUpdateArtifacts}
+ * on the next update once it is no longer in use. Returns whether the file is
+ * gone.
  */
 async function removeBackupBestEffort(filePath: string): Promise<boolean> {
+	// macOS only, `.bak` only: a `.new` temp file is a download in progress,
+	// never an installed image, and Windows/Linux locking is already handled by
+	// the swallow below — so both stay ungated.
+	if (process.platform === "darwin" && filePath.endsWith(".bak") && !(await executableAppearsUnused(filePath))) {
+		return false;
+	}
 	try {
 		await fs.promises.unlink(filePath);
 		return true;
@@ -1138,9 +1160,13 @@ async function removeBackupBestEffort(filePath: string): Promise<boolean> {
  * previous executable to `<binary>.<timestamp>.<pid>.bak` before swapping the
  * new one in. On Windows a backup cannot be deleted while the updating process
  * is alive (it is the running process image), so it is left for a later run to
- * reclaim once its owning process has exited. A `.new` temp file only survives
- * a hard kill mid-download; it is reaped once older than the download window,
- * which a live download cannot exceed without timing out and cleaning up after
+ * reclaim once its owning process has exited. On macOS the sweep must also
+ * spare a backup that any process still maps as its executable image —
+ * unlinking it would break the live process's TCC permission attribution — so
+ * a live image survives until its process exits. A `.new` temp file or a
+ * `.patch` download (`<binary>.<timestamp>.<pid>.patch`) only survives a hard
+ * kill mid-update; it is reaped once older than the download window, which a
+ * live download cannot exceed without timing out and cleaning up after
  * itself — so a concurrent run's in-progress temp is never deleted. Legacy
  * fixed `<binary>.bak` / `<binary>.new` names (from before suffixes were made
  * unique) are matched too, so users upgrading from a buggy release get the
@@ -1158,14 +1184,21 @@ export async function sweepStaleUpdateArtifacts(targetPath: string): Promise<voi
 	const now = Date.now();
 	for (const entry of entries) {
 		if (!entry.startsWith(`${base}.`)) continue;
-		const suffix = entry.endsWith(".bak") ? ".bak" : entry.endsWith(".new") ? ".new" : undefined;
+		const suffix = entry.endsWith(".bak")
+			? ".bak"
+			: entry.endsWith(".new")
+				? ".new"
+				: entry.endsWith(".patch")
+					? ".patch"
+					: undefined;
 		if (!suffix) continue;
 		// Legacy "<base><suffix>" → empty middle; new "<base>.<timestamp>.<pid><suffix>"
-		// → dot-separated numeric run. Anything else is an unrelated file.
+		// → dot-separated numeric run. Anything else is an unrelated file; patches
+		// never had a legacy name, so a bare "<base>.patch" is not ours either.
 		const middle = entry.slice(base.length + 1, entry.length - suffix.length);
-		if (middle.length > 0 && !/^\d+(\.\d+)*$/.test(middle)) continue;
+		if (middle.length > 0 ? !/^\d+(\.\d+)*$/.test(middle) : suffix === ".patch") continue;
 		const full = path.join(dir, entry);
-		if (suffix === ".new") {
+		if (suffix !== ".bak") {
 			// A temp file may belong to a concurrent update still downloading, so
 			// only reap ones older than the download window.
 			let mtimeMs: number;
@@ -1174,7 +1207,7 @@ export async function sweepStaleUpdateArtifacts(targetPath: string): Promise<voi
 			} catch {
 				continue;
 			}
-			if (now - mtimeMs < BINARY_DOWNLOAD_TIMEOUT_MS) continue;
+			if (now - mtimeMs < BUILD_DOWNLOAD_TIMEOUT_MS) continue;
 		}
 		await removeBackupBestEffort(full);
 	}
@@ -1190,8 +1223,16 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 		// never has to overwrite — or unlink — a possibly-locked leftover from an
 		// earlier run. Renaming the running executable itself is permitted on
 		// Windows; only deleting its still-mapped image is not.
-		await fs.promises.rename(options.targetPath, options.backupPath);
-		backupReady = true;
+		// A missing target is tolerated: repairing a launcher that a failed
+		// package-manager reinstall removed installs the binary at a vacant
+		// path. There is then nothing to restore, so a verification failure
+		// leaves the new binary in place rather than the previous nothing.
+		try {
+			await fs.promises.rename(options.targetPath, options.backupPath);
+			backupReady = true;
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
 		await fs.promises.rename(options.tempPath, options.targetPath);
 
 		const verification = await options.verifyInstalledVersion(options.expectedVersion);
@@ -1203,8 +1244,10 @@ export async function replaceBinaryForUpdate(options: BinaryReplacementOptions):
 
 		backupReady = false;
 		// Swap done and verified. On Windows the backup is still the running
-		// process image and cannot be unlinked until this process exits, so a
-		// failure here must NOT fail an otherwise-successful update.
+		// process image and cannot be unlinked until this process exits, and on
+		// macOS unlinking the still-mapped backup would break the live image's
+		// TCC permission attribution, so either way a failure here must NOT fail
+		// an otherwise-successful update.
 		await removeBackupBestEffort(options.backupPath);
 		return verification;
 	} catch (err) {
@@ -1230,27 +1273,29 @@ function buildVersionedPackageInstallArgs(
 }
 
 /**
- * Build the bun argv used to globally install a specific op version.
+ * Build the bun argv used to globally install a specific omp version.
  *
- * The version is selected by hitting {@link NPM_REGISTRY} directly in
- * {@link getLatestRelease}, so the install MUST observe the same catalog:
+ * The version is selected by querying the resolved registry in
+ * {@link getLatestRelease} ({@link ReleaseInfo.registry}), so the install
+ * MUST observe the same catalog:
  *
- * - `--registry=${NPM_REGISTRY}` pins the install to the official registry
- *   regardless of the user's bunfig/`.npmrc`. A mirror (corporate proxy,
- *   Taobao, …) that hasn't yet replicated the release would otherwise reject
- *   a version the upstream registry already advertises.
+ * - `--registry=<release registry>` pins the install to the registry the
+ *   check used. That is the user's configured feed when one is set, and
+ *   {@link DEFAULT_NPM_REGISTRY} otherwise, so a bun whose own resolution
+ *   differs (project bunfig, lagging mirror) cannot reject a version the
+ *   check already advertised.
  * - `--no-cache` tells bun to ignore its on-disk manifest snapshot so it
  *   re-fetches metadata from that registry on every invocation.
  *
- * Together these two flags make `op update` produce exactly the registry
+ * Together these two flags make `omp update` produce exactly the registry
  * lookup the version check just performed. See #1686.
  *
  * Also pins {@link NATIVES_PACKAGE} and the platform-specific
- * `@openpaths/natives-<tag>` leaf to `expectedVersion`. `bun install -g`
+ * `@oh-my-pi/pi-natives-<tag>` leaf to `expectedVersion`. `bun install -g`
  * does not reliably refresh transitive `optionalDependencies` when the
  * top-level package is the only one bumped, so the native addon and its
  * version sentinel can drift out of sync with the freshly installed
- * `@openpaths/coding-agent` and the loader aborts at
+ * `@oh-my-pi/pi-coding-agent` and the loader aborts at
  * `validateLoadedBindings` on the next launch
  * (`The .node file on disk is from a different release than this loader`).
  * Listing the natives explicitly forces bun to replace them in lock-step.
@@ -1258,54 +1303,236 @@ function buildVersionedPackageInstallArgs(
  * ({@link SUPPORTED_NATIVE_TAGS}) so unsupported platforms still fail with
  * the original "no matching version" message instead of `EBADPLATFORM`.
  * See #1824.
+ *
+ * `--minimum-release-age=0` overrides an ambient bunfig `minimumReleaseAge`
+ * for this invocation: self-update installs the exact pinned manifests the
+ * version check just advertised, so a supply-chain cooldown must not reject
+ * them (same check-vs-installer divergence class as #1686). Older bun
+ * releases predate the flag and reject unknown options, so callers pass
+ * `supportsReleaseAgeOverride` from a help-text probe.
  */
 export function buildBunInstallArgs(
 	expectedVersion: string,
 	nativeTag: string = currentNativeTag(),
 	packages: ReleasePackages = CURRENT_PACKAGES,
+	options: { registry?: string; supportsReleaseAgeOverride?: boolean } = {},
 ): string[] {
 	return [
 		"install",
 		"-g",
 		"--no-cache",
-		`--registry=${NPM_REGISTRY}`,
+		...(options.supportsReleaseAgeOverride !== false ? ["--minimum-release-age=0"] : []),
+		`--registry=${options.registry ?? DEFAULT_NPM_REGISTRY}`,
 		...buildVersionedPackageInstallArgs(expectedVersion, nativeTag, packages),
 	];
 }
 
 /**
  * Build the npm argv used to update npm-managed global installs.
+ * Pins `--registry` to the checked registry for the same reason as
+ * {@link buildBunInstallArgs}.
  *
- * `force` is set only for rename migrations: npm refuses to write the `op`
+ * `force` is set only for rename migrations: npm refuses to write the `omp`
  * bin while the old package still owns it (`EEXIST`), and the migration
  * installs the new package BEFORE removing the old one so a failed install
- * never leaves the user without a working `op`.
+ * never leaves the user without a working `omp`.
  */
 export function buildNpmInstallArgs(
 	expectedVersion: string,
 	nativeTag: string = currentNativeTag(),
 	packages: ReleasePackages = CURRENT_PACKAGES,
-	flags: { force?: boolean } = {},
+	flags: { force?: boolean; registry?: string } = {},
 ): string[] {
 	return [
 		"install",
 		"-g",
 		...(flags.force ? ["--force"] : []),
-		`--registry=${NPM_REGISTRY}`,
+		`--registry=${flags.registry ?? DEFAULT_NPM_REGISTRY}`,
 		...buildVersionedPackageInstallArgs(expectedVersion, nativeTag, packages),
 	];
+}
+
+/**
+ * Env overlay for npm self-update installs. Setting the same key,
+ * `npm_config_min_release_age: "0"`, outranks any ambient `min-release-age`
+ * or `before` from npmrc files on every npm that supports release-age gates
+ * (env beats file sources; age 0 flattens to no cutoff). Do NOT use
+ * `npm_config_before` here: npm 11.10.0-11.14.x declared `before` and
+ * `min-release-age` mutually exclusive across sources and abort config
+ * loading with a TypeError when one comes from env and the other from an
+ * npmrc file, turning the targeted scenario into a hard npm failure.
+ * npm predating the feature warns "Unknown env config" for the key, so
+ * callers pass `supportsReleaseAgeOverride` from a probe.
+ */
+export function buildNpmUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+	supportsReleaseAgeOverride = true,
+): Record<string, string | undefined> {
+	if (!supportsReleaseAgeOverride) return base;
+	return { ...base, npm_config_min_release_age: "0" };
 }
 
 export function buildHomebrewUpdateArgs(force: boolean): string[] {
 	return [force ? "reinstall" : "upgrade", HOMEBREW_FORMULA];
 }
 
-export function buildMiseUpgradeArgs(): string[] {
-	return ["upgrade", MISE_TOOL, "--bump"];
+/**
+ * On macOS, running sessions still need their original executable path for TCC.
+ * Suppress Homebrew's automatic cleanup for this install only; user-run cleanup
+ * and forced same-version reinstalls can still remove a running executable.
+ */
+export function buildHomebrewUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return process.platform === "darwin" ? { ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" } : base;
+}
+
+interface HomebrewInventory {
+	linked: string;
+	versions: Set<string>;
+}
+
+async function probeHomebrew(brew: string, ...args: string[]): Promise<ptree.ExecResult> {
+	return ptree.exec([brew, ...args], {
+		timeout: UPDATE_PROBE_TIMEOUT_MS,
+		allowNonZero: true,
+		stderr: "full",
+	});
+}
+
+async function readHomebrewInventory(brew: string): Promise<HomebrewInventory | undefined> {
+	const result = await probeHomebrew(brew, "info", "--json=v2", HOMEBREW_FORMULA);
+	if (!result.ok) return undefined;
+	const data: unknown = JSON.parse(result.stdout);
+	if (!isRecord(data) || !Array.isArray(data.formulae) || data.formulae.length !== 1) return undefined;
+	const formula: unknown = data.formulae[0];
+	if (!isRecord(formula) || formula.full_name !== HOMEBREW_FORMULA || !Array.isArray(formula.installed)) {
+		return undefined;
+	}
+	const versions = new Set<string>();
+	for (const entry of formula.installed as unknown[]) {
+		if (!isRecord(entry) || typeof entry.version !== "string") return undefined;
+		const version = entry.version;
+		if (
+			!version ||
+			version === "." ||
+			version === ".." ||
+			path.basename(version) !== version ||
+			versions.has(version)
+		) {
+			return undefined;
+		}
+		versions.add(version);
+	}
+	const linked = formula.linked_keg;
+	return typeof linked === "string" && versions.has(linked) ? { linked, versions } : undefined;
+}
+
+async function homebrewRackMatches(rack: string, versions: Set<string>): Promise<boolean> {
+	let count = 0;
+	for (const entry of await fs.promises.readdir(rack, { withFileTypes: true })) {
+		if (entry.isSymbolicLink()) return false;
+		if (!entry.isDirectory()) continue;
+		if (!versions.has(entry.name)) return false;
+		count++;
+	}
+	return count === versions.size;
+}
+
+/**
+ * Reclaim earlier Homebrew kegs before a new upgrade. The public cleanup command
+ * works on the entire formula, so every non-linked keg must appear unused.
+ * Homebrew owns eligibility and deletion; uncertainty leaves all kegs intact.
+ * The probes cannot make external brew commands or explicit old-path launches atomic.
+ */
+export async function cleanupUnusedHomebrewKegs(brewPath?: string): Promise<void> {
+	if (process.platform !== "darwin") return;
+	const brew = brewPath ?? $which("brew");
+	if (!brew) return;
+	try {
+		const inventory = await readHomebrewInventory(brew);
+		if (!inventory || inventory.versions.size < 2) return;
+
+		// brew config reports effective non-default env settings after loading
+		// brew.env. It is diagnostic output, not JSON; unknown formats fail closed.
+		const config = await probeHomebrew(brew, "config");
+		if (
+			!config.ok ||
+			!/^HOMEBREW_VERSION: \S+/m.test(config.stdout) ||
+			!/^HOMEBREW_PREFIX: \S+/m.test(config.stdout) ||
+			/^HOMEBREW_NO_INSTALL_CLEANUP:/m.test(config.stdout)
+		) {
+			return;
+		}
+		// Explicit formula exclusions are enforced by brew cleanup itself.
+		const cellar = await probeHomebrew(brew, "--cellar", HOMEBREW_FORMULA);
+		if (!cellar.ok) return;
+		const rack = cellar.stdout.trim();
+		if (!path.isAbsolute(rack) || !(await homebrewRackMatches(rack, inventory.versions))) return;
+		for (const version of inventory.versions) {
+			const image = path.join(rack, version, "bin", APP_NAME);
+			if (!(await Bun.file(image).exists())) return;
+			if (version !== inventory.linked && !(await executableAppearsUnused(image))) return;
+		}
+
+		// A manager operation may have changed the linked keg during the probes.
+		const latest = await readHomebrewInventory(brew);
+		if (!latest || latest.linked !== inventory.linked || latest.versions.size !== inventory.versions.size) return;
+		for (const version of latest.versions) {
+			if (!inventory.versions.has(version)) return;
+		}
+		if (!(await homebrewRackMatches(rack, latest.versions))) return;
+		console.log(chalk.dim("Cleaning unused Homebrew versions..."));
+		const exitCode = await runInstaller([brew, "cleanup", HOMEBREW_FORMULA]);
+		if (exitCode !== 0) logger.debug("Homebrew cleanup did not complete", { exitCode });
+	} catch {
+		// Cleanup is best-effort housekeeping, not an upgrade prerequisite.
+		logger.debug("Homebrew cleanup skipped after a failed probe or command");
+	}
+}
+
+/**
+ * Build the attended mise update command.
+ *
+ * `--before 0s` overrides global and per-tool release-age settings for this
+ * invocation. Unlike `MISE_MINIMUM_RELEASE_AGE`, the command option has the
+ * precedence required when the tool entry itself sets `minimum_release_age`.
+ * `--before` is accepted by mise releases with release-age filtering and is
+ * the hidden compatibility name for `--minimum-release-age` in current mise.
+ * Older mise releases predate the option and reject unknown flags, so callers
+ * omit it when the installed command help does not advertise either name.
+ */
+export function buildMiseUpgradeArgs(supportsReleaseAgeOverride = true): string[] {
+	return ["upgrade", MISE_TOOL, "--bump", ...(supportsReleaseAgeOverride ? ["--before", "0s"] : [])];
+}
+
+export function buildMiseUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return { ...base, MISE_MINIMUM_RELEASE_AGE: "0s" };
 }
 
 export function buildMiseForceInstallArgs(expectedVersion: string): string[] {
 	return ["install", "--force", `${MISE_TOOL}@${expectedVersion}`];
+}
+
+/**
+ * Run a package-manager install on this process's stdio and return its exit
+ * code. Bun Shell pipes child output, so installers see no TTY and print every
+ * progress-bar frame as a new line instead of redrawing it in place.
+ *
+ * Matches Bun Shell otherwise: the binary resolves from PATH only (Bun.spawn
+ * searches the cwd first on Windows), and the child gets the live
+ * `process.env` (Bun.spawn without `env` gets the startup environment).
+ */
+async function runInstaller(
+	[name, ...args]: string[],
+	env: Record<string, string | undefined> = process.env,
+): Promise<number> {
+	const bin = $which(name);
+	if (!bin) throw new Error(`${name} not found in PATH`);
+	const child = Bun.spawn({ cmd: [bin, ...args], env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+	return await child.exited;
 }
 
 /**
@@ -1330,11 +1557,11 @@ export function buildRenameCleanupPackages(
 
 /** Injectable shell steps for {@link migrateRenamedInstall}; commands return process exit codes. */
 export interface RenameMigrationSteps {
-	/** Globally install the new package names. MUST be idempotent: re-running re-links the `op` bin. */
+	/** Globally install the new package names. MUST be idempotent: re-running re-links the `omp` bin. */
 	install(): Promise<number>;
 	/** Remove the old-name globals. */
 	removeOld(): Promise<number>;
-	/** Check the PATH-resolved `op` against the expected version. */
+	/** Check the PATH-resolved `omp` against the expected version. */
 	verify(): Promise<InstalledVersionVerification>;
 }
 
@@ -1344,11 +1571,20 @@ function packageManagerMigrationSteps(manager: "bun" | "npm", release: ReleaseIn
 	return {
 		async install() {
 			if (manager === "bun") {
-				const args = buildBunInstallArgs(release.version, nativeTag, release.packages);
-				return (await $`bun ${args}`.nothrow()).exitCode;
+				const args = buildBunInstallArgs(release.version, nativeTag, release.packages, {
+					registry: release.registry,
+					supportsReleaseAgeOverride: await bunSupportsReleaseAgeOverride(),
+				});
+				return await runInstaller(["bun", ...args]);
 			}
-			const args = buildNpmInstallArgs(release.version, nativeTag, release.packages, { force: true });
-			return (await $`npm ${args}`.nothrow()).exitCode;
+			const args = buildNpmInstallArgs(release.version, nativeTag, release.packages, {
+				force: true,
+				registry: release.registry,
+			});
+			return await runInstaller(
+				["npm", ...args],
+				buildNpmUpdateEnv(process.env, await npmSupportsReleaseAgeOverride()),
+			);
 		},
 		async removeOld() {
 			// One invocation per package: a single batched remove fails wholesale
@@ -1369,14 +1605,14 @@ function packageManagerMigrationSteps(manager: "bun" | "npm", release: ReleaseIn
 }
 
 /**
- * Migrate a package-manager install across an `op.rename` hop without a
- * window where no working `op` exists:
+ * Migrate a package-manager install across an `omp.rename` hop without a
+ * window where no working `omp` exists:
  *
  * 1. Install the new package FIRST. Nothing has been removed yet, so a
  *    failure here leaves the old install fully functional.
  * 2. Remove the old-name globals. Failure is non-fatal: a stale package
  *    wastes disk, but the bin already points at the new install.
- * 3. Verify the PATH-resolved `op`. If the removal deleted the shared bin
+ * 3. Verify the PATH-resolved `omp`. If the removal deleted the shared bin
  *    link (manager-dependent), re-run the idempotent install to restore it
  *    and verify again; only a repeated failure aborts, with a recovery hint.
  */
@@ -1404,26 +1640,51 @@ export async function migrateRenamedInstall(release: ReleaseInfo, steps: RenameM
 	}
 	if (!verification.ok) {
 		throw new Error(
-			`${formatVerificationFailure(verification, release.version)}; reinstall with: curl -fsSL https://openpaths.io/install | sh`,
+			`${formatVerificationFailure(verification, release.version)}; reinstall with: ${installerHint()}`,
 		);
 	}
-	printVerifiedVersion(release.version);
+	await finishVerifiedUpdate(verification, release.version);
+}
+
+/** Older bun releases predate `--minimum-release-age` and reject unknown flags, so probe the installed help output before passing it. */
+async function bunSupportsReleaseAgeOverride(): Promise<boolean> {
+	const help = await $`bun install --help`.quiet().nothrow();
+	return help.exitCode === 0 && /--minimum-release-age\b/.test(help.text());
+}
+
+/**
+ * npm predating `min-release-age` (11.10.0, npm/cli#8965) warns "Unknown env
+ * config" for the overlay key and gains nothing from it. Probed from a neutral
+ * directory: inside an npm workspaces checkout the config query exits with
+ * ENOWORKSPACES before it ever reads the key.
+ */
+async function npmSupportsReleaseAgeOverride(): Promise<boolean> {
+	const probe = await $`npm config get min-release-age`.cwd(os.tmpdir()).quiet().nothrow();
+	return probe.exitCode === 0 && probe.text().trim() !== "undefined";
 }
 
 /**
  * Update via package manager.
+ *
+ * Returns the PATH-resolved launcher check so the caller can repair a launcher
+ * the manager left unusable, or `undefined` when a rename migration already
+ * verified and reported its own result.
  */
-async function updateViaBun(release: ReleaseInfo): Promise<void> {
+async function updateViaBun(release: ReleaseInfo): Promise<InstalledVersionVerification | undefined> {
 	console.log(chalk.dim("Updating via bun..."));
+	let verification: InstalledVersionVerification | undefined;
 	if (release.packages.pkg !== PACKAGE) {
 		await migrateRenamedInstall(release, packageManagerMigrationSteps("bun", release));
 	} else {
-		const args = buildBunInstallArgs(release.version, currentNativeTag(), release.packages);
-		const result = await $`bun ${args}`.nothrow();
-		if (result.exitCode !== 0) {
-			throw new Error(`bun install failed with exit code ${result.exitCode}`);
+		const args = buildBunInstallArgs(release.version, currentNativeTag(), release.packages, {
+			registry: release.registry,
+			supportsReleaseAgeOverride: await bunSupportsReleaseAgeOverride(),
+		});
+		const exitCode = await runInstaller(["bun", ...args]);
+		if (exitCode !== 0) {
+			throw new Error(`bun install failed with exit code ${exitCode}`);
 		}
-		await printVerification(release.version);
+		verification = await verifyInstalledVersion(release.version);
 	}
 	try {
 		const pruneResult = await pruneBunCacheAfterGlobalInstall();
@@ -1433,57 +1694,173 @@ async function updateViaBun(release: ReleaseInfo): Promise<void> {
 	} catch (err) {
 		console.log(chalk.yellow(`Warning: could not prune stale Bun cache entries: ${err}`));
 	}
+	return verification;
 }
 
-async function updateViaNpm(release: ReleaseInfo): Promise<void> {
+async function updateViaNpm(release: ReleaseInfo): Promise<InstalledVersionVerification | undefined> {
 	console.log(chalk.dim("Updating via npm..."));
 	if (release.packages.pkg !== PACKAGE) {
 		await migrateRenamedInstall(release, packageManagerMigrationSteps("npm", release));
-		return;
+		return undefined;
 	}
-	const args = buildNpmInstallArgs(release.version, currentNativeTag(), release.packages);
-	const result = await $`npm ${args}`.nothrow();
-	if (result.exitCode !== 0) {
-		throw new Error(`npm install failed with exit code ${result.exitCode}`);
+	const args = buildNpmInstallArgs(release.version, currentNativeTag(), release.packages, {
+		registry: release.registry,
+	});
+	const exitCode = await runInstaller(
+		["npm", ...args],
+		buildNpmUpdateEnv(process.env, await npmSupportsReleaseAgeOverride()),
+	);
+	if (exitCode !== 0) {
+		throw new Error(`npm install failed with exit code ${exitCode}`);
 	}
 
-	await printVerification(release.version);
+	return await verifyInstalledVersion(release.version);
+}
+/** Injectable steps for {@link updateViaManager}; mirrors {@link RenameMigrationSteps}. */
+export interface ManagerUpdateSteps {
+	/** Manager name used in progress and recovery messages. */
+	manager: string;
+	/**
+	 * Run the manager's global install. Resolves to the PATH-resolved launcher
+	 * check, or `undefined` when a rename migration already verified and
+	 * reported its own result.
+	 */
+	install(): Promise<InstalledVersionVerification | undefined>;
+	/** Re-check the PATH-resolved launcher after the install threw. */
+	verify(): Promise<InstalledVersionVerification>;
+	/** Take `launcherPath` over with the standalone release binary. */
+	repair(launcherPath: string): Promise<void>;
+}
+
+/**
+ * Production {@link ManagerUpdateSteps}: a bun/npm global install plus an
+ * in-place takeover with the build service's build of the same version.
+ */
+function packageManagerUpdateSteps(
+	manager: "bun" | "npm",
+	release: ReleaseInfo,
+	onProgress?: UpdateProgressListener,
+): ManagerUpdateSteps {
+	return {
+		manager,
+		install: () => (manager === "bun" ? updateViaBun(release) : updateViaNpm(release)),
+		verify: () => verifyInstalledVersion(release.version),
+		repair: async launcherPath => {
+			// The launcher is a manager's script or shim, never a build a patch
+			// could start from, so the check names no installed version.
+			const build = await fetchBuild({ version: release.version });
+			// npm's script shims outrank `.exe` in PowerShell and Git Bash, so
+			// they must be retired rather than merely shadowed.
+			if (isWindowsScriptLauncherPath(launcherPath)) {
+				await updateViaShimTakeover(launcherPath, build, { onProgress });
+			} else {
+				await updateViaBinaryAt(launcherPath, build, { onProgress });
+			}
+		},
+	};
+}
+
+/**
+ * Run a package-manager self-update, repairing the launcher when the manager
+ * succeeds without updating it or leaves no working launcher behind.
+ *
+ * A global reinstall has to replace files the running process still holds open.
+ * On Windows that is unavoidable — the launcher image, the loaded native addon,
+ * and the package tree being executed are all locked. Bun writes the new
+ * `.bunx` metadata before ignoring EBUSY from the launcher replacement, while
+ * npm can retire its shims before an install fails.
+ *
+ * A successful install whose PATH launcher still reports an older version
+ * means the manager no longer controls that launcher, so it is taken over with
+ * the standalone binary. A newer launcher may have been installed by a
+ * concurrent update and is left untouched. If the install itself failed, a
+ * launcher that still reports a version is preserved and the manager error is
+ * surfaced; only a missing or unusable launcher is repaired.
+ */
+export async function updateViaManager(
+	release: ReleaseInfo,
+	launcherPath: string | undefined,
+	steps: ManagerUpdateSteps,
+): Promise<void> {
+	let installError: unknown;
+	let verification: InstalledVersionVerification | undefined;
+	try {
+		verification = await steps.install();
+		// A rename migration verifies and reports on its own.
+		if (!verification) return;
+	} catch (err) {
+		installError = err;
+	}
+	const result = verification ?? (await steps.verify());
+	const launcherIsBroken = result.path === undefined || result.actual === undefined;
+	const launcherIsOlder =
+		installError === undefined && result.actual !== undefined && compareVersions(result.actual, release.version) < 0;
+	const launcherNeedsRepair = !result.ok && (launcherIsBroken || launcherIsOlder);
+	if (!launcherNeedsRepair) {
+		if (installError) throw installError;
+		await finishVerifiedUpdate(result, release.version);
+		return;
+	}
+	if (!launcherPath) {
+		throw installError ?? new Error(formatVerificationFailure(result, release.version));
+	}
+	console.log(
+		chalk.yellow(
+			`\n${steps.manager} did not install a working ${APP_NAME} ${release.version} launcher (${formatVerificationFailure(result, release.version)}); installing the standalone binary at ${launcherPath}.`,
+		),
+	);
+	try {
+		await steps.repair(launcherPath);
+	} catch (err) {
+		throw new Error(`${steps.manager} update did not produce a working launcher and binary repair failed: ${err}`, {
+			cause: installError ?? err,
+		});
+	}
+	console.log(
+		chalk.yellow(
+			`This install is no longer managed by ${steps.manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`,
+		),
+	);
 }
 
 async function updateViaHomebrew(expectedVersion: string, force: boolean): Promise<void> {
 	console.log(chalk.dim("Updating Homebrew formulae..."));
-	const update = await $`brew update`.nothrow();
-	if (update.exitCode !== 0) {
-		throw new Error(`brew update failed with exit code ${update.exitCode}`);
+	const updateExitCode = await runInstaller(["brew", "update"]);
+	if (updateExitCode !== 0) {
+		throw new Error(`brew update failed with exit code ${updateExitCode}`);
 	}
+	if (!force) await cleanupUnusedHomebrewKegs();
 
 	console.log(chalk.dim("Updating via Homebrew..."));
 	const args = buildHomebrewUpdateArgs(force);
-	const result = await $`brew ${args}`.nothrow();
-	if (result.exitCode !== 0) {
-		throw new Error(`brew ${args[0]} failed with exit code ${result.exitCode}`);
+	const exitCode = await runInstaller(["brew", ...args], buildHomebrewUpdateEnv());
+	if (exitCode !== 0) {
+		throw new Error(`brew ${args[0]} failed with exit code ${exitCode}`);
 	}
 
-	await printVerification(expectedVersion);
+	await finishVerifiedUpdate(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
 async function updateViaMise(expectedVersion: string, force: boolean): Promise<void> {
 	console.log(chalk.dim("Updating via mise..."));
-	const args = buildMiseUpgradeArgs();
-	const result = await $`mise ${args}`.nothrow();
-	if (result.exitCode !== 0) {
-		throw new Error(`mise upgrade failed with exit code ${result.exitCode}`);
+	const env = buildMiseUpdateEnv();
+	const help = await $`mise upgrade --help`.env(env).quiet().nothrow();
+	const supportsReleaseAgeOverride = help.exitCode === 0 && /(?:--minimum-release-age|--before)\b/.test(help.text());
+	const args = buildMiseUpgradeArgs(supportsReleaseAgeOverride);
+	const exitCode = await runInstaller(["mise", ...args], env);
+	if (exitCode !== 0) {
+		throw new Error(`mise upgrade failed with exit code ${exitCode}`);
 	}
 
 	if (force) {
 		const forceArgs = buildMiseForceInstallArgs(expectedVersion);
-		const forceResult = await $`mise ${forceArgs}`.nothrow();
-		if (forceResult.exitCode !== 0) {
-			throw new Error(`mise install --force failed with exit code ${forceResult.exitCode}`);
+		const forceExitCode = await runInstaller(["mise", ...forceArgs], env);
+		if (forceExitCode !== 0) {
+			throw new Error(`mise install --force failed with exit code ${forceExitCode}`);
 		}
 	}
 
-	await printVerification(expectedVersion);
+	await finishVerifiedUpdate(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
 // Monotonic within this process so two updates started in the same millisecond
@@ -1492,20 +1869,132 @@ async function updateViaMise(expectedVersion: string, force: boolean): Promise<v
 let updateAttemptSeq = 0;
 
 /**
- * Download a release binary to a target path, replacing an existing file.
+ * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`,
+ * refusing a patch whose result is not `expectedSize` bytes before writing any;
+ * `applyBinaryPatch` from omp-natives in production.
+ */
+export type BinaryPatchApplier = (
+	oldPath: string,
+	patchPath: string,
+	outPath: string,
+	expectedSize: number,
+) => Promise<number>;
+
+/** Network and patching seams for installing a {@link BuildAnswer}, plus its progress listener. */
+export interface BuildDownloadOptions {
+	fetchImpl?: Fetch;
+	applyPatch?: BinaryPatchApplier;
+	onProgress?: UpdateProgressListener;
+}
+
+/** Size and lowercase hex SHA-256 of a file, streamed. */
+async function fileDigest(filePath: string): Promise<{ size: number; sha256: string }> {
+	const hash = new Bun.SHA256();
+	let size = 0;
+	for await (const chunk of fs.createReadStream(filePath)) {
+		const bytes = chunk as Buffer;
+		hash.update(bytes);
+		size += bytes.byteLength;
+	}
+	return { size, sha256: hash.digest("hex") };
+}
+
+/**
+ * Build `tempPath` from the answer's patch applied to `basePath`. Returns
+ * false, with `tempPath` absent, when the patch cannot be used: `basePath` is
+ * not the patch's base (by SHA-256), or the patch download, its application,
+ * or the result's size/SHA-256 check fails. Only real failures print a line;
+ * a different base is the expected case for an install the patch was not made
+ * for. The patch download at `patchPath` never outlives the call.
+ */
+async function installFromPatch(
+	build: BuildAnswer,
+	patch: BuildPatch,
+	paths: { basePath: string; patchPath: string; tempPath: string },
+	options: BuildDownloadOptions,
+): Promise<boolean> {
+	try {
+		if ((await fileDigest(paths.basePath)).sha256 !== patch.fromSha256) return false;
+	} catch {
+		return false;
+	}
+	const from = patch.fromVersion ? ` from ${patch.fromVersion}` : "";
+	console.log(chalk.dim(`Downloading patch${from} (${formatBytes(patch.size)})…`));
+	try {
+		await downloadBuildFile({
+			url: patch.url,
+			targetPath: paths.patchPath,
+			size: patch.size,
+			sha256: patch.sha256,
+			fetchImpl: options.fetchImpl,
+			onProgress: received =>
+				options.onProgress?.({ phase: "downloading", version: build.version, received, total: patch.size }),
+		});
+		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath, build.file.size);
+		const result = await fileDigest(paths.tempPath);
+		if (result.size !== build.file.size || result.sha256 !== build.file.sha256) {
+			throw new Error(
+				`patched file is ${result.size} bytes sha256:${result.sha256}, expected ${build.file.size} bytes sha256:${build.file.sha256}`,
+			);
+		}
+		await fs.promises.chmod(paths.tempPath, 0o755);
+		console.log(chalk.dim(`Patched and verified sha256:${build.file.sha256}`));
+		return true;
+	} catch (err) {
+		await unlinkIfExists(paths.tempPath).catch(() => {});
+		console.log(
+			chalk.dim(`Patch unusable (${err instanceof Error ? err.message : err}); downloading the whole file instead.`),
+		);
+		return false;
+	} finally {
+		await unlinkIfExists(paths.patchPath).catch(() => {});
+	}
+}
+
+/**
+ * Write the answered build to `tempPath`, verified against the answer's size
+ * and SHA-256: from its patch when `basePath` is the patch's base, else (or on
+ * any problem with the patch) from the whole file.
+ *
+ * An answer may instead say a patch is being made (`patch_pending`). This
+ * interactive command never waits for it: the whole file installs now, and the
+ * check that got that answer has already queued the patch for later updaters.
+ */
+async function downloadBuild(
+	build: BuildAnswer,
+	paths: { basePath: string; patchPath: string; tempPath: string },
+	options: BuildDownloadOptions,
+): Promise<void> {
+	if (build.patch && (await installFromPatch(build, build.patch, paths, options))) return;
+	console.log(chalk.dim(`Downloading ${build.file.name} (${formatBytes(build.file.size)})…`));
+	await downloadBuildFile({
+		url: build.download,
+		targetPath: paths.tempPath,
+		size: build.file.size,
+		sha256: build.file.sha256,
+		fetchImpl: options.fetchImpl,
+		onProgress: received =>
+			options.onProgress?.({ phase: "downloading", version: build.version, received, total: build.file.size }),
+	});
+	await fs.promises.chmod(paths.tempPath, 0o755);
+	console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
+}
+
+/**
+ * Install the answered build at `targetPath`, replacing an existing file. The
+ * existing file is the patch base when it is the build the patch starts from.
  */
 export async function updateViaBinaryAt(
 	targetPath: string,
-	expectedVersion: string,
-	options: {
-		binaryName?: string;
-		fetchImpl?: Fetch;
-		githubToken?: string;
+	build: BuildAnswer,
+	options: BuildDownloadOptions & {
+		/** Refuse replacement unless the existing path is a non-script OMP executable. */
+		validateExistingTarget?: boolean;
 		verifyInstalledVersion?: typeof verifyInstalledVersion;
 	} = {},
 ): Promise<void> {
-	const binaryName = options.binaryName ?? getBinaryName();
-	// Unique per attempt so two overlapping `op update` runs never share a temp
+	if (options.validateExistingTarget) await validateExistingUpdateTarget(targetPath);
+	// Unique per attempt so two overlapping `omp update` runs never share a temp
 	// or backup path. A fixed temp name (`<binary>.new`) let the second run's
 	// pre-download unlink delete the first run's still-downloading temp file; the
 	// first kept writing to its open fd (size + digest still passed), then chmod
@@ -1517,41 +2006,44 @@ export async function updateViaBinaryAt(
 	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
 	const tempPath = `${targetPath}.${attempt}.new`;
 	const backupPath = `${targetPath}.${attempt}.bak`;
-	const asset = await getReleaseBinaryAsset(expectedVersion, binaryName, options.fetchImpl, options.githubToken);
-	console.log(chalk.dim(`Downloading ${binaryName}…`));
-	await downloadVerifiedBinary({
-		url: asset.url,
-		targetPath: tempPath,
-		expectedSize: asset.size,
-		expectedDigest: asset.digest,
-		fetchImpl: options.fetchImpl,
-	});
-	console.log(chalk.dim(`Verified ${asset.digest}`));
+	await downloadBuild(build, { basePath: targetPath, patchPath: `${targetPath}.${attempt}.patch`, tempPath }, options);
+	options.onProgress?.({ phase: "installing", version: build.version });
 
 	// Serialize the target swap and stale-artifact sweep per target so two
-	// overlapping `op update` runs never replace the same binary concurrently
+	// overlapping `omp update` runs never replace the same binary concurrently
 	// or reclaim each other's live backup/temp files. The download above writes
 	// to a unique temp path and is safe to overlap; only the swap is shared.
-	await withFileLock(targetPath, async () => {
+	const verification = await withFileLock(targetPath, async () => {
 		console.log(chalk.dim("Installing update..."));
-		await replaceBinaryForUpdate({
+		const result = await replaceBinaryForUpdate({
 			targetPath,
 			tempPath,
 			backupPath,
-			expectedVersion,
-			verifyInstalledVersion: options.verifyInstalledVersion ?? verifyInstalledVersion,
+			expectedVersion: build.version,
+			verifyInstalledVersion: options.verifyInstalledVersion ?? (version => verifyBinaryAtPath(targetPath, version)),
 		});
+		// The launcher is no longer bun-managed: drop bun's metadata sidecar so
+		// the next update classifies this install as a standalone binary instead
+		// of reinstalling a package that can no longer own the launcher (bun
+		// tolerates failing to overwrite the running `.exe`, so that reinstall
+		// would leave the install pinned to the old version). Done after the
+		// verified swap, so a rollback still restores a working bun shim, and
+		// best effort: a leftover sidecar only costs one misrouted classification.
+		try {
+			await unlinkIfExists(bunShimMarkerPath(targetPath));
+		} catch {}
 		// Reclaim backups from earlier updates whose owning process has since exited.
 		await sweepStaleUpdateArtifacts(targetPath);
+		return result;
 	});
-	printVerifiedVersion(expectedVersion);
+	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, build.version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 }
 
 /**
  * In-place forwarder bodies, by shim extension, for launchers that cannot be
  * renamed aside during a script-shim takeover; each execs the sibling
- * `op.exe`. Rewriting matters for the shims that outrank `.exe` at command
+ * `omp.exe`. Rewriting matters for the shims that outrank `.exe` at command
  * resolution: PowerShell prefers `.ps1` and Git Bash resolves the
  * extensionless sh shim first, so leaving the old body behind would keep
  * launching the replaced install.
@@ -1567,8 +2059,8 @@ const SHIM_FORWARDERS: Record<string, string> = {
  * Take over a Windows script-launcher install for a binary-only release.
  *
  * npm-managed Windows installs are launched through script shims
- * (`op`/`op.cmd`/`op.ps1`) that cannot be overwritten with a native
- * executable. The release binary is installed as `op.exe` beside them and
+ * (`omp`/`omp.cmd`/`omp.ps1`) that cannot be overwritten with a native
+ * executable. The release binary is installed as `omp.exe` beside them and
  * the shims are then renamed aside: cmd.exe would already prefer `.exe` via
  * PATHEXT, but PowerShell resolves `.ps1` first, so the takeover only sticks
  * once the shims are out of the way. A working launcher exists at every
@@ -1579,35 +2071,21 @@ const SHIM_FORWARDERS: Record<string, string> = {
  */
 export async function updateViaShimTakeover(
 	shimPath: string,
-	expectedVersion: string,
-	options: {
-		binaryName?: string;
-		fetchImpl?: Fetch;
-		githubToken?: string;
-		verifyBinary?: typeof verifyBinaryAtPath;
-	} = {},
+	build: BuildAnswer,
+	options: BuildDownloadOptions & { verifyBinary?: typeof verifyBinaryAtPath } = {},
 ): Promise<void> {
-	const binaryName = options.binaryName ?? getBinaryName();
 	const launcherDir = path.dirname(shimPath);
 	const exePath = path.join(launcherDir, `${APP_NAME}.exe`);
 	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
 	const tempPath = `${exePath}.${attempt}.new`;
-	const asset = await getReleaseBinaryAsset(expectedVersion, binaryName, options.fetchImpl, options.githubToken);
-	console.log(chalk.dim(`Downloading ${binaryName}…`));
-	await downloadVerifiedBinary({
-		url: asset.url,
-		targetPath: tempPath,
-		expectedSize: asset.size,
-		expectedDigest: asset.digest,
-		fetchImpl: options.fetchImpl,
-	});
-	console.log(chalk.dim(`Verified ${asset.digest}`));
+	await downloadBuild(build, { basePath: exePath, patchPath: `${exePath}.${attempt}.patch`, tempPath }, options);
+	options.onProgress?.({ phase: "installing", version: build.version });
 	const forwarded: Array<{ launcher: string; original: string }> = [];
 	const stuck: string[] = [];
 	// Serialize the launcher swap and artifact sweep so two overlapping updates
 	// never retire the same shims or reclaim a live run's backup before its
 	// verification can roll it back.
-	await withFileLock(exePath, async () => {
+	const verification = await withFileLock(exePath, async () => {
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
 		await fs.promises.rename(tempPath, exePath);
 		// Retire the shims so PATH resolution lands on the new exe. Renamed, not
@@ -1640,7 +2118,7 @@ export async function updateViaShimTakeover(
 		// the update target was resolved, and the shim was just renamed away, so
 		// a PATH re-resolution here would test a file that no longer exists.
 		const verify = options.verifyBinary ?? verifyBinaryAtPath;
-		const verification = await verify(exePath, expectedVersion);
+		const verification = await verify(exePath, build.version);
 		if (!verification.ok) {
 			for (const { launcher, backup } of retired) {
 				try {
@@ -1654,7 +2132,7 @@ export async function updateViaShimTakeover(
 			}
 			await unlinkIfExists(exePath);
 			throw new Error(
-				`${formatVerificationFailure(verification, expectedVersion)}; restored previous ${APP_NAME} launcher`,
+				`${formatVerificationFailure(verification, build.version)}; restored previous ${APP_NAME} launcher`,
 			);
 		}
 		for (const { backup } of retired) {
@@ -1664,6 +2142,7 @@ export async function updateViaShimTakeover(
 		for (const ext of [".exe", "", ".cmd", ".ps1", ".bat"]) {
 			await sweepStaleUpdateArtifacts(path.join(launcherDir, `${APP_NAME}${ext}`));
 		}
+		return verification;
 	});
 	for (const { launcher } of forwarded) {
 		console.log(chalk.dim(`Converted ${launcher} to a forwarder (it could not be removed).`));
@@ -1675,7 +2154,7 @@ export async function updateViaShimTakeover(
 			),
 		);
 	}
-	printVerifiedVersion(expectedVersion);
+	await finishVerifiedUpdate({ ...verification, path: exePath }, build.version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 }
 
@@ -1688,115 +2167,304 @@ export async function updateViaShimTakeover(
  */
 function installerHint(): string {
 	return process.platform === "win32"
-		? "& ([scriptblock]::Create((irm https://openpaths.io/install.ps1))) -Binary"
-		: "curl -fsSL https://openpaths.io/install | sh -s -- --binary";
+		? "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary"
+		: "curl -fsSL https://omp.sh/install | sh -s -- --binary";
+}
+
+/** Persisted channel, or undefined when settings are unavailable (SDK/test embedding without `Settings.init()`). */
+function readPersistedChannel(): UpdateChannel | undefined {
+	try {
+		return cfgUpdateChannel.get(settings);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Persist an explicit channel switch; tolerated as a no-op when settings are unavailable. */
+function persistChannel(channel: UpdateChannel): void {
+	try {
+		cfgUpdateChannel.set(settings, channel);
+	} catch {
+		// Outside a CLI host the explicit flag still applied for this run.
+	}
+}
+
+type BinaryUpdateTarget = Extract<UpdateTarget, { method: "binary" }>;
+type ManagedUpdateTarget = Exclude<UpdateTarget, { method: "binary" }>;
+
+/** What `omp update` was asked to do, after resolving the channel. */
+interface UpdateRequest {
+	force: boolean;
+	check: boolean;
+	channel: UpdateChannel;
+	/** An explicit channel differing from the persisted one. */
+	isChannelSwitch: boolean;
+	/** Persist `channel` once the update succeeds (`--canary`/`--stable` given). */
+	persistChannel: boolean;
+	onProgress?: UpdateProgressListener;
+}
+
+/** Options for {@link runUpdateCommand}: the `omp update` flags, plus a progress listener for background runs. */
+export interface UpdateOptions {
+	force: boolean;
+	check: boolean;
+	/** Switch to and persist this channel; unset keeps `update.channel`. */
+	channel?: UpdateChannel;
+	onProgress?: UpdateProgressListener;
+}
+
+/** How {@link runUpdateCommand} ended without an error. */
+export type UpdateOutcome =
+	/** Nothing newer to install. */
+	| { kind: "current" }
+	/** `--check` found `version`; nothing was installed. */
+	| { kind: "available"; version: string }
+	/** This install cannot update itself (a managing app, Nix, a channel its installer lacks). */
+	| { kind: "unsupported"; reason: string }
+	/** The installer ran for `version`; whether the launcher now reports it was printed, not checked. */
+	| { kind: "installed"; version: string };
+
+/** `<what>: <reason>`, keeping `err` as the cause. */
+function updateError(what: string, err: unknown): Error {
+	return new Error(`${what}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+}
+
+/**
+ * Lock held while an update installs, so `omp update` and the background
+ * auto-update never run two installers (two `bun install -g`, or a package
+ * manager racing a binary swap) against the same install.
+ */
+function acquireInstallLock(): FileLockHandle {
+	const dir = getUpdateStateDir();
+	fs.mkdirSync(dir, { recursive: true });
+	const lock = tryAcquireFileLock(path.join(dir, "install"));
+	if (!lock) throw new Error(`Another ${APP_NAME} update is already running; try again once it finishes.`);
+	return lock;
+}
+
+/**
+ * Print how the offered `version` relates to the running build. Returns false
+ * when there is nothing to install: not newer, and neither `--force` nor a
+ * channel switch asks for it. `--force` reinstalls the running version but never
+ * moves to an older one: an update server offering one is either stale or
+ * replaying an old (validly signed) release; only a channel switch downgrades.
+ */
+function announceOffer(version: string, request: UpdateRequest): boolean {
+	const comparison = compareVersions(version, VERSION);
+	if (comparison < 0 && request.force && !request.isChannelSwitch) {
+		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${VERSION} is newer`));
+		return false;
+	}
+	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
+		const icon = currentTheme().symbols.symbol("status.success");
+		console.log(chalk.green(`${icon} Already up to date`));
+		return false;
+	}
+	if (request.isChannelSwitch) {
+		console.log(
+			chalk.yellow(
+				`Switching to ${request.channel} ${version}${comparison < 0 ? ` (downgrade from ${VERSION})` : ""}`,
+			),
+		);
+	} else if (comparison > 0) {
+		console.log(chalk.cyan(`New version available: ${version}`));
+	} else {
+		console.log(chalk.yellow(`Forcing reinstall of ${version}`));
+	}
+	return true;
+}
+
+/**
+ * Update a standalone binary install from the build service: the newest build
+ * on the channel, asked with the installed version so the answer can carry a
+ * patch from it. npm is never consulted.
+ */
+async function runBinaryUpdate(
+	target: BinaryUpdateTarget | undefined,
+	targetError: unknown,
+	request: UpdateRequest,
+): Promise<UpdateOutcome> {
+	let build: BuildAnswer;
+	try {
+		const fromVersion = target ? await installedBuildVersion(target.path) : VERSION;
+		build = await fetchBuild({ channel: request.channel }, { fromVersion });
+	} catch (err) {
+		throw updateError("Failed to check for updates", err);
+	}
+	if (!announceOffer(build.version, request)) return { kind: "current" };
+	if (request.check) return { kind: "available", version: build.version };
+
+	try {
+		if (!target) throw targetError;
+		await updateViaBinaryAt(target.path, build, {
+			validateExistingTarget: target.validateExistingTarget,
+			onProgress: request.onProgress,
+		});
+		if (request.persistChannel) persistChannel(request.channel);
+	} catch (err) {
+		throw updateError("Update failed", err);
+	}
+	return { kind: "installed", version: build.version };
+}
+
+/**
+ * Replace a bun/npm install with the standalone binary because npm says the
+ * release is binary-only ({@link shouldForceBinaryUpdate}).
+ *
+ * The launcher is resolved again without package-manager routing: a manager
+ * symlink is taken over in place, a Windows script launcher gets `omp.exe`
+ * beside it. The binary is the build service's newest on the channel. A build
+ * older than npm's release that would not move the install forward means the
+ * release is still uploading, so the update stops instead of reinstalling or
+ * downgrading.
+ */
+async function updateToStandaloneBinary(
+	manager: "bun" | "npm",
+	release: ReleaseInfo,
+	channel: UpdateChannel,
+	onProgress?: UpdateProgressListener,
+): Promise<string> {
+	const target = await resolveUpdateTarget({ allowPackageManagers: false });
+	const fromVersion = target.method === "binary" ? await installedBuildVersion(target.path) : VERSION;
+	const build = await fetchBuild({ channel }, { fromVersion });
+	if (compareVersions(build.version, release.version) < 0 && compareVersions(build.version, VERSION) <= 0) {
+		throw new Error(
+			`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${build.version}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
+		);
+	}
+	if (build.version !== release.version) {
+		console.log(chalk.dim(`Installing the newest published ${channel} build, ${build.version}.`));
+	}
+	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`;
+	if (target.method === "binary") {
+		if (target.replacesSymlink) {
+			console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));
+		}
+		await updateViaBinaryAt(target.path, build, {
+			validateExistingTarget: target.validateExistingTarget,
+			onProgress,
+		});
+		if (target.replacesSymlink) console.log(chalk.yellow(unmanaged));
+		return build.version;
+	}
+	// Without package-manager routing only a Windows script launcher resolves
+	// to a manager (the bun/npm bin-dir probes are skipped), so its path is known.
+	if (target.method !== "npm" || !target.path) throw new Error(`Could not resolve ${APP_NAME} launcher path in PATH`);
+	console.log(chalk.dim("This release ships as a standalone binary; replacing the script launcher."));
+	await updateViaShimTakeover(target.path, build, { onProgress });
+	console.log(chalk.yellow(unmanaged));
+	return build.version;
+}
+
+/**
+ * Update a package-manager install (bun, npm, Homebrew, mise, Nix) to npm's
+ * release for the channel.
+ */
+async function runManagedUpdate(
+	target: ManagedUpdateTarget | undefined,
+	targetError: unknown,
+	request: UpdateRequest,
+): Promise<UpdateOutcome> {
+	let release: ReleaseInfo;
+	try {
+		release = await getLatestRelease({ channel: request.channel });
+	} catch (err) {
+		throw updateError("Failed to check for updates", err);
+	}
+	if (!announceOffer(release.version, request)) return { kind: "current" };
+	if (release.packages.pkg !== PACKAGE) {
+		console.log(chalk.cyan(`The npm package moved to ${release.packages.pkg}; updating migrates this install.`));
+	}
+	if (request.check) return { kind: "available", version: release.version };
+
+	let installed = release.version;
+	try {
+		if (!target) throw targetError;
+		if (
+			request.channel === "canary" &&
+			(target.method === "nix" || target.method === "brew" || target.method === "mise")
+		) {
+			const reason = "Canary updates are only supported for bun, npm, or binary installs.";
+			console.log(chalk.yellow(reason));
+			return { kind: "unsupported", reason };
+		}
+		if (target.method === "nix") {
+			const reason = "This installation is managed by Nix and cannot update itself.";
+			console.log(chalk.yellow(reason));
+			console.log(chalk.dim("Update the flake input or profile that provides omp, then rebuild."));
+			return { kind: "unsupported", reason };
+		}
+		const installing = (): void => request.onProgress?.({ phase: "installing", version: release.version });
+		if (target.method === "brew") {
+			installing();
+			await updateViaHomebrew(release.version, request.force);
+		} else if (target.method === "mise") {
+			installing();
+			await updateViaMise(release.version, request.force);
+		} else if (shouldForceBinaryUpdate(release)) {
+			installed = await updateToStandaloneBinary(target.method, release, request.channel, request.onProgress);
+		} else {
+			installing();
+			await updateViaManager(
+				release,
+				target.path,
+				packageManagerUpdateSteps(target.method, release, request.onProgress),
+			);
+		}
+		if (request.persistChannel) persistChannel(request.channel);
+	} catch (err) {
+		throw updateError("Update failed", err);
+	}
+	return { kind: "installed", version: installed };
 }
 
 /**
  * Run the update command.
+ *
+ * The installer that owns the PATH `omp` decides where the version comes
+ * from: a standalone binary asks the build service, a package-manager install
+ * asks npm. When no target resolves, the running build's kind decides, so
+ * `--check` still answers; installing then fails on the unresolved target.
+ *
+ * Progress and results print to stdout. Throws when the check or the install
+ * fails, or when another update holds the install lock.
  */
-export async function runUpdateCommand(opts: { force: boolean; check: boolean }): Promise<void> {
+export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
+	const ompPath = resolveOmpPath();
+	const manager = ompPath ? await managedInstallName(ompPath) : undefined;
+	if (manager) {
+		const reason = `${ompPath} is installed and kept up to date by ${manager}; update it from ${manager}.`;
+		console.log(chalk.yellow(reason));
+		return { kind: "unsupported", reason };
+	}
+	// `update.channel` picks the channel; --canary/--stable switch and persist it.
+	await Settings.init({ cwd: getProjectDir() });
 	console.log(chalk.dim(`Current version: ${VERSION}`));
+	const persistedChannel = readPersistedChannel() ?? "stable";
+	const channel = opts.channel ?? persistedChannel;
+	if (channel === "canary") console.log(chalk.dim("Current channel: canary"));
+	const request: UpdateRequest = {
+		force: opts.force,
+		check: opts.check,
+		channel,
+		isChannelSwitch: opts.channel !== undefined && opts.channel !== persistedChannel,
+		persistChannel: opts.channel !== undefined,
+		onProgress: opts.onProgress,
+	};
 
-	// Check for updates
-	let release: ReleaseInfo;
+	const lock = opts.check ? undefined : acquireInstallLock();
 	try {
-		release = await getLatestRelease();
-	} catch (err) {
-		console.error(chalk.red(`Failed to check for updates: ${err}`));
-		process.exit(1);
-	}
-
-	const comparison = compareVersions(release.version, VERSION);
-
-	if (comparison <= 0 && !opts.force) {
-		console.log(chalk.green(`${theme.status.success} Already up to date`));
-		return;
-	}
-
-	if (comparison > 0) {
-		console.log(chalk.cyan(`New version available: ${release.version}`));
-	} else {
-		console.log(chalk.yellow(`Forcing reinstall of ${release.version}`));
-	}
-	if (release.packages.pkg !== PACKAGE) {
-		console.log(chalk.cyan(`The npm package moved to ${release.packages.pkg}; updating migrates this install.`));
-	}
-
-	if (opts.check) {
-		// Just check, don't install
-		return;
-	}
-
-	// Choose update method based on the prioritized op binary in PATH. For
-	// binary-only releases the package managers are never consulted: a bun/npm
-	// symlink resolves to method "binary" and is replaced in place, keeping the
-	// same PATH entry live.
-	try {
-		const forceBinary = shouldForceBinaryUpdate(release);
-		const target = await resolveUpdateTarget({ allowPackageManagers: !forceBinary });
-		if (target.method === "nix") {
-			console.log(chalk.yellow("This installation is managed by Nix and cannot update itself."));
-			console.log(chalk.dim("Update the flake input or profile that provides op, then rebuild."));
-		} else if (target.method === "brew") {
-			await updateViaHomebrew(release.version, opts.force);
-		} else if (target.method === "mise") {
-			await updateViaMise(release.version, opts.force);
-		} else if (target.method === "bun" || target.method === "npm") {
-			if (forceBinary) {
-				// Reachable in forced mode only through a Windows script
-				// launcher resolved from PATH (the bun/npm bin-dir probes are
-				// skipped), so the launcher path is always known.
-				if (!target.path) throw new Error(`Could not resolve ${APP_NAME} launcher path in PATH`);
-				console.log(chalk.dim("This release ships as a standalone binary; replacing the script launcher."));
-				await updateViaShimTakeover(target.path, release.version);
-				console.log(
-					chalk.yellow(
-						`This install is no longer managed by ${target.method}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`,
-					),
-				);
-			} else if (target.method === "bun") {
-				await updateViaBun(release);
-			} else {
-				await updateViaNpm(release);
-			}
-		} else {
-			if (forceBinary && target.replacesSymlink) {
-				console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));
-			}
-			await updateViaBinaryAt(target.path, release.version);
-			if (forceBinary && target.replacesSymlink) {
-				console.log(
-					chalk.yellow(
-						`This install is no longer managed by bun/npm. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`,
-					),
-				);
-			}
+		let target: UpdateTarget | undefined;
+		let targetError: unknown;
+		try {
+			target = await resolveUpdateTarget({ allowPackageManagers: true });
+		} catch (err) {
+			targetError = err;
 		}
-	} catch (err) {
-		console.error(chalk.red(`Update failed: ${err}`));
-		process.exit(1);
+		if (target?.method === "binary") return await runBinaryUpdate(target, targetError, request);
+		if (!target && isCompiledBinary()) return await runBinaryUpdate(undefined, targetError, request);
+		return await runManagedUpdate(target, targetError, request);
+	} finally {
+		lock?.release();
 	}
-}
-
-/**
- * Print update command help.
- */
-export function printUpdateHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} update`)} - Check for and install updates
-
-${chalk.bold("Usage:")}
-  ${APP_NAME} update [options]
-
-${chalk.bold("Options:")}
-  -c, --check     Check for updates without installing
-  -f, --force     Force reinstall even if up to date
-  -l, --plugins   Update installed plugins
-
-${chalk.bold("Examples:")}
-  ${APP_NAME} update              Update to latest version
-  ${APP_NAME} update --check      Check if updates are available
-  ${APP_NAME} update --force      Force reinstall
-  ${APP_NAME} update -l           Update installed plugins
-`);
 }

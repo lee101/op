@@ -14,20 +14,24 @@ from __future__ import annotations
 
 import asyncio
 import grp
+import json
 import logging
 import os
 import shutil
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from op_rpc import (
+from omp_rpc import (
+    HostToolCompletedEvent,
     MessageUpdateEvent,
     RpcClient,
     RpcError,
     RpcProcessExitError,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
 )
 
 from robomp import host_tools, persona, pragmas
@@ -37,12 +41,27 @@ from robomp.db import Database, issue_key
 from robomp.git_ops import DirtyState, inspect_dirty_state
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
-from robomp.host_tools import AbortController, ToolBindings, _git_identity_env
+from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
+from robomp.issue_index import duplicate_candidates
 from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
 from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(slots=True, frozen=True)
+class ReleaseTaskContext:
+    """Release verdict and failure context supplied to an agent round."""
+
+    tag: str
+    version: str
+    round: int
+    max_rounds: int
+    head_sha: str
+    default_branch: str
+    failures_text: str
+    run_urls: tuple[str, ...]
 
 
 @dataclass(slots=True)
@@ -54,12 +73,13 @@ class TaskInputs:
     github: GitHubBackend
     git_transport: GitTransport
     repo: RepoInfo
-    issue: IssueInfo
     workspace: Workspace
     delivery_id: str
     attempts: int = 0
     slot_uid: int | None = None
     natives_cache: NativesCache | None = None
+    issue: IssueInfo | None = None
+    release: ReleaseTaskContext | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -127,7 +147,7 @@ def _stage_agent_home() -> None:
     if not _AGENT_HOME_STAGE.exists():
         return
 
-    for rel in (Path(".agent"), Path(".op/agent")):
+    for rel in (Path(".agent"), Path(".omp/agent")):
         src = _AGENT_HOME_STAGE / rel
         if not src.exists():
             continue
@@ -150,8 +170,8 @@ def _stage_agent_home() -> None:
     chown_to_root = os.geteuid() == 0
     for root, dirs, files in os.walk(_AGENT_HOME):
         root_path = Path(root)
-        if root_path == _AGENT_HOME / ".op":
-            # ~/.op/run is slot-writable daemon presence state, not template
+        if root_path == _AGENT_HOME / ".omp":
+            # ~/.omp/run is slot-writable daemon presence state, not template
             # config; keep it out of the read-only normalization below.
             dirs[:] = [d for d in dirs if d != "run"]
         try:
@@ -181,19 +201,19 @@ def _stage_agent_home() -> None:
 
 
 def _ensure_agent_run_dir() -> None:
-    """Keep ``~/.op/run`` writable by every sandbox slot.
+    """Keep ``~/.omp/run`` writable by every sandbox slot.
 
-    op registers daemon project presence under ``~/.op/run`` at startup,
+    omp registers daemon project presence under ``~/.omp/run`` at startup,
     nesting per-project dirs (``daemons/<hash>/clients``) that any slot user
     must be able to create or enter regardless of which slot made them first.
-    The tree stays group ``op``, setgid, group-writable; slot subprocesses
+    The tree stays group ``omp``, setgid, group-writable; slot subprocesses
     spawn with umask 0002 so their entries inherit group write.
     """
     if os.geteuid() != 0:
         return
-    run_dir = _AGENT_HOME / ".op" / "run"
+    run_dir = _AGENT_HOME / ".omp" / "run"
     try:
-        gid = grp.getgrnam("op").gr_gid
+        gid = grp.getgrnam("omp").gr_gid
     except KeyError:
         return
     try:
@@ -211,9 +231,9 @@ def _ensure_agent_run_dir() -> None:
 
 
 def _build_extra_env(settings: Settings) -> dict[str, str]:
-    """Build the env overlay passed to the op subprocess.
+    """Build the env overlay passed to the omp subprocess.
 
-    `op_rpc` merges this dict on top of `os.environ`, so overlaying empty
+    `omp_rpc` merges this dict on top of `os.environ`, so overlaying empty
     strings for the sensitive keys is what actually masks them in the
     child — `del` on the parent's env would not help us here.
     """
@@ -221,6 +241,10 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
     _stage_agent_home()
     _ensure_agent_run_dir()
     env = dict.fromkeys(_SCRUBBED_ENV_KEYS, "")
+    # Usage attribution: the pi-native gateway transport forwards this label
+    # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
+    # instead of an anonymous gateway client.
+    env["OMP_APP_NAME"] = "robomp"
     if _AGENT_HOME.is_dir():
         env["HOME"] = str(_AGENT_HOME)
     return env
@@ -228,7 +252,13 @@ def _build_extra_env(settings: Settings) -> dict[str, str]:
 
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
 _TERMINAL_REVIEW_TOOLS: frozenset[str] = frozenset({"submit_pr_review", "abort_task"})
+_TERMINAL_RELEASE_TOOLS: frozenset[str] = frozenset({"release_retag", "abort_task"})
 _PR_REQUIRING_CLASSIFICATIONS: frozenset[str] = frozenset({"bug", "documentation"})
+
+
+def _task_timeout(settings: Settings, task_kind: str) -> float:
+    """Return the turn timeout for a task kind."""
+    return settings.release_task_timeout_seconds if task_kind == "handle_release_ci" else settings.task_timeout_seconds
 
 
 def _needs_completion_reminder(
@@ -243,6 +273,8 @@ def _needs_completion_reminder(
         return False
     if task_kind == "review_pr":
         return not (tools_called & _TERMINAL_REVIEW_TOOLS)
+    if task_kind == "handle_release_ci":
+        return not (tools_called & _TERMINAL_RELEASE_TOOLS)
     if task_kind != "triage_issue":
         return False
     row = inputs.db.get_issue(bindings.issue_key)
@@ -290,7 +322,7 @@ def _drive_turn(
 
     def _run(prompt: str) -> Any:
         try:
-            return client.prompt_and_wait(prompt, timeout=settings.task_timeout_seconds)
+            return client.prompt_and_wait(prompt, timeout=_task_timeout(settings, task_kind))
         except (RpcError, RpcProcessExitError):
             # Did the agent intentionally pull the plug via `abort_task`?
             # If so, swallow — the abort path is a clean exit, not a
@@ -330,11 +362,27 @@ def _drive_turn(
                     "max": max_reminders,
                 },
             )
-            reminder = (
-                persona.review_completion_reminder(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace)
-                if task_kind == "review_pr"
-                else persona.completion_reminder(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace)
-            )
+            if task_kind == "handle_release_ci":
+                assert inputs.release is not None
+                reminder = persona.followup_release(
+                    repo=inputs.repo,
+                    release=inputs.release,
+                    workspace=inputs.workspace,
+                )
+            elif task_kind == "review_pr":
+                assert inputs.issue is not None
+                reminder = persona.review_completion_reminder(
+                    repo=inputs.repo,
+                    issue=inputs.issue,
+                    workspace=inputs.workspace,
+                )
+            else:
+                assert inputs.issue is not None
+                reminder = persona.completion_reminder(
+                    repo=inputs.repo,
+                    issue=inputs.issue,
+                    workspace=inputs.workspace,
+                )
         else:
             assert dirty is not None
             log.warning(
@@ -348,12 +396,21 @@ def _drive_turn(
                     "unpushed": dirty.unpushed,
                 },
             )
-            reminder = persona.dirty_state_reminder(
-                repo=inputs.repo,
-                issue=inputs.issue,
-                workspace=inputs.workspace,
-                dirty=dirty,
-            )
+            if task_kind == "handle_release_ci":
+                assert inputs.release is not None
+                reminder = persona.followup_release(
+                    repo=inputs.repo,
+                    release=inputs.release,
+                    workspace=inputs.workspace,
+                )
+            else:
+                assert inputs.issue is not None
+                reminder = persona.dirty_state_reminder(
+                    repo=inputs.repo,
+                    issue=inputs.issue,
+                    workspace=inputs.workspace,
+                    dirty=dirty,
+                )
         next_turn = _run(reminder)
         if next_turn is None:
             return None
@@ -388,7 +445,7 @@ def _drive_turn(
 
 
 def _has_prior_session(session_dir: Path) -> bool:
-    """Return True iff `session_dir` already contains an op JSONL transcript.
+    """Return True iff `session_dir` already contains an omp JSONL transcript.
 
     pi's `coding-agent` writes one `*.jsonl` per session into `--session-dir`.
     The presence of any such file is the signal that `--continue` will pick
@@ -413,7 +470,12 @@ def _build_prompt(
     thread: tuple[ThreadMessage, ...] = (),
     resuming: bool = False,
 ) -> str:
+    if task_kind == "handle_release_ci":
+        assert inputs.release is not None
+        renderer = persona.followup_release if resuming else persona.kickoff_release
+        return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace)
     if task_kind == "triage_issue":
+        assert inputs.issue is not None
         if resuming:
             return persona.resume_triage(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace)
         if directive is not None:
@@ -423,11 +485,18 @@ def _build_prompt(
                 workspace=inputs.workspace,
                 directive=directive,
             )
-        return persona.kickoff(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace)
+        return persona.kickoff(
+            repo=inputs.repo,
+            issue=inputs.issue,
+            workspace=inputs.workspace,
+            candidates=duplicate_candidates(inputs.db, inputs.issue),
+        )
     if task_kind == "review_pr":
+        assert inputs.issue is not None
         assert pr is not None
         return persona.kickoff_pr_review(repo=inputs.repo, pr=pr, workspace=inputs.workspace)
     if task_kind == "handle_comment":
+        assert inputs.issue is not None
         assert comment is not None
         issue_row = inputs.db.get_issue(issue_key(inputs.repo.full_name, inputs.issue.number))
         if issue_row is None:
@@ -484,6 +553,31 @@ def _build_prompt(
     raise ValueError(f"unknown task kind: {task_kind!r}")
 
 
+_AUDIT_ARGS_MAX_CHARS = 4000
+
+
+def _audit_args(args: Any) -> dict[str, Any]:
+    """Shape captured tool-start arguments for a `tool_calls` row, truncating large payloads."""
+    if args is None:
+        return {}
+    encoded = json.dumps(args, separators=(",", ":"), default=str)
+    if len(encoded) > _AUDIT_ARGS_MAX_CHARS:
+        return {"truncated": encoded[:_AUDIT_ARGS_MAX_CHARS]}
+    return args if isinstance(args, dict) else {"value": args}
+
+
+def _tool_result_text(result: Any) -> str:
+    """Join the text blocks of a tool result; empty when it carries none."""
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        str(block["text"])
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+    )
+
+
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -497,15 +591,36 @@ def _run_rpc_blocking(
     settings = inputs.settings
 
     tools_called: set[str] = set()
+    custom_tools = host_tools.build(bindings)
+    host_tool_names = {tool.name for tool in custom_tools}
+    # Arguments of in-flight calls, keyed by tool call id; each entry is dropped
+    # on the call's end event.
+    pending_tool_args: dict[str, Any] = {}
+
+    def _on_tool_start(event: ToolExecutionStartEvent) -> None:
+        pending_tool_args[event.tool_call_id] = event.args
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
-        # `tool_name` is transport-normalized by op_rpc: an xd:// device
-        # dispatch (`write xd://submit_pr_review`) reports the host tool that
-        # ran, so terminal-action detection can match on host-tool names. A
-        # failed execution (`is_error`) does not count as reaching the
-        # terminal action — a rejected submit must still trigger the
-        # completion reminder.
+        args = pending_tool_args.pop(event.tool_call_id, None)
+        entered = event.tool_call_id in bindings.entered_tool_calls
+        bindings.entered_tool_calls.discard(event.tool_call_id)
+        if event.is_error and not entered and tool_name in host_tool_names:
+            # Rejected before `execute()` (schema validation, argument
+            # decoding): the tool never audited itself, so record the
+            # rejection here. Failures inside `execute()` audit themselves.
+            bindings.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=tool_name,
+                args=_audit_args(args),
+                error=_tool_result_text(event.result) or "rejected before execute",
+            )
+        # `tool_name` is transport-normalized by omp_rpc for top-level calls and
+        # tool commands run inside a `bash` call, but an eval-bridged host tool
+        # only surfaces as the enclosing `eval`; terminal-action detection
+        # therefore relies on `_on_host_tool_completed`. A failed execution
+        # (`is_error`) does not count — a rejected submit must still trigger
+        # the reminder.
         ok = event.result is not None and not event.is_error
         if ok:
             tools_called.add(tool_name)
@@ -518,6 +633,17 @@ def _run_rpc_blocking(
             },
         )
 
+    def _on_host_tool_completed(event: HostToolCompletedEvent) -> None:
+        # Fires for every dispatch path (top-level, a tool command run inside a
+        # `bash` call, eval bridge) once the host tool's `execute()` returned,
+        # so a terminal action reached from inside `eval` still ends the task
+        # (#13583).
+        tools_called.add(event.tool_name)
+        log.info(
+            "host_tool_completed",
+            extra={"issue": bindings.issue_key, "tool": event.tool_name},
+        )
+
     def _on_msg(event: MessageUpdateEvent) -> None:
         ev = event.assistant_message_event
         if isinstance(ev, dict) and ev.get("type") == "text_delta":
@@ -528,7 +654,7 @@ def _run_rpc_blocking(
     rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
     rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
     # Bare worktrees have no node_modules; install (idempotently) so the agent
-    # can resolve workspace packages (@openpaths/*) and actually run tests.
+    # can resolve workspace packages (@oh-my-pi/pi-*) and actually run tests.
     host_tools.ensure_workspace_dependencies(bindings)
     resuming = _has_prior_session(bindings.workspace.session_dir)
     extra_args: tuple[str, ...] = ("--continue",) if resuming else ()
@@ -543,38 +669,49 @@ def _run_rpc_blocking(
         },
     )
     model_override, thinking_override = _resolve_pragma_overrides(directive, settings)
-    chosen_model = model_override or settings.pick_model()
+    chosen_model = model_override or (
+        settings.pick_release_model() if task_kind == "handle_release_ci" else settings.pick_model()
+    )
     chosen_thinking = thinking_override or settings.thinking_level
     log.info(
         "rpc_model_pick",
         extra={
             "issue": bindings.issue_key,
             "model": chosen_model,
-            "pool": list(settings.model_pool),
+            "pool": list(settings.release_model_pool if task_kind == "handle_release_ci" else settings.model_pool),
             "thinking": chosen_thinking,
             "pragma_model": model_override,
             "pragma_thinking": thinking_override,
         },
     )
     inputs.db.set_event_model(inputs.delivery_id, chosen_model)
-    append_system_prompt = (
-        persona.system_append_pr_review(
+    if task_kind == "handle_release_ci":
+        assert inputs.release is not None
+        append_system_prompt = persona.system_append_release(
+            repo=inputs.repo,
+            release=inputs.release,
+            workspace=inputs.workspace,
+            release_commit_prefix=inputs.settings.release_commit_prefix,
+        )
+    elif task_kind == "review_pr":
+        assert inputs.issue is not None
+        append_system_prompt = persona.system_append_pr_review(
             repo=inputs.repo,
             issue=inputs.issue,
             workspace=inputs.workspace,
             bot_login=inputs.settings.bot_login,
         )
-        if task_kind == "review_pr"
-        else persona.system_append(
+    else:
+        assert inputs.issue is not None
+        append_system_prompt = persona.system_append(
             repo=inputs.repo,
             issue=inputs.issue,
             workspace=inputs.workspace,
             bot_login=inputs.settings.bot_login,
         )
-    )
 
     with RpcClient(
-        executable=settings.op_command,
+        executable=settings.omp_command,
         cwd=bindings.workspace.repo_dir,
         session_dir=bindings.workspace.session_dir,
         env=rpc_env,
@@ -584,21 +721,21 @@ def _run_rpc_blocking(
         provider=settings.provider,
         thinking=chosen_thinking if chosen_thinking != "off" else None,
         append_system_prompt=append_system_prompt,
-        custom_tools=host_tools.build(bindings),
+        custom_tools=custom_tools,
         request_timeout=settings.request_timeout_seconds,
         startup_timeout=60.0,
-        max_event_history=50_000,
+        max_event_history=settings.max_event_history,
         extra_args=extra_args,
         user=inputs.slot_uid,
         group=inputs.slot_uid if inputs.slot_uid is not None else None,
-        extra_groups=["op"] if inputs.slot_uid is not None else None,
+        extra_groups=["omp"] if inputs.slot_uid is not None else None,
     ) as client:
-        # Arm cancellation: from this point the API can kill the op subprocess
+        # Arm cancellation: from this point the API can kill the omp subprocess
         # out from under us, which makes `prompt_and_wait` raise an `RpcError`
         # we'll let propagate. The `with` exit calls `client.stop()` again, but
         # it's idempotent.
         #
-        # NOTE: op_rpc.RpcClient.stop() has a bug where it sets `_stopping=True`
+        # NOTE: omp_rpc.RpcClient.stop() has a bug where it sets `_stopping=True`
         # before the stdout reader loop notices the closed pipe, so the reader's
         # `if not self._stopping` guard skips `_mark_closed()` entirely.
         # `_wait_for_agent_end` then blocks on `_event_condition` until the hard
@@ -620,7 +757,9 @@ def _run_rpc_blocking(
         register_cancel_hook(_cancel_hook)
         try:
             client.install_headless_ui()
+            client.on_tool_execution_start(_on_tool_start)
             client.on_tool_execution_end(_on_tool_end)
+            client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)
 
             phases = persona.seed_phases(task_kind)
@@ -640,26 +779,7 @@ def _run_rpc_blocking(
                         # Follow-up: keep prior phases (e.g. Reproduce / Fix / PR)
                         # so the agent still sees the context, but append the
                         # follow-up phase at the end.
-                        existing = list(client.get_todos())
-                        merged = [
-                            {
-                                "id": p.id,
-                                "name": p.name,
-                                "tasks": [
-                                    {
-                                        "id": t.id,
-                                        "content": t.content,
-                                        "status": t.status,
-                                        "notes": t.notes,
-                                        "details": t.details,
-                                        "blocker": t.blocker,
-                                    }
-                                    for t in p.tasks
-                                ],
-                            }
-                            for p in existing
-                        ] + phases
-                        client.set_todos(merged)
+                        client.set_todos([*client.get_todos(), *phases])
                 except RpcError as exc:
                     log.warning("set_todos failed", extra={"err": str(exc)})
 
@@ -667,7 +787,7 @@ def _run_rpc_blocking(
                 "rpc_start",
                 extra={"issue": bindings.issue_key, "task": task_kind, "branch": bindings.workspace.branch},
             )
-            hard_timeout_seconds = settings.task_timeout_seconds + settings.task_timeout_hard_grace_seconds
+            hard_timeout_seconds = _task_timeout(settings, task_kind) + settings.task_timeout_hard_grace_seconds
             hard_timeout_fired = threading.Event()
 
             def _hard_stop() -> None:
@@ -700,12 +820,12 @@ def _run_rpc_blocking(
             finally:
                 hard_timer.cancel()
             if hard_timeout_fired.is_set():
-                raise TimeoutError("op task exceeded hard timeout")
+                raise TimeoutError("omp task exceeded hard timeout")
             if turn is not None and turn.assistant_message is not None:
                 stop_reason = turn.assistant_message.get("stopReason")
                 if stop_reason == "error":
                     error_msg = turn.assistant_message.get("errorMessage") or "model returned error"
-                    raise RuntimeError(f"op agent error (stopReason=error): {error_msg}")
+                    raise RuntimeError(f"omp agent error (stopReason=error): {error_msg}")
             log.info(
                 "rpc_done",
                 extra={
@@ -734,6 +854,20 @@ async def run_task(
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
     review_mode = task_kind == "review_pr" or inputs.workspace.branch.startswith("review/pr-")
     loop = asyncio.get_running_loop()
+    release_binding: ReleaseToolContext | None = None
+    if inputs.release is not None:
+        release_key = f"{inputs.repo.full_name}#{inputs.release.tag}"
+        release_row = inputs.db.get_release(release_key)
+        if release_row is None:
+            raise RuntimeError(f"release state missing for {release_key}")
+        release_binding = ReleaseToolContext(
+            repo=inputs.repo.full_name,
+            tag=inputs.release.tag,
+            version=inputs.release.version,
+            key=release_key,
+            expected_sha=release_row.current_sha,
+            default_branch=inputs.release.default_branch,
+        )
     bindings = ToolBindings(
         db=inputs.db,
         github=inputs.github,
@@ -751,6 +885,7 @@ async def run_task(
         impl_authorized=bool(directive is not None and directive.authorizes_impl),
         slot_uid=inputs.slot_uid,
         abort=AbortController(),
+        release=release_binding,
     )
     resuming = _has_prior_session(inputs.workspace.session_dir)
     prompt = _build_prompt(
@@ -785,7 +920,6 @@ async def run_task(
 
 def _capture_natives_cache(inputs: TaskInputs) -> None:
     """Best-effort: store the workspace's fresh natives under its current key.
-
     Runs after a successful task on a worker thread. ANY failure is logged
     and swallowed — cache errors NEVER fail a task.
     """
@@ -810,6 +944,9 @@ def _capture_natives_cache(inputs: TaskInputs) -> None:
             key,
             native_dir,
             source_workspace=workspace.workspace_key,
+            expected_uid=inputs.slot_uid
+            if inputs.slot_uid is not None and os.geteuid() == 0 and sys.platform == "linux"
+            else os.geteuid(),
         )
     except Exception as exc:
         log.warning(
@@ -829,4 +966,4 @@ def _capture_natives_cache(inputs: TaskInputs) -> None:
     )
 
 
-__all__ = ["DirectiveInfo", "TaskInputs", "ThreadMessage", "run_task"]
+__all__ = ["DirectiveInfo", "ReleaseTaskContext", "TaskInputs", "ThreadMessage", "run_task"]

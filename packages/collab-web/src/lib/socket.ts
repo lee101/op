@@ -1,26 +1,23 @@
 /**
  * Browser WebSocket wrapper for collab live-session sharing (vendored mirror
- * of `@openpaths/coding-agent/src/collab/relay-client.ts` semantics).
+ * of `@oh-my-pi/pi-coding-agent/src/collab/relay-client.ts` semantics).
  *
- * Connects to a relay room, seals/opens AES-GCM frames in strict order, and
- * reconnects with exponential backoff on transient drops. Fatal relay close
- * codes (room gone, host conflict, room full) and decryption failures never
- * reconnect.
+ * Connects to a relay room, seals/opens AES-GCM frames, and reconnects with
+ * exponential backoff. Guests survive host-drop teardown while the host recreates the room.
  */
 
-import type { GuestFrame, HostFrame, RelayControlMessage } from "@openpaths/wire";
+import type { GuestFrame, HostFrame, RelayControlMessage } from "@oh-my-pi/pi-wire";
+import { RelayRetry } from "@oh-my-pi/pi-wire/relay-retry";
 import { open, seal } from "./codec";
 import { packEnvelope, unpackEnvelope } from "./link";
 
-const FATAL_CLOSE_REASONS: Record<number, string> = {
+const RELAY_CLOSE_REASONS: Record<number, string> = {
 	4001: "room closed",
 	4004: "no such room",
 	4009: "a host is already connected for this room",
 	4029: "room is full",
 };
 
-const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
 /** Max enveloped frames buffered while a reconnect is pending; overflow is dropped. */
 const MAX_PENDING_SENDS = 256;
 
@@ -37,15 +34,17 @@ export class CollabSocket {
 	onOpen?: () => void;
 	onFrame?: (frame: HostFrame, fromPeer: number) => void;
 	onControl?: (msg: RelayControlMessage) => void;
-	/** Fires once per terminal close (intentional, fatal code, or bad key). willReconnect=true for transient drops that will retry. */
+	/** Fires on each close; `willReconnect` distinguishes retries from terminal shutdown. */
 	onClose?: (reason: string, willReconnect: boolean) => void;
 
 	readonly #opts: CollabSocketOptions;
 	#ws: WebSocket | null = null;
-	#retryTimer: Timer | undefined;
+	readonly #retry = new RelayRetry();
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
 	#closed = false;
+	/** Allows a previously joined guest to outlive room recreation races. */
+	#retryMissingRoom = false;
 	/** Serializes seal() so frames hit the wire in send() order. */
 	#sendChain: Promise<void> = Promise.resolve();
 	/** Serializes open() so frames are delivered in arrival order. */
@@ -62,8 +61,9 @@ export class CollabSocket {
 	}
 
 	connect(): void {
-		if (this.#ws || this.#retryTimer) return;
+		if (this.#ws || this.#retry.pending) return;
 		this.#closed = false;
+		this.#retryMissingRoom = false;
 		this.#attempt = 0;
 		this.#openSocket();
 	}
@@ -89,10 +89,11 @@ export class CollabSocket {
 
 	/** Intentional close: clears any retry timer, suppresses reconnect. A later connect() starts fresh. */
 	close(): void {
-		const hadActivity = this.#ws !== null || this.#retryTimer !== undefined;
-		this.#clearRetry();
+		const hadActivity = this.#ws !== null || this.#retry.pending;
+		this.#retry.clear();
 		const wasClosed = this.#closed;
 		this.#closed = true;
+		this.#retryMissingRoom = false;
 		this.#pendingSends.length = 0;
 		const ws = this.#ws;
 		this.#ws = null;
@@ -112,7 +113,7 @@ export class CollabSocket {
 		this.#ws = ws;
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
-			this.#attempt = 0;
+			if (!this.#retryMissingRoom) this.#attempt = 0;
 			for (const envelope of this.#pendingSends) ws.send(envelope);
 			this.#pendingSends.length = 0;
 			this.onOpen?.();
@@ -161,6 +162,8 @@ export class CollabSocket {
 					return;
 				}
 				if (this.#ws !== ws) return;
+				this.#retryMissingRoom = false;
+				this.#attempt = 0;
 				this.onFrame?.(frame, envelope.peerId);
 			})
 			.catch(() => {
@@ -170,14 +173,22 @@ export class CollabSocket {
 
 	#handleClose(code: number, reason: string): void {
 		if (this.#closed) return;
-		const fatalReason = FATAL_CLOSE_REASONS[code];
+		const fatalReason = RELAY_CLOSE_REASONS[code];
+		const closeReason = fatalReason ?? (reason || `connection lost (code ${code})`);
+		const retryRoom = this.#opts.role === "guest" && (code === 4001 || (code === 4004 && this.#retryMissingRoom));
+		if (retryRoom) {
+			this.#retryMissingRoom = true;
+			this.onClose?.(closeReason, true);
+			this.#scheduleRetry();
+			return;
+		}
 		if (fatalReason !== undefined) {
 			this.#closed = true;
 			this.#pendingSends.length = 0;
 			this.onClose?.(fatalReason, false);
 			return;
 		}
-		this.onClose?.(reason || `connection lost (code ${code})`, true);
+		this.onClose?.(closeReason, true);
 		this.#scheduleRetry();
 	}
 
@@ -185,7 +196,7 @@ export class CollabSocket {
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#clearRetry();
+		this.#retry.clear();
 		this.#pendingSends.length = 0;
 		const ws = this.#ws;
 		this.#ws = null;
@@ -200,20 +211,8 @@ export class CollabSocket {
 	}
 
 	#scheduleRetry(): void {
-		const base = Math.min(BACKOFF_BASE_MS * 2 ** this.#attempt, BACKOFF_MAX_MS);
-		this.#attempt++;
-		const delay = base * (0.75 + Math.random() * 0.5);
-		this.#retryTimer = setTimeout(() => {
-			this.#retryTimer = undefined;
-			if (this.#closed) return;
-			this.#openSocket();
-		}, delay);
-	}
-
-	#clearRetry(): void {
-		if (this.#retryTimer !== undefined) {
-			clearTimeout(this.#retryTimer);
-			this.#retryTimer = undefined;
-		}
+		this.#retry.schedule(this.#attempt++, () => {
+			if (!this.#closed) this.#openSocket();
+		});
 	}
 }

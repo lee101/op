@@ -13,7 +13,7 @@ import { useGuestSnapshot } from "./lib/use-guest";
 import type { ToolRenderHost } from "./tool-render";
 import "./components/shell/shell.css";
 
-const NAME_KEY = "op.collab.name";
+const NAME_KEY = "omp.collab.name";
 
 interface Creds {
 	link: string;
@@ -104,7 +104,7 @@ export function App(): ReactNode {
 	}, [connect]);
 
 	useEffect(() => {
-		if (!client) document.title = "op collab";
+		if (!client) document.title = "omp collab";
 	}, [client]);
 
 	if (!client) {
@@ -149,22 +149,28 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 
 	const title = snap.header?.title ?? snap.state?.sessionName ?? "session";
 	useEffect(() => {
-		document.title = `${title} · op collab`;
+		document.title = `${title} · omp collab`;
 	}, [title]);
 
 	const drawerAgent = selectedId != null ? snap.agents.find(a => a.id === selectedId) : undefined;
+	const toggleRail = useCallback(() => setRailOpen(open => !open), []);
+	const closeDrawer = useCallback(() => setSelectedId(null), []);
 
 	return (
 		<div className="sh-app">
+			<div className="sh-ambient" />
 			<HeaderBar
-				snapshot={snap}
+				header={snap.header}
+				state={snap.state}
+				phase={snap.phase}
+				readOnly={snap.readOnly}
 				subCount={subCount}
 				railOpen={railOpen}
-				onToggleRail={() => setRailOpen(open => !open)}
+				onToggleRail={toggleRail}
 				onLeave={onLeave}
 			/>
 			<main className="sh-main">
-				<section className="sh-content" data-rail={railOpen ? "true" : "false"}>
+				<section className="sh-panel" data-rail={railOpen ? "true" : "false"}>
 					<div className="sh-transcript">
 						<Transcript
 							entries={snap.entries}
@@ -173,8 +179,17 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 							activeTools={snap.activeTools}
 							working={snap.working}
 							host={toolHost}
+							phase={snap.phase}
 						/>
 					</div>
+					<Composer
+						client={client}
+						phase={snap.phase}
+						readOnly={snap.readOnly}
+						uiRequest={snap.uiRequest}
+						working={snap.working}
+						queuedMessageCount={snap.state?.queuedMessageCount ?? 0}
+					/>
 				</section>
 				{railOpen && (
 					<>
@@ -191,21 +206,27 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 					</>
 				)}
 			</main>
-			<Composer client={client} snapshot={snap} />
 			{drawerAgent && (
 				<>
-					<div className="ag-drawer-backdrop" onClick={() => setSelectedId(null)} />
+					<div className="ag-drawer-backdrop" onClick={closeDrawer} />
 					<AgentDrawer
 						agent={drawerAgent}
 						progress={snap.progress.get(drawerAgent.id)}
+						lifecycle={snap.lifecycle.get(drawerAgent.id)}
 						client={client}
 						readOnly={snap.readOnly}
 						host={toolHost}
-						onClose={() => setSelectedId(null)}
+						onClose={closeDrawer}
 					/>
 				</>
 			)}
-			<Banners phase={snap.phase} endedReason={snap.endedReason} onRejoin={onRejoin} onNewLink={onLeave} />
+			<Banners
+				phase={snap.phase}
+				endedReason={snap.endedReason}
+				loading={snap.loading}
+				onRejoin={onRejoin}
+				onNewLink={onLeave}
+			/>
 			<Toasts notices={snap.notices} />
 		</div>
 	);

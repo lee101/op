@@ -4,17 +4,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@openpaths/agent-core";
-import { getBundledModel } from "@openpaths/catalog/models";
-import { ModelRegistry } from "@openpaths/coding-agent/config/model-registry";
-import { Settings } from "@openpaths/coding-agent/config/settings";
-import type { ExtensionRunner } from "@openpaths/coding-agent/extensibility/extensions";
-import type { SecretObfuscator } from "@openpaths/coding-agent/secrets/obfuscator";
-import { AgentSession } from "@openpaths/coding-agent/session/agent-session";
-import { AuthStorage } from "@openpaths/coding-agent/session/auth-storage";
-import { SessionManager } from "@openpaths/coding-agent/session/session-manager";
-import { createTools, type ToolSession } from "@openpaths/coding-agent/tools";
-import { Snowflake } from "@openpaths/utils";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { Snowflake } from "@oh-my-pi/pi-utils";
 import { e2eApiKey } from "../../ai/test/oauth";
 
 export { e2eApiKey };
@@ -80,7 +80,9 @@ export function assistantMsg(text: string) {
  * Use this for e2e tests that need real LLM calls.
  */
 export async function createTestSession(options: TestSessionOptions = {}): Promise<TestSessionContext> {
-	const tempDir = path.join(os.tmpdir(), `op-test-${Snowflake.next()}`);
+	const tempDir = path.join(os.tmpdir(), `omp-test-${Snowflake.next()}`);
+	// Interactive editor input must not contact the developer's global text-predict daemon.
+	const settingsOverrides = { "spelling.autocomplete": "off", ...options.settingsOverrides };
 	fs.mkdirSync(tempDir, { recursive: true });
 
 	const toolSession: ToolSession = {
@@ -88,7 +90,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated(options.settingsOverrides),
+		settings: Settings.isolated(settingsOverrides),
 	};
 	const tools = await createTools(toolSession);
 
@@ -104,8 +106,10 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		},
 	});
 
-	const sessionManager = options.inMemory ? SessionManager.inMemory() : SessionManager.create(tempDir, tempDir);
-	const settings = Settings.isolated(options.settingsOverrides);
+	const sessionManager = options.inMemory
+		? SessionManager.inMemory()
+		: SessionManager.create(tempDir, SessionManager.getDefaultSessionDir(tempDir, path.join(tempDir, "agent")));
+	const settings = Settings.isolated(settingsOverrides);
 
 	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));

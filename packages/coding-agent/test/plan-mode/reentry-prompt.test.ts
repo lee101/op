@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { prompt } from "@openpaths/utils";
+import { prompt } from "@oh-my-pi/pi-utils";
 import planModeActivePrompt from "../../src/prompts/system/plan-mode-active.md" with { type: "text" };
 
 const BASE = {
@@ -39,13 +39,8 @@ describe("plan-mode-active tool availability", () => {
 		const withAsk = render({ askAvailable: true, iterative: true });
 		expect(withAsk).toContain("`ask`: 2–4 mutually exclusive options");
 		expect(withAsk).toContain("`ask` only for preferences/tradeoffs");
-	});
-
-	it("records preferences as assumptions when ask is unavailable", () => {
-		const iterativeWithoutAsk = render({ askAvailable: false, iterative: true });
-		expect(iterativeWithoutAsk).toContain("Record as Assumptions with a recommended default");
-		expect(iterativeWithoutAsk).toContain("record preferences/tradeoffs as Assumptions");
-		expect(iterativeWithoutAsk).not.toContain("`ask` only for preferences/tradeoffs");
+		expect(withoutAsk).toContain("Record as Assumptions with a recommended default");
+		expect(withoutAsk).toContain("record preferences/tradeoffs as Assumptions");
 
 		const parallelWithoutAsk = render({ askAvailable: false, iterative: false });
 		expect(parallelWithoutAsk).toContain(

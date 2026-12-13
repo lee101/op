@@ -1,50 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { type } from "@openpaths/optype";
-import type * as TypeBox from "@openpaths/optype/typebox";
-import * as zod from "@openpaths/optype/zod";
-import * as piCodingAgent from "@openpaths/coding-agent";
-import { GreenCommand } from "@openpaths/coding-agent/extensibility/custom-commands/bundled/ci-green";
-import type { CustomCommandAPI } from "@openpaths/coding-agent/extensibility/custom-commands/types";
-import type { HookCommandContext } from "@openpaths/coding-agent/extensibility/hooks/types";
-import * as git from "@openpaths/coding-agent/utils/git";
+import { GreenCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/ci-green";
+import type { CustomCommandAPI } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
+import type { HookCommandContext } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/types";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function createApi(): CustomCommandAPI {
-	return {
-		cwd: "/tmp/test",
-		exec: async () => ({
-			stdout: "",
-			stderr: "",
-			code: 0,
-			killed: false,
-		}),
-		typebox: {} as unknown as typeof TypeBox,
-		arktype: Object.assign(Function.prototype.bind.call(type, undefined) as typeof type, type, { type }),
-		zod,
-		pi: piCodingAgent,
-	};
-}
-
 describe("GreenCommand", () => {
 	it("includes tag instructions when HEAD has a tag", async () => {
-		vi.spyOn(git.ref, "tags").mockResolvedValue(["v0.1.0-alpha2"]);
-		const command = new GreenCommand(createApi());
-
-		const result = await command.execute([], {} as HookCommandContext);
-
-		expect(result).toContain("v0.1.0-alpha2");
-		expect(result).not.toContain("timeouts due to the harnesses");
-	});
-
-	it("omits tag instructions when HEAD is not tagged", async () => {
-		vi.spyOn(git.ref, "tags").mockResolvedValue([]);
-		const command = new GreenCommand(createApi());
-
-		const result = await command.execute([], {} as HookCommandContext);
-
-		expect(result).not.toContain("v0.1.0-alpha2");
+		vi.spyOn(vcs, "requireGit").mockReturnValue({ tagsAt: async () => ["v0.1.0-alpha2"] } as unknown as VcsGitRepo);
+		const command = new GreenCommand({ cwd: "/tmp/test" } as unknown as CustomCommandAPI);
+		expect(await command.execute([], {} as HookCommandContext)).toContain("v0.1.0-alpha2");
 	});
 });

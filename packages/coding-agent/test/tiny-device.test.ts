@@ -3,55 +3,45 @@ import {
 	normalizeTinyModelDevice,
 	resolveTinyModelDevicePreference,
 	TINY_MODEL_DEVICE_DEFAULT,
-	TINY_MODEL_DEVICE_SETTING_OPTIONS,
-	TINY_MODEL_DEVICE_SETTING_VALUES,
-	type TinyModelDevice,
+	tinyMlxSupported,
 	tinyModelDeviceLoadOrder,
 	tinyModelDeviceSettingToEnv,
-} from "@openpaths/coding-agent/tiny/device";
+} from "@oh-my-pi/pi-coding-agent/tiny/device";
+
+const loadOrder = (device: string | undefined) => tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference(device));
 
 describe("tiny model device selection", () => {
-	it("defaults to CPU-only inference on every platform", () => {
-		const preference = resolveTinyModelDevicePreference(undefined);
-
-		expect(preference.device).toBe("cpu");
-		expect(tinyModelDeviceLoadOrder(preference)).toEqual(["cpu"]);
+	it("defaults to CPU-only inference on every platform, as an explicit CPU run does", () => {
+		for (const device of [undefined, " cpu "]) {
+			expect(resolveTinyModelDevicePreference(device).device).toBe("cpu");
+			expect(loadOrder(device)).toEqual(["cpu"]);
+		}
 	});
 
-	it("accepts metal as a WebGPU alias without enabling unsafe macOS worker teardown", () => {
-		const expectedOrder: readonly TinyModelDevice[] = process.platform === "darwin" ? ["cpu"] : ["webgpu", "cpu"];
-
-		expect(normalizeTinyModelDevice("metal")).toBe("webgpu");
-		expect(tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference("metal"))).toEqual(expectedOrder);
+	it("routes mlx and its metal alias to the MLX backend while ONNX workers stay CPU-only", () => {
+		expect(normalizeTinyModelDevice("metal")).toBe("mlx");
+		expect(normalizeTinyModelDevice("MLX")).toBe("mlx");
+		// STT/TTS only speak ONNX: `mlx` must never reach transformers.js as a device.
+		expect(loadOrder("mlx")).toEqual(["cpu"]);
+		expect(loadOrder("metal")).toEqual(["cpu"]);
 	});
 
-	it("keeps explicit CPU runs CPU-only", () => {
-		const preference = resolveTinyModelDevicePreference(" cpu ");
+	it("keeps webgpu off the macOS worker but usable elsewhere", () => {
+		expect(loadOrder("webgpu")).toEqual(process.platform === "darwin" ? ["cpu"] : ["webgpu", "cpu"]);
+	});
 
-		expect(preference.device).toBe("cpu");
-		expect(tinyModelDeviceLoadOrder(preference)).toEqual(["cpu"]);
+	it("only offers MLX on Apple silicon", () => {
+		expect(tinyMlxSupported("darwin", "arm64")).toBe(true);
+		expect(tinyMlxSupported("darwin", "x64")).toBe(false);
+		expect(tinyMlxSupported("linux", "arm64")).toBe(false);
 	});
 
 	it("rejects unknown ONNX execution providers", () => {
 		expect(() => resolveTinyModelDevicePreference("neural-magic")).toThrow("Unsupported PI_TINY_DEVICE");
 	});
-});
 
-describe("tiny model device setting → PI_TINY_DEVICE mapping", () => {
-	it("returns undefined for the default sentinel so the worker keeps its CPU default", () => {
-		expect(tinyModelDeviceSettingToEnv(TINY_MODEL_DEVICE_DEFAULT)).toBeUndefined();
-		expect(tinyModelDeviceSettingToEnv(undefined)).toBeUndefined();
-		expect(tinyModelDeviceSettingToEnv("")).toBeUndefined();
-	});
-
-	it("forwards a concrete device value verbatim for the worker to validate", () => {
-		expect(tinyModelDeviceSettingToEnv("metal")).toBe("metal");
-		expect(tinyModelDeviceSettingToEnv("cuda")).toBe("cuda");
-	});
-
-	it("keeps submenu options aligned with the accepted values", () => {
-		expect(TINY_MODEL_DEVICE_SETTING_OPTIONS.map(option => option.value)).toEqual([
-			...TINY_MODEL_DEVICE_SETTING_VALUES,
-		]);
+	it("maps the default setting sentinel to no PI_TINY_DEVICE so the worker keeps its CPU default", () => {
+		for (const setting of [TINY_MODEL_DEVICE_DEFAULT, undefined, ""])
+			expect(tinyModelDeviceSettingToEnv(setting)).toBeUndefined();
 	});
 });

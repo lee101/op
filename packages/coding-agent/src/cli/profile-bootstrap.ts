@@ -2,7 +2,7 @@
  * Bootstrap-time argv preparser for the global `--profile` / `--alias` flags.
  *
  * Profile selection MUST happen before any module reads `getAgentDir()` (notably
- * `@openpaths/utils/env`, which eagerly loads `.env` from the agent directory
+ * `@oh-my-pi/pi-utils/env`, which eagerly loads `.env` from the agent directory
  * during its own import). The full `parseArgs` from `./args.ts` lives downstream
  * of those imports, so we can't rely on it for profile bootstrap — we have to
  * crack open argv before the lazy command modules load.
@@ -12,7 +12,7 @@
  * token even when it starts with `-`, except for string flags that can be
  * shadowed by preloaded boolean extensions (currently `--plan`). Optional-value
  * flags (`--resume`, `--session`, `-r`) consume the next token only when it
- * doesn't look like another flag. Without this, `op --system-prompt --profile
+ * doesn't look like another flag. Without this, `omp --system-prompt --profile
  * foo` silently activates profile `foo`
  * instead of passing the literal `--profile` to the system prompt and `foo`
  * as a positional message.
@@ -28,12 +28,12 @@
  * a boolean extension flag consumes nothing. So the successor is forwarded
  * untouched (and never read as a global `--profile`/`--alias`) only when it is
  * value-like; a flag-looking successor is left for normal processing, so
- * `op --some-ext-flag --profile work` still selects a profile. Known value-less
+ * `omp --some-ext-flag --profile work` still selects a profile. Known value-less
  * launch flags ({@link VALUELESS_FLAGS}) are exempt so a trailing profile after
- * them also activates (`op --print --profile work`).
+ * them also activates (`omp --print --profile work`).
  */
 
-import { isSubcommand } from "../cli-commands";
+import { isSubcommand, LAUNCH_FLAG_COMMANDS } from "../cli-commands";
 import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
 	isUnknownLongValueCandidate,
@@ -42,10 +42,6 @@ import {
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_VALUE_FLAGS,
 } from "./flag-tables";
-
-function isProfileBootstrapSubcommand(arg: string): boolean {
-	return arg === "launch" || arg === "acp";
-}
 
 function needsBoundaryAfterGlobalStrip(stripped: readonly string[]): boolean {
 	const previous = stripped[stripped.length - 1];
@@ -61,6 +57,8 @@ export interface ProfileBootstrapResult {
 	argv: string[];
 	profile?: string;
 	aliasName?: string;
+	/** The session `--resume`/`--session`/`-r`/`--restore` names (ID prefix or path); its file may pick the profile. */
+	resume?: string;
 }
 
 /**
@@ -71,10 +69,10 @@ export interface ProfileBootstrapResult {
  * Global flag extraction stops only when the first residual argv token names a
  * registered command that owns its own flags (e.g. `grep`): everything from
  * that token onward is forwarded verbatim so a subcommand's own flags and
- * positionals are never stolen (`op grep --profile <path>` greps for
+ * positionals are never stolen (`omp grep --profile <path>` greps for
  * `--profile`; it does not select a profile). `launch` and `acp` are explicit
- * spellings of launch-shaped commands, so `op launch --profile work` and
- * `op acp --profile work` still select profile `work`.
+ * spellings of launch-shaped commands, so `omp launch --profile work` and
+ * `omp acp --profile work` still select profile `work`.
  *
  * Throws when either flag is supplied without a value.
  */
@@ -82,6 +80,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 	const stripped: string[] = [];
 	let profile: string | undefined;
 	let aliasName: string | undefined;
+	let resume: string | undefined;
 	let passThrough = false;
 	let sawSubcommand = false;
 	let canDispatchSubcommand = true;
@@ -154,7 +153,25 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// `--profile`). A small allow-list of built-ins can be shadowed by boolean
 		// extensions before extension metadata is loaded; those mirror extension
 		// consumption here so `--plan --profile work` still activates `work`.
-		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg)) {
+		//
+		// An unclassified bare long option (`--xxx` with no `=`) may be an extension
+		// string flag that consumes the next token as its value. The bootstrap runs
+		// before extensions load, so it cannot consult the extension flag table; it
+		// therefore mirrors the value-consumption rule `parseArgs` applies to
+		// extension flags (./args.ts): a string extension flag consumes its successor
+		// ONLY when that successor is value-like (does not start with `-`), and a
+		// boolean extension flag consumes nothing. So protect (forward + skip) the
+		// successor only when it is value-like — `omp --bar val --profile work` keeps
+		// `val` with `--bar` and still extracts the trailing profile — and otherwise
+		// forward just the flag, letting the loop process a flag-looking successor so
+		// a trailing global flag still applies (`omp --some-ext-bool --profile work`
+		// selects profile `work`). A `--` successor is deliberately NOT protected
+		// here: it falls through to the end-of-options arm above, keeping `--` a
+		// single, consistent meaning instead of being swallowed as a flag value.
+		// Known value-less launch flags are exempt so a trailing profile still
+		// activates (`omp --print --profile work`). Unknown candidates exclude the
+		// known string and optional-value flags, so checking them first is safe.
+		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) || isUnknownLongValueCandidate(arg)) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
 			const next = argv[index + 1];
@@ -179,6 +196,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			continue;
 		}
 
+		// Every optional-value flag names the session to resume.
 		if (OPTIONAL_VALUE_FLAGS.has(arg)) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
@@ -186,35 +204,19 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			const next = argv[index + 1];
 			if (next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0)) {
 				stripped.push(next);
+				resume = next;
 				index += 1;
+			} else if (arg !== "--restore") {
+				// A bare `--resume`/`--session`/`-r` opens the picker, as in `args.ts`; a bare `--restore` keeps the named session.
+				resume = undefined;
 			}
 			continue;
 		}
-
-		// An unclassified bare long option (`--xxx` with no `=`) may be an extension
-		// string flag that consumes the next token as its value. The bootstrap runs
-		// before extensions load, so it cannot consult the extension flag table; it
-		// therefore mirrors the value-consumption rule `parseArgs` applies to
-		// extension flags (./args.ts): a string extension flag consumes its successor
-		// ONLY when that successor is value-like (does not start with `-`), and a
-		// boolean extension flag consumes nothing. So protect (forward + skip) the
-		// successor only when it is value-like — `op --bar val --profile work` keeps
-		// `val` with `--bar` and still extracts the trailing profile — and otherwise
-		// forward just the flag, letting the loop process a flag-looking successor so
-		// a trailing global flag still applies (`op --some-ext-bool --profile work`
-		// selects profile `work`). A `--` successor is deliberately NOT protected
-		// here: it falls through to the end-of-options arm above, keeping `--` a
-		// single, consistent meaning instead of being swallowed as a flag value.
-		// Known value-less launch flags are exempt so a trailing profile still
-		// activates (`op --print --profile work`).
-		if (isUnknownLongValueCandidate(arg)) {
+		const inlineResume = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		if (inlineResume > 0 && OPTIONAL_VALUE_FLAGS.has(arg.slice(0, inlineResume))) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
-			const next = argv[index + 1];
-			if (next !== undefined && !next.startsWith("-")) {
-				stripped.push(next);
-				index += 1;
-			}
+			if (inlineResume < arg.length - 1) resume = arg.slice(inlineResume + 1);
 			continue;
 		}
 
@@ -222,12 +224,12 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// any other token has been forwarded, later subcommand names are launch text.
 		// `launch` and `acp` are explicit spellings of launch-shaped commands, so
 		// global launch flags that follow them must still be extracted.
-		if (canDispatchSubcommand && isSubcommand(arg) && !isProfileBootstrapSubcommand(arg)) {
+		if (canDispatchSubcommand && isSubcommand(arg) && LAUNCH_FLAG_COMMANDS[arg] !== true) {
 			sawSubcommand = true;
 		}
 		canDispatchSubcommand = false;
 		stripped.push(arg);
 	}
 
-	return { argv: stripped, profile, aliasName };
+	return { argv: stripped, profile, aliasName, ...(resume !== undefined && { resume }) };
 }

@@ -5,19 +5,27 @@ import {
 	markdownToPhases,
 	phasesToMarkdown,
 	resolveTodoMarkdownPath,
-	type TodoItem,
-	type TodoPhase,
-	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "../../tools/todo";
+import type { TodoPhase } from "../../tools/details/todo";
+import {
+	findPhaseFuzzy,
+	findTaskFuzzy,
+	titleCaseSentence,
+	titleCaseWords,
+	tokenize,
+} from "../../slash-commands/helpers/todo";
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 const USAGE = [
 	"Usage: /todo <verb> [args]",
 	"  /todo                              Show current todos",
 	"  /todo edit                         Open todos in $EDITOR",
 	"  /todo copy                         Copy todos as Markdown to clipboard",
+	"  /todo expand                       Show every phase and task in the HUD",
+	"  /todo collapse                     Restore the bounded HUD preview",
 	"  /todo export [<path>]              Write todos to file (default: TODO.md)",
 	"  /todo import [<path>]              Replace todos from file (default: TODO.md)",
 	"  /todo append [<phase>] <task...>   Append a task; phase fuzzy-matched or auto-created",
@@ -26,91 +34,6 @@ const USAGE = [
 	"  /todo drop   [<task|phase>]        Mark task/phase/all abandoned",
 	"  /todo rm     [<task|phase>]        Remove task/phase/all",
 ].join("\n");
-
-// =============================================================================
-// Argument tokenizer (respects double-quoted strings)
-// =============================================================================
-
-function tokenize(input: string): string[] {
-	const tokens: string[] = [];
-	let cur = "";
-	let inQuote = false;
-	for (let i = 0; i < input.length; i++) {
-		const ch = input[i];
-		if (ch === "\\" && i + 1 < input.length) {
-			cur += input[++i];
-			continue;
-		}
-		if (ch === '"') {
-			inQuote = !inQuote;
-			continue;
-		}
-		if (!inQuote && /\s/.test(ch)) {
-			if (cur) {
-				tokens.push(cur);
-				cur = "";
-			}
-			continue;
-		}
-		cur += ch;
-	}
-	if (cur) tokens.push(cur);
-	return tokens;
-}
-
-// =============================================================================
-// Name normalization
-// =============================================================================
-
-function titleCase(s: string): string {
-	return s
-		.split(/\s+/)
-		.filter(Boolean)
-		.map(word => word[0].toUpperCase() + word.slice(1))
-		.join(" ");
-}
-
-// =============================================================================
-// Fuzzy matching
-// =============================================================================
-
-function findPhaseFuzzy(phases: TodoPhase[], query: string): TodoPhase | undefined {
-	const q = query.trim().toLowerCase();
-	if (!q) return undefined;
-	// Exact name (case-insensitive)
-	const byName = phases.find(p => p.name.toLowerCase() === q);
-	if (byName) return byName;
-	// Substring (prefer prefix match)
-	const prefixMatches = phases.filter(p => p.name.toLowerCase().startsWith(q));
-	if (prefixMatches.length === 1) return prefixMatches[0];
-	const subMatches = phases.filter(p => p.name.toLowerCase().includes(q));
-	if (subMatches.length === 1) return subMatches[0];
-	return undefined;
-}
-
-function findTaskFuzzy(phases: TodoPhase[], query: string): { task: TodoItem; phase: TodoPhase } | undefined {
-	const q = query.trim().toLowerCase();
-	if (!q) return undefined;
-	// Exact content (case-insensitive)
-	for (const phase of phases) {
-		for (const task of phase.tasks) {
-			if (task.content.toLowerCase() === q) return { task, phase };
-		}
-	}
-	const matches: Array<{ task: TodoItem; phase: TodoPhase }> = [];
-	for (const phase of phases) {
-		for (const task of phase.tasks) {
-			if (task.content.toLowerCase().includes(q)) {
-				matches.push({ task, phase });
-			}
-		}
-	}
-	if (matches.length === 1) return matches[0];
-	// Prefer single in_progress/pending hit when ambiguous
-	const active = matches.filter(m => m.task.status === "in_progress" || m.task.status === "pending");
-	if (active.length === 1) return active[0];
-	return undefined;
-}
 
 // =============================================================================
 // Build system reminder
@@ -155,11 +78,17 @@ export class TodoCommandController {
 		const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
 
 		switch (verb) {
+			case "expand":
+				this.ctx.setTodoExpanded(true);
+				return;
+			case "collapse":
+				if (this.ctx.todoExpanded) this.ctx.toggleTodoExpansion();
+				return;
 			case "edit":
 				await this.#editInExternalEditor();
 				return;
 			case "copy":
-				this.#copyMarkdown();
+				await this.#copyMarkdown();
 				return;
 			case "export":
 				await this.#exportToFile(rest);
@@ -200,15 +129,15 @@ export class TodoCommandController {
 		this.ctx.showStatus(phasesToMarkdown(phases).trimEnd());
 	}
 
-	#copyMarkdown(): void {
+	async #copyMarkdown(): Promise<void> {
 		const phases = this.#currentPhases();
 		if (phases.length === 0) {
 			this.ctx.showWarning("No todos to copy.");
 			return;
 		}
 		try {
-			copyToClipboard(phasesToMarkdown(phases));
-			this.ctx.showStatus("Copied todos as Markdown to clipboard.");
+			await copyToClipboard(phasesToMarkdown(phases));
+			this.ctx.showStatus("Copied todos as Markdown to clipboard.", feedback.receipt);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -227,7 +156,7 @@ export class TodoCommandController {
 		try {
 			const target = this.#resolveTodoPath(rest);
 			await fs.writeFile(target, phasesToMarkdown(phases), "utf8");
-			this.ctx.showStatus(`Wrote todos to ${target}`);
+			this.ctx.showStatus(`Wrote todos to ${target}`, feedback.receipt);
 		} catch (error) {
 			this.ctx.showError(`Failed to write todos: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -279,7 +208,7 @@ export class TodoCommandController {
 		if (phaseName) {
 			targetPhase = findPhaseFuzzy(next, phaseName);
 			if (!targetPhase) {
-				targetPhase = { name: titleCase(phaseName), tasks: [] };
+				targetPhase = { name: titleCaseWords(phaseName), tasks: [] };
 				next.push(targetPhase);
 			}
 		} else if (next.length > 0) {
@@ -296,7 +225,7 @@ export class TodoCommandController {
 		});
 
 		this.#commit(next, `/todo append → ${targetPhase.name}`);
-		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`);
+		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`, feedback.state);
 	}
 
 	// ------------------------------------------------------------- start / done / drop / rm
@@ -318,7 +247,7 @@ export class TodoCommandController {
 			return;
 		}
 		this.#commit(phases, `/todo start ${hit.task.content}`);
-		this.ctx.showStatus(`Started: ${hit.task.content}`);
+		this.ctx.showStatus(`Started: ${hit.task.content}`, feedback.state);
 	}
 
 	#mutateStatus(rest: string, target: "completed" | "abandoned"): void {
@@ -326,14 +255,16 @@ export class TodoCommandController {
 		const current = this.#currentPhases();
 		const trimmed = rest.trim();
 		if (!trimmed) {
-			// no-arg: apply to all
-			const { phases, errors } = applyOpsToPhases(current, [{ op }]);
+			// no-arg: apply to all. The tool refuses a bare done/drop, so every task is named.
+			const all = current.flatMap(phase => phase.tasks.map(task => task.content));
+			const { phases, errors } =
+				all.length > 0 ? applyOpsToPhases(current, [{ op, task: all }]) : { phases: current, errors: [] };
 			if (errors.length > 0) {
 				this.ctx.showError(errors.join("; "));
 				return;
 			}
 			this.#commit(phases, `/todo ${op} (all)`);
-			this.ctx.showStatus(`Marked all tasks ${target}.`);
+			this.ctx.showStatus(`Marked all tasks ${target}.`, feedback.state);
 			return;
 		}
 
@@ -345,7 +276,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`);
-			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`);
+			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`, feedback.state);
 			return;
 		}
 
@@ -357,7 +288,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo ${op} ${phaseHit.name}`);
-			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`);
+			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`, feedback.state);
 			return;
 		}
 
@@ -369,7 +300,7 @@ export class TodoCommandController {
 		const trimmed = rest.trim();
 		if (!trimmed) {
 			this.#commit([], "/todo rm (all)", { removed: true });
-			this.ctx.showStatus("Cleared all todos.");
+			this.ctx.showStatus("Cleared all todos.", feedback.state);
 			return;
 		}
 		const taskHit = findTaskFuzzy(current, trimmed);
@@ -380,7 +311,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true });
-			this.ctx.showStatus(`Removed: ${taskHit.task.content}`);
+			this.ctx.showStatus(`Removed: ${taskHit.task.content}`, feedback.state);
 			return;
 		}
 		const phaseHit = findPhaseFuzzy(current, trimmed);
@@ -391,7 +322,7 @@ export class TodoCommandController {
 				return;
 			}
 			this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true });
-			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`);
+			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`, feedback.state);
 			return;
 		}
 		this.ctx.showError(`No task or phase matched "${trimmed}".`);
@@ -410,16 +341,10 @@ export class TodoCommandController {
 		const initialMarkdown =
 			current.length > 0 ? phasesToMarkdown(current) : "# Todos\n- [ ] (replace this with your tasks)\n";
 
-		const fileHandle = await this.#openTtyHandle();
-		this.ctx.ui.stop();
 		try {
-			const stdio: [number | "inherit", number | "inherit", number | "inherit"] = fileHandle
-				? [fileHandle.fd, fileHandle.fd, fileHandle.fd]
-				: ["inherit", "inherit", "inherit"];
-			const result = await openInEditor(editorCmd, initialMarkdown, {
-				extension: ".todo.md",
-				stdio,
-			});
+			const result = await this.ctx.suspend(() =>
+				openInEditor(editorCmd, initialMarkdown, { extension: ".todo.md" }),
+			);
 			if (result === null) {
 				this.ctx.showWarning("Editor exited without saving; todos unchanged.");
 				return;
@@ -436,33 +361,13 @@ export class TodoCommandController {
 			this.ctx.showWarning(
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
 			);
-		} finally {
-			if (fileHandle) {
-				await fileHandle.close().catch(() => {});
-			}
-			this.ctx.ui.start();
-			this.ctx.ui.requestRender();
-		}
-	}
-
-	async #openTtyHandle(): Promise<fs.FileHandle | null> {
-		const stdinPath = (process.stdin as unknown as { path?: string }).path;
-		const candidate = typeof stdinPath === "string" ? stdinPath : undefined;
-		if (!candidate) return null;
-		try {
-			return await fs.open(candidate, "r+");
-		} catch {
-			return null;
 		}
 	}
 
 	#commit(nextPhases: TodoPhase[], action: string, opts?: { removed?: boolean }): void {
-		// 1. In-memory + UI state
-		this.ctx.session.setTodoPhases(nextPhases);
+		// Commit first so HUD visibility binds to the new canonical source.
+		this.ctx.session.commitTodoPhases(nextPhases);
 		this.ctx.setTodos(nextPhases);
-
-		// 2. Persist for reload survival via custom session entry.
-		this.ctx.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: nextPhases });
 
 		// 3. Inject system reminder so the agent learns about the change next turn.
 		//    Removals carry explicit intent so the agent does not rebuild the
@@ -477,11 +382,4 @@ export class TodoCommandController {
 		this.ctx.agent.appendMessage(message);
 		this.ctx.sessionManager.appendMessage(message);
 	}
-}
-
-/** Capitalize first letter only — keeps acronyms / casing in the rest of the sentence intact. */
-function titleCaseSentence(s: string): string {
-	const trimmed = s.trim();
-	if (!trimmed) return trimmed;
-	return trimmed[0].toUpperCase() + trimmed.slice(1);
 }

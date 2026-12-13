@@ -1,9 +1,10 @@
-import type { Model, ProviderResponseMetadata, RawSseEvent } from "@openpaths/ai";
+import type { Model, ProviderResponseMetadata, RawSseEvent } from "@oh-my-pi/pi-ai";
+import { logger, materializeString } from "@oh-my-pi/pi-utils";
 
 const MAX_RAW_SSE_EVENTS = 1_000;
 const MAX_RAW_SSE_CHARS = 512_000;
 const MAX_RAW_SSE_EVENT_CHARS = 64_000;
-// Reserve room for the `: op-debug-truncated` / `: op-debug-elided` marker
+// Reserve room for the `: omp-debug-truncated` / `: omp-debug-elided` marker
 // lines so a trimmed event stays within MAX_RAW_SSE_EVENT_CHARS overall.
 const TRIM_MARKER_RESERVE = 200;
 // Caps applied to individual tool entries when compacting a `tools` array
@@ -11,6 +12,7 @@ const TRIM_MARKER_RESERVE = 200;
 const MAX_TOOL_SCHEMA_CHARS = 200;
 const MAX_TOOL_DESCRIPTION_CHARS = 200;
 
+/** A captured provider response or raw server-sent event. */
 export type RawSseDebugRecord =
 	| {
 			kind: "response";
@@ -30,12 +32,15 @@ export type RawSseDebugRecord =
 			provider?: string;
 			model?: string;
 			api?: string;
+			/** Known owner of this frame; receipt order alone cannot distinguish concurrent requests. */
+			requestId?: string;
 			event: string | null;
 			raw: string[];
 			truncated: boolean;
 			originalChars: number;
 	  };
 
+/** Retained events and eviction counters at a point in time. */
 export interface RawSseDebugSnapshot {
 	records: readonly RawSseDebugRecord[];
 	droppedRecords: number;
@@ -43,6 +48,25 @@ export interface RawSseDebugSnapshot {
 	totalEvents: number;
 	lastUpdatedAt?: number;
 }
+
+/** Records appended after a sequence, plus the home buffer's counters, as {@link RawSseDebugBuffer.apply} takes. */
+export interface RawSseDebugDelta {
+	readonly records: readonly RawSseDebugRecord[];
+	readonly droppedRecords: number;
+	readonly droppedChars: number;
+	readonly totalEvents: number;
+	readonly lastUpdatedAt: number | undefined;
+}
+
+/** What a raw-SSE viewer or a report reads: a local capture, or a mirror of a remote session's. */
+export interface RawSseSource {
+	subscribe(listener: () => void): () => void;
+	snapshot(): RawSseDebugSnapshot;
+	toRawText(): string;
+}
+
+/** Starts watching a remote capture: feeds each delta to `sink`; the returned callable stops it. */
+export type RawSseWatch = (sink: (delta: RawSseDebugDelta) => void) => Promise<() => void | Promise<void>>;
 
 // Per-record char counts are stored in a parallel array (`#recordChars`) on
 // the buffer rather than stamped onto each record via a symbol property.
@@ -56,7 +80,7 @@ type TrimResult = { raw: string[]; truncated: boolean; originalChars: number; ch
 // the accounting matches the previous `countRecordChars` byte-for-byte (the
 // trailing +1 covers the record-level newline that `rawRecordText` appends in
 // `toRawText`).
-function countLines(lines: readonly string[]): number {
+function countChars(lines: readonly string[]): number {
 	let chars = 0;
 	for (let i = 0; i < lines.length; i++) chars += lines[i].length + 1;
 	return chars;
@@ -138,7 +162,7 @@ function compactToolLines(raw: readonly string[]): string[] | null {
 
 // Keeps the first and last portions of an over-budget event and drops the
 // middle, so leading fields (id/model/status) AND trailing fields
-// (usage/finish_reason) both stay visible. A `: op-debug-elided` comment
+// (usage/finish_reason) both stay visible. A `: omp-debug-elided` comment
 // marks the cut; split lines carry `…` at the cut edge.
 function headTailTrim(lines: string[], budget: number, elidedTotal: number): string[] {
 	const headBudget = budget >> 1;
@@ -163,7 +187,7 @@ function headTailTrim(lines: string[], budget: number, elidedTotal: number): str
 	}
 	tail.reverse();
 
-	let elided = elidedTotal - countLines(out) - countLines(tail);
+	let elided = elidedTotal - countChars(out) - countChars(tail);
 	if (i <= j) {
 		// lines[i..j] straddle the cut: keep a head slice of the first and a
 		// tail slice of the last (the same line when i === j).
@@ -175,48 +199,52 @@ function headTailTrim(lines: string[], budget: number, elidedTotal: number): str
 		const tailSlice = lines[j].slice(tailStart);
 		elided -= headSlice.length + tailSlice.length;
 		if (headSlice.length > 0) out.push(`${headSlice}…`);
-		out.push(`: op-debug-elided chars=${Math.max(0, elided)}`);
+		out.push(`: omp-debug-elided chars=${Math.max(0, elided)}`);
 		if (tailSlice.length > 0) out.push(`…${tailSlice}`);
 	} else if (elided > 0) {
-		out.push(`: op-debug-elided chars=${elided}`);
+		out.push(`: omp-debug-elided chars=${elided}`);
 	}
 	out.push(...tail);
 	return out;
 }
 
 // Trim pipeline for one SSE event:
-//   1. fits → return `raw` **by reference** (ownership contract at
-//      `RawSseDebugBuffer.recordEvent` below).
+//   1. fits → copy each line into independent string storage.
 //   2. over budget → compact tool schemas inside `data:` JSON payloads;
 //      if that alone fits, the payload stays parseable JSON.
 //   3. still over → head+tail trim (middle elided).
-// Any trimmed result ends with the `: op-debug-truncated` marker carrying
+// Any trimmed result ends with the `: omp-debug-truncated` marker carrying
 // the original size.
 function trimRawLines(raw: string[]): TrimResult {
-	const originalChars = countLines(raw);
+	const originalChars = countChars(raw);
 	if (originalChars <= MAX_RAW_SSE_EVENT_CHARS) {
-		return { raw, truncated: false, originalChars, chars: originalChars + 1 };
+		// The SSE parser slices lines from a decoded chunk. Even a short line can pin the entire chunk.
+		return { raw: raw.map(materializeString), truncated: false, originalChars, chars: originalChars + 1 };
 	}
 
 	const budget = MAX_RAW_SSE_EVENT_CHARS - TRIM_MARKER_RESERVE;
 	let lines = compactToolLines(raw) ?? raw;
-	const compactedChars = lines === raw ? originalChars : countLines(lines);
+	const compactedChars = lines === raw ? originalChars : countChars(lines);
 	if (compactedChars > budget) {
 		lines = headTailTrim(lines, budget, compactedChars);
 	} else if (lines === raw) {
 		lines = raw.slice();
 	}
-	lines.push(`: op-debug-truncated originalChars=${originalChars}`);
-	return { raw: lines, truncated: true, originalChars, chars: countLines(lines) + 1 };
+	// Kept windows outlive the incoming frame; detach them from its backing storage.
+	lines = lines.map(materializeString);
+	lines.push(`: omp-debug-truncated originalChars=${originalChars}`);
+	return { raw: lines, truncated: true, originalChars, chars: countChars(lines) + 1 };
 }
 
+/** Format a captured event timestamp as an ISO instant. */
 export function formatRawSseIsoTime(timestamp: number): string {
 	return new Date(timestamp).toISOString();
 }
 
+/** Encode response metadata as an SSE comment. */
 export function formatRawSseResponseComment(record: Extract<RawSseDebugRecord, { kind: "response" }>): string {
 	const fields = [
-		"op-response",
+		"omp-response",
 		`ts=${formatRawSseIsoTime(record.timestamp)}`,
 		`status=${record.status}`,
 		record.provider ? `provider=${record.provider}` : undefined,
@@ -228,6 +256,7 @@ export function formatRawSseResponseComment(record: Extract<RawSseDebugRecord, {
 	return `: ${fields.join(" ")}`;
 }
 
+/** Return wire-format lines for a captured record. */
 export function rawSseRecordLines(record: RawSseDebugRecord): string[] {
 	if (record.kind === "response") return [formatRawSseResponseComment(record)];
 	return record.raw;
@@ -242,19 +271,21 @@ function metadataTransport(response: ProviderResponseMetadata): string | undefin
 	return typeof value === "string" ? value : undefined;
 }
 
-export class RawSseDebugBuffer {
-	#records: RawSseDebugRecord[] = [];
+/** Bounded, observable capture of raw provider responses and SSE frames. */
+export class RawSseDebugBuffer implements RawSseSource {
+	#records: (RawSseDebugRecord | undefined)[] = [];
 	// Parallel to `#records`: `#recordChars[i]` is the precomputed char count
 	// for `#records[i]`. Kept in lockstep by `#append` (push both) and
-	// `#enforceLimits` (advance `#head` to evict, then `slice` both together
-	// when compacting). See the comment above the class for why this is a
-	// sidecar array instead of a per-record property.
+	// `#enforceLimits` (clear both slots and advance `#head` to evict, then
+	// `slice` both together when compacting). See the comment above the class
+	// for why this is a sidecar array instead of a per-record property.
 	#recordChars: number[] = [];
 	// Head-index ring over `#records`/`#recordChars`: index of the oldest live
-	// record. Eviction advances `#head` (amortized O(1)) rather than an O(n)
-	// front `shift()`; the dead `[0, #head)` prefix is reclaimed lazily by
-	// `#enforceLimits`. Live count is `#records.length - #head`; the live
-	// records are `#records[#head ..]`.
+	// record. Eviction clears the record's slot, so the record is freed at once,
+	// and advances `#head` (amortized O(1)) rather than an O(n) front `shift()`;
+	// the cleared `[0, #head)` prefix is reclaimed lazily by `#enforceLimits`.
+	// Live count is `#records.length - #head`; the live records are
+	// `#records[#head ..]`, and only the cleared slots before them are `undefined`.
 	#head = 0;
 	#totalChars = 0;
 	#droppedRecords = 0;
@@ -262,8 +293,14 @@ export class RawSseDebugBuffer {
 	#totalEvents = 0;
 	#lastUpdatedAt: number | undefined;
 	#nextSequence = 1;
+	#revision = 0;
 	#listeners = new Set<() => void>();
 	#emitScheduled = false;
+
+	/** Bumped on every change to the captured window (append, eviction, clear); equal revisions mean equal snapshots. */
+	get revision(): number {
+		return this.#revision;
+	}
 
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
@@ -285,14 +322,6 @@ export class RawSseDebugBuffer {
 		this.#append(record, formatRawSseResponseComment(record).length + 1);
 	}
 
-	// Ownership contract for `event.raw`:
-	//   The caller (`notifyRawSseEvent` in `packages/ai/src/utils/sse-debug.ts`)
-	//   hands us a freshly-allocated `string[]` per event and never retains,
-	//   mutates, or re-dispatches it.
-	//   That lets `trimRawLines` keep the array by reference instead of
-	//   cloning on every chunk — a measurable savings on the streaming hot
-	//   path. If a future observer-chain mutates the array, restore the
-	//   `raw.slice()` defensive copy inside `trimRawLines`.
 	recordEvent(event: RawSseEvent, model?: Model): void {
 		const trimmed = trimRawLines(event.raw);
 		this.#totalEvents += 1;
@@ -304,7 +333,8 @@ export class RawSseDebugBuffer {
 				provider: model?.provider,
 				model: model?.id,
 				api: model?.api,
-				event: event.event,
+				requestId: event.requestId,
+				event: event.event === null ? null : materializeString(event.event),
 				raw: trimmed.raw,
 				truncated: trimmed.truncated,
 				originalChars: trimmed.originalChars,
@@ -315,7 +345,8 @@ export class RawSseDebugBuffer {
 
 	snapshot(): RawSseDebugSnapshot {
 		return {
-			records: this.#records.slice(this.#head),
+			// Only the cleared slots before `#head` are `undefined`.
+			records: this.#records.slice(this.#head) as RawSseDebugRecord[],
 			droppedRecords: this.#droppedRecords,
 			droppedChars: this.#droppedChars,
 			totalEvents: this.#totalEvents,
@@ -326,22 +357,71 @@ export class RawSseDebugBuffer {
 	toRawText(): string {
 		// Reads the live window directly: `rawRecordText` only computes a string
 		// from each record, so no caller-visible mutation is possible. With a
-		// non-empty dead prefix we map a slice past `#head`; `#head === 0` (the
-		// common case) maps `#records` in place with no extra copy.
-		const live = this.#head === 0 ? this.#records : this.#records.slice(this.#head);
+		// non-empty cleared prefix we map a slice past `#head`; `#head === 0` (the
+		// common case, no cleared slot) maps `#records` in place with no extra copy.
+		const live = (this.#head === 0 ? this.#records : this.#records.slice(this.#head)) as RawSseDebugRecord[];
 		const body = live.map(rawRecordText).join("\n");
 		if (this.#droppedRecords === 0) return body;
-		const dropped = `: op-debug-dropped records=${this.#droppedRecords} chars=${this.#droppedChars}\n\n`;
+		const dropped = `: omp-debug-dropped records=${this.#droppedRecords} chars=${this.#droppedChars}\n\n`;
 		return body.length > 0 ? `${dropped}${body}` : dropped;
+	}
+
+	/** Private payload capture for one response, even if other requests' frames are interleaved or its headers were evicted. */
+	toRequestText(provider: string, requestId: string): string | undefined {
+		const lines: string[] = [];
+		let events = 0;
+		let truncated = 0;
+		for (let i = this.#head; i < this.#records.length; i++) {
+			const record = this.#records[i];
+			if (record?.provider !== provider || record.requestId !== requestId) continue;
+			if (record.kind === "event") {
+				events++;
+				if (record.truncated) truncated++;
+			}
+			lines.push(rawRecordText(record));
+		}
+		if (!events) return undefined;
+		return `: local-only payload capture; retained_events=${events} truncated_events=${truncated}\n\n${lines.join("\n")}`;
+	}
+
+	/** Records appended after `sequence` plus the buffer's counters, for a mirror to {@link apply}. */
+	since(sequence: number): RawSseDebugDelta {
+		const live = (this.#head === 0 ? this.#records : this.#records.slice(this.#head)) as RawSseDebugRecord[];
+		let start = live.length;
+		while (start > 0 && live[start - 1]!.sequence > sequence) start--;
+		return {
+			records: live.slice(start),
+			droppedRecords: this.#droppedRecords,
+			droppedChars: this.#droppedChars,
+			totalEvents: this.#totalEvents,
+			lastUpdatedAt: this.#lastUpdatedAt,
+		};
+	}
+
+	/** Append a delta captured on another thread, keeping each record's sequence and the home's counters. */
+	apply(delta: RawSseDebugDelta): void {
+		for (const record of delta.records) {
+			// The same accounting `#append` uses when the home thread captured the record.
+			const chars =
+				record.kind === "response" ? formatRawSseResponseComment(record).length + 1 : countChars(record.raw) + 1;
+			this.#push(record, chars);
+		}
+		if (delta.records.length > 0) {
+			this.#enforceLimits();
+			this.#revision += 1;
+		}
+		this.#droppedRecords = delta.droppedRecords;
+		this.#droppedChars = delta.droppedChars;
+		this.#totalEvents = delta.totalEvents;
+		this.#lastUpdatedAt = delta.lastUpdatedAt;
+		this.#emit();
 	}
 
 	/**
 	 * Drop every retained record and reset accounting. Called from
 	 * {@link AgentSession} teardown so a disposed (e.g. parked subagent) session
-	 * stops pinning captured wire frames — each trimmed record holds a
-	 * `slice()` of its parent SSE frame, which under JSC keeps the whole
-	 * multi-MB frame alive. Notifies subscribers so a live debug viewer redraws
-	 * empty.
+	 * releases its bounded captured wire records. Notifies subscribers so a live
+	 * debug viewer redraws empty.
 	 */
 	clear(): void {
 		this.#records = [];
@@ -352,28 +432,37 @@ export class RawSseDebugBuffer {
 		this.#droppedChars = 0;
 		this.#totalEvents = 0;
 		this.#lastUpdatedAt = undefined;
+		this.#revision += 1;
 		this.#emit();
 	}
 
 	#append(record: RawSseDebugRecord, chars: number): void {
+		this.#push(record, chars);
+		this.#enforceLimits();
+		this.#revision += 1;
+		this.#emit();
+	}
+
+	#push(record: RawSseDebugRecord, chars: number): void {
 		this.#records.push(record);
 		this.#recordChars.push(chars);
 		this.#totalChars += chars;
 		this.#lastUpdatedAt = record.timestamp;
-		this.#enforceLimits();
-		this.#emit();
 	}
 
 	#enforceLimits(): void {
 		while (this.#records.length - this.#head > MAX_RAW_SSE_EVENTS || this.#totalChars > MAX_RAW_SSE_CHARS) {
 			if (this.#records.length - this.#head === 0) break;
 			const chars = this.#recordChars[this.#head] ?? 0;
+			// Clear the slot now, so the evicted record does not stay reachable until the slice below.
+			this.#records[this.#head] = undefined;
+			this.#recordChars[this.#head] = 0;
 			this.#head += 1;
 			this.#totalChars = Math.max(0, this.#totalChars - chars);
 			this.#droppedRecords += 1;
 			this.#droppedChars += chars;
 		}
-		// Reclaim the consumed `[0, #head)` prefix once it grows large: one O(n)
+		// Reclaim the cleared `[0, #head)` prefix once it grows large: one O(n)
 		// memmove amortized over many O(1) evictions, bounding the backing arrays
 		// to ~2x the live window. `#head >= MAX_RAW_SSE_EVENTS` covers the
 		// full-record-count steady state; `#head > liveCount` covers a small live
@@ -417,25 +506,79 @@ export class RawSseDebugBuffer {
 	}
 }
 
-const globalFallbackBuffer = new RawSseDebugBuffer();
-const kRawSseDebugBuffer = Symbol("debug.rawSseBuffer");
-type OwnerWithBuffer = object & { rawSseDebugBuffer?: unknown; [kRawSseDebugBuffer]?: RawSseDebugBuffer };
+/**
+ * Main-thread mirror of a capture owned by another thread (a worker-homed
+ * session's). Watches the home only while something subscribes, so a focused
+ * session streams nothing extra until its raw view opens.
+ */
+export class RawSseMirror implements RawSseSource {
+	readonly #watch: RawSseWatch;
+	readonly #buffer = new RawSseDebugBuffer();
+	#subscribers = 0;
+	#stop: (() => void | Promise<void>) | undefined;
+	#starting = false;
+	#disposed = false;
 
-export function resolveRawSseDebugBuffer(owner?: object): RawSseDebugBuffer {
-	if (!owner) return globalFallbackBuffer;
-
-	const tagged = owner as OwnerWithBuffer;
-	const declared = tagged.rawSseDebugBuffer;
-	if (declared instanceof RawSseDebugBuffer) return declared;
-
-	const existing = tagged[kRawSseDebugBuffer];
-	if (existing) return existing;
-
-	const buffer = new RawSseDebugBuffer();
-	try {
-		tagged[kRawSseDebugBuffer] = buffer;
-	} catch {
-		// Non-extensible owner: caller gets a fresh buffer on each call.
+	constructor(watch: RawSseWatch) {
+		this.#watch = watch;
 	}
-	return buffer;
+
+	subscribe(listener: () => void): () => void {
+		const unsubscribe = this.#buffer.subscribe(listener);
+		this.#subscribers += 1;
+		if (this.#subscribers === 1) void this.#start();
+		let live = true;
+		return () => {
+			if (!live) return;
+			live = false;
+			unsubscribe();
+			this.#subscribers -= 1;
+			if (this.#subscribers === 0) this.#stopWatch();
+		};
+	}
+
+	snapshot(): RawSseDebugSnapshot {
+		return this.#buffer.snapshot();
+	}
+
+	toRawText(): string {
+		return this.#buffer.toRawText();
+	}
+
+	/** Stop watching the home and drop the mirrored capture (the session is gone). */
+	close(): void {
+		this.#disposed = true;
+		this.#stopWatch();
+		this.#buffer.clear();
+	}
+
+	async #start(): Promise<void> {
+		if (this.#disposed || this.#starting) return;
+		this.#starting = true;
+		try {
+			const stop = await this.#watch(delta => this.#buffer.apply(delta));
+			if (this.#disposed || this.#subscribers === 0) this.#callStop(stop);
+			else this.#stop = stop;
+		} catch (error) {
+			logger.warn("Raw SSE mirror failed to start watching", { error: String(error) });
+		} finally {
+			this.#starting = false;
+		}
+	}
+
+	#stopWatch(): void {
+		const stop = this.#stop;
+		this.#stop = undefined;
+		if (stop) this.#callStop(stop);
+	}
+
+	#callStop(stop: () => void | Promise<void>): void {
+		try {
+			void Promise.resolve(stop()).catch(error => {
+				logger.warn("Raw SSE mirror failed to stop watching", { error: String(error) });
+			});
+		} catch (error) {
+			logger.warn("Raw SSE mirror failed to stop watching", { error: String(error) });
+		}
+	}
 }

@@ -1,4 +1,4 @@
-import { removeSyncWithRetries } from "@openpaths/utils";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 export interface TempHomeState {
 	tempDir: string;

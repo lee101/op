@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Token-usage audit over the local op session corpus (~/.op/agent/sessions/).
+ * Token-usage audit over the local omp session corpus (~/.omp/agent/sessions/).
  *
  * Phase 1 (scan, no LLM): walks recent sessions, sums *real* per-request usage
  * (input/output/cacheRead/cacheWrite + nominal cost recorded in each assistant
@@ -9,7 +9,7 @@
  * failures, compactions).
  *
  * Phase 2 (classify): for the costliest sessions, builds a compact digest and
- * asks a small model (default: anthropic/claude-sonnet-4-6 via @openpaths/ai)
+ * asks a small model (default: anthropic/claude-sonnet-4-6 via @oh-my-pi/pi-ai)
  * to judge:
  *   a) session hygiene — multiple topics in one chat, missed handoff points,
  *   b) task-spawn quality — wasteful spawns, context-transfer failures,
@@ -22,8 +22,8 @@
  *   bun scripts/session-stats/audit.ts --folder Projects-pi --max-llm 6
  *   bun scripts/session-stats/audit.ts --json out.json
  *
- * Auth: resolves an API key for the classifier provider through op's auth
- * storage (~/.op/agent/agent.db: stored key, OAuth, or env var fallback).
+ * Auth: resolves an API key for the classifier provider through omp's auth
+ * storage (~/.omp/agent/agent.db: stored key, OAuth, or env var fallback).
  */
 
 import type { Dirent } from "node:fs";
@@ -39,14 +39,14 @@ import {
 	SqliteAuthCredentialStore,
 	type Tool,
 	type ToolCall,
-} from "@openpaths/ai";
-import { type GeneratedProvider, getBundledModel } from "@openpaths/catalog/models";
-import { getAgentDbPath, isEnoent } from "@openpaths/utils";
+} from "@oh-my-pi/pi-ai";
+import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
+import { getAgentDbPath, isEnoent } from "@oh-my-pi/pi-utils";
 import SYSTEM_PROMPT from "./audit-prompt.md" with { type: "text" };
 
-const SESSIONS_ROOT = path.join(os.homedir(), ".op", "agent", "sessions");
+const SESSIONS_ROOT = path.join(os.homedir(), ".omp", "agent", "sessions");
 const DEFAULT_MODEL = "anthropic/claude-sonnet-4-6";
-const CACHE_PATH = path.join(os.homedir(), ".op", "stats-audit-cache.json");
+const CACHE_PATH = path.join(os.homedir(), ".omp", "stats-audit-cache.json");
 
 // --------------------------------------------------------------------------
 // CLI
@@ -67,7 +67,7 @@ interface CliOptions {
 	noCache: boolean;
 }
 
-export function parseSince(raw: string): number {
+function parseSince(raw: string): number {
 	const m = /^(\d+)?\s*(h|d|w|mo|m)$/.exec(raw.trim());
 	if (!m) throw new Error(`invalid --since "${raw}" (use e.g. 12h, 3d, 1w, 1mo)`);
 	const n = m[1] ? Number.parseInt(m[1], 10) : 1;
@@ -106,7 +106,7 @@ function parseCli(argv: string[]): CliOptions {
 	});
 	if (values.help) {
 		console.log(
-			`session audit — token usage analysis over ~/.op/agent/sessions\n\n` +
+			`session audit — token usage analysis over ~/.omp/agent/sessions\n\n` +
 				`  --since <12h|3d|1w|1mo>  window by session mtime (default 1w)\n` +
 				`  --folder <substr>        only folders containing substring\n` +
 				`  --exclude <substr>       drop folders containing substring\n` +
@@ -117,7 +117,7 @@ function parseCli(argv: string[]): CliOptions {
 				`  --json <file>            write full machine-readable results\n` +
 				`  --digest-dir <dir>       dump per-session digests fed to the model\n` +
 				`  --session <substr>       classify sessions whose id/title matches (ignores --min-cost)\n` +
-				`  --no-cache               skip the verdict cache (~/.op/stats-audit-cache.json)\n` +
+				`  --no-cache               skip the verdict cache (~/.omp/stats-audit-cache.json)\n` +
 				`  --no-llm                 scan + report only\n` +
 				`  --limit <n>              scan at most n session groups (debug)`,
 		);
@@ -244,7 +244,7 @@ const TRUNCATED_RESULT_RE = /\[Output truncated - (\d+) tokens?\]/;
 
 /** Group key for repeated-read detection: keep `scheme://` URLs intact and
  * strip trailing line/raw selectors (`:50-200`, `:raw`, `:2-4:raw`, …). */
-export function normalizeReadPath(p: string): string {
+function normalizeReadPath(p: string): string {
 	let out = p;
 	for (;;) {
 		const next = out.replace(/:(?:raw|conflicts|[0-9][0-9+\-,]*)$/i, "");
@@ -307,7 +307,7 @@ interface PendingCall {
 	requestIndex: number;
 }
 
-export async function scanFile(filePath: string): Promise<FileScan | undefined> {
+async function scanFile(filePath: string): Promise<FileScan | undefined> {
 	let text: string;
 	try {
 		text = await Bun.file(filePath).text();
@@ -623,6 +623,7 @@ async function mapPool<T, R>(
 	limit: number,
 	fn: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const out = new Array<R>(items.length);
 	let next = 0;
 	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -998,18 +999,13 @@ interface Classifier {
 }
 
 async function openClassifier(modelSpec: string): Promise<Classifier> {
-	const slash = modelSpec.indexOf("/");
-	if (slash <= 0) throw new Error(`--model must be <provider>/<model-id>, got "${modelSpec}"`);
-	const provider = modelSpec.slice(0, slash);
-	const modelId = modelSpec.slice(slash + 1);
-	const model = getBundledModel(provider as GeneratedProvider, modelId);
-	if (!model) throw new Error(`unknown model "${modelSpec}" (not in bundled catalog)`);
+	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	const storage = new AuthStorage(store);
-	await storage.reload();
-	const apiKey = await storage.getApiKey(provider);
+	await storage.credentials.reload();
+	const apiKey = await storage.keys.get(provider);
 	if (!apiKey) {
-		throw new Error(`no credentials for provider "${provider}" (op login or env var required)`);
+		throw new Error(`no credentials for provider "${provider}" (omp login or env var required)`);
 	}
 	return { model, apiKey };
 }

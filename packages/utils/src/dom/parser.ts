@@ -1,6 +1,58 @@
 import { Document, type DocumentFragment, Element, Text } from "./core";
 
-const RAW_TEXT_ELEMENTS: Record<string, true> = { script: true, style: true };
+/** Closing-tag patterns for raw-text elements, reused across parses (callers reset `lastIndex`). */
+const RAW_TEXT_CLOSE: Record<string, RegExp> = { script: /<\/script\s*>/gi, style: /<\/style\s*>/gi };
+/** Closing-tag patterns for HTML RCDATA elements: text up to the close tag, entities decoded, no tags. */
+const RCDATA_CLOSE: Record<string, RegExp> = { textarea: /<\/textarea\s*>/gi, title: /<\/title\s*>/gi };
+const DOCTYPE_PATTERN = /<!doctype\b/iy;
+const TAG_NAME_PATTERN = /[^\s/>]+/y;
+const ATTRIBUTE_NAME_PATTERN = /[^\s=/>]+/y;
+const UNQUOTED_VALUE_PATTERN = /[^\s>]+/y;
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+/** SVG element names the parser restores the case of, keyed lowercase (HTML spec, "adjust SVG tag names"). */
+const SVG_TAG_NAMES = new Map(
+	[
+		"altGlyph",
+		"altGlyphDef",
+		"altGlyphItem",
+		"animateColor",
+		"animateMotion",
+		"animateTransform",
+		"clipPath",
+		"feBlend",
+		"feColorMatrix",
+		"feComponentTransfer",
+		"feComposite",
+		"feConvolveMatrix",
+		"feDiffuseLighting",
+		"feDisplacementMap",
+		"feDistantLight",
+		"feDropShadow",
+		"feFlood",
+		"feFuncA",
+		"feFuncB",
+		"feFuncG",
+		"feFuncR",
+		"feGaussianBlur",
+		"feImage",
+		"feMerge",
+		"feMergeNode",
+		"feMorphology",
+		"feOffset",
+		"fePointLight",
+		"feSpecularLighting",
+		"feSpotLight",
+		"feTile",
+		"feTurbulence",
+		"foreignObject",
+		"glyphRef",
+		"linearGradient",
+		"radialGradient",
+		"textPath",
+	].map(name => [name.toLowerCase(), name]),
+);
+
 const VOID_ELEMENTS: Record<string, true> = {
 	area: true,
 	base: true,
@@ -172,9 +224,12 @@ const NAMED_ENTITIES: Record<string, string> = {
 	yen: "¥",
 };
 
+const ENTITY_PATTERN = /&(#(?:x[0-9a-f]+|\d+)|[a-z][a-z0-9]+);/gi;
+
 /** Decode common named entities and all valid numeric character references. */
 export function decodeEntities(value: string): string {
-	return value.replace(/&(#(?:x[0-9a-f]+|\d+)|[a-z][a-z0-9]+);/gi, (whole, entity: string) => {
+	if (!value.includes("&")) return value;
+	return value.replace(ENTITY_PATTERN, (whole, entity: string) => {
 		if (entity[0] !== "#") return NAMED_ENTITIES[entity] ?? NAMED_ENTITIES[entity.toLowerCase()] ?? whole;
 		const hexadecimal = entity[1]?.toLowerCase() === "x";
 		const codePoint = Number.parseInt(entity.slice(hexadecimal ? 2 : 1), hexadecimal ? 16 : 10);
@@ -210,7 +265,8 @@ function parseStartTag(
 ): { name: string; attributes: Array<[string, string]>; selfClosing: boolean } | null {
 	let index = 0;
 	while (/\s/.test(source[index] ?? "")) index++;
-	const nameMatch = /^[^\s/>]+/.exec(source.slice(index));
+	TAG_NAME_PATTERN.lastIndex = index;
+	const nameMatch = TAG_NAME_PATTERN.exec(source);
 	if (!nameMatch) return null;
 	const name = nameMatch[0].toLowerCase();
 	index += nameMatch[0].length;
@@ -222,7 +278,8 @@ function parseStartTag(
 			selfClosing = true;
 			break;
 		}
-		const attributeMatch = /^[^\s=/>]+/.exec(source.slice(index));
+		ATTRIBUTE_NAME_PATTERN.lastIndex = index;
+		const attributeMatch = ATTRIBUTE_NAME_PATTERN.exec(source);
 		if (!attributeMatch) break;
 		const attributeName = attributeMatch[0];
 		index += attributeMatch[0].length;
@@ -243,7 +300,8 @@ function parseStartTag(
 					index = end + 1;
 				}
 			} else {
-				const valueMatch = /^[^\s>]+/.exec(source.slice(index));
+				UNQUOTED_VALUE_PATTERN.lastIndex = index;
+				const valueMatch = UNQUOTED_VALUE_PATTERN.exec(source);
 				value = valueMatch?.[0] ?? "";
 				index += value.length;
 			}
@@ -266,7 +324,8 @@ function closeOptionalElements(stack: Element[], incoming: string): void {
 	if (closeable?.includes(current.localName)) stack.pop();
 }
 
-function parseInto(html: string, document: Document, root: Document | DocumentFragment, contextTag?: string): void {
+/** Parse markup, appending the resulting nodes to `root` (a document, fragment, or element). */
+export function parseInto(html: string, document: Document, root: Document | DocumentFragment | Element): void {
 	const stack: Element[] = [];
 	const xmlLike = root instanceof Document && /^\s*(?:<\?xml[\s\S]*?\?>\s*)?<(?:feed|rss)\b/i.test(html);
 	let parent: Document | DocumentFragment | Element = root;
@@ -286,7 +345,7 @@ function parseInto(html: string, document: Document, root: Document | DocumentFr
 			index = end;
 			continue;
 		}
-		if (/^<!doctype\b/i.test(html.slice(index))) {
+		if (html[index + 1] === "!" && isDoctypeAt(html, index)) {
 			const end = html.indexOf(">", index + 2);
 			index = end < 0 ? html.length : end + 1;
 			continue;
@@ -325,40 +384,70 @@ function parseInto(html: string, document: Document, root: Document | DocumentFr
 		}
 		closeOptionalElements(stack, parsed.name);
 		parent = stack[stack.length - 1] ?? root;
+		// The root itself never supplies a namespace: fragments and documents are namespace-less, and
+		// element roots (innerHTML) parse their top-level nodes as HTML like a detached fragment would.
 		const namespace =
-			parent instanceof Element && parent.namespaceURI === "http://www.w3.org/2000/svg"
-				? "http://www.w3.org/2000/svg"
-				: parsed.name === "svg"
-					? "http://www.w3.org/2000/svg"
-					: "http://www.w3.org/1999/xhtml";
-		const element = document.createElementNS(namespace, parsed.name);
+			(parent !== root && parent instanceof Element && parent.namespaceURI === SVG_NAMESPACE) ||
+			parsed.name === "svg"
+				? SVG_NAMESPACE
+				: HTML_NAMESPACE;
+		const element = document.createElementNS(
+			namespace,
+			namespace === SVG_NAMESPACE ? (SVG_TAG_NAMES.get(parsed.name) ?? parsed.name) : parsed.name,
+		);
 		for (let attributeIndex = parsed.attributes.length - 1; attributeIndex >= 0; attributeIndex--) {
 			const [name, value] = parsed.attributes[attributeIndex];
 			element.setAttribute(name, value);
 		}
 		parent.appendChild(element);
 		index = end + 1;
-		if (RAW_TEXT_ELEMENTS[parsed.name] && !parsed.selfClosing) {
-			const closePattern = new RegExp(`</${parsed.name}\\s*>`, "ig");
-			closePattern.lastIndex = index;
-			const match = closePattern.exec(html);
-			const rawEnd = match?.index ?? html.length;
-			element.appendChild(new Text(html.slice(index, rawEnd), document));
-			index = match ? closePattern.lastIndex : html.length;
+		if (RAW_TEXT_CLOSE[parsed.name] && !parsed.selfClosing) {
+			// Prototype keys (e.g. `<constructor>`) were historically treated as raw text too; keep that.
+			const closePattern = Object.hasOwn(RAW_TEXT_CLOSE, parsed.name)
+				? RAW_TEXT_CLOSE[parsed.name]
+				: new RegExp(`</${parsed.name}\\s*>`, "ig");
+			const [text, next] = readUntilClose(html, index, closePattern);
+			element.appendChild(new Text(text, document));
+			index = next;
 			continue;
 		}
-		if (!VOID_ELEMENTS[parsed.name] && !(namespace === "http://www.w3.org/2000/svg" && parsed.selfClosing)) {
+		// Feeds keep XML parsing (CDATA titles) and SVG `<title>` holds child elements, so only HTML-namespace
+		// elements of an HTML document get RCDATA treatment.
+		if (!xmlLike && namespace === HTML_NAMESPACE && Object.hasOwn(RCDATA_CLOSE, parsed.name) && !parsed.selfClosing) {
+			const [text, next] = readUntilClose(html, index, RCDATA_CLOSE[parsed.name]);
+			if (text) element.appendChild(new Text(decodeEntities(text), document));
+			index = next;
+			continue;
+		}
+		// Feed documents follow XML rules: only an explicit `/>` closes immediately, so RSS `<link>url</link>`
+		// keeps its text instead of being treated as an HTML void element.
+		const isVoid = xmlLike
+			? parsed.selfClosing
+			: VOID_ELEMENTS[parsed.name] || (namespace === SVG_NAMESPACE && parsed.selfClosing);
+		if (!isVoid) {
 			stack.push(element);
 			parent = element;
 		}
 	}
-	void contextTag;
 }
 
-/** Parse markup into a document fragment. */
-export function parseFragment(html: string, document: Document, contextTag?: string): DocumentFragment {
+/** Read the text from `index` up to the next `closePattern` match (or EOF); returns it and the index past the close tag. */
+function readUntilClose(html: string, index: number, closePattern: RegExp): [text: string, next: number] {
+	closePattern.lastIndex = index;
+	const match = closePattern.exec(html);
+	if (!match) return [html.slice(index), html.length];
+	return [html.slice(index, match.index), closePattern.lastIndex];
+}
+
+function isDoctypeAt(html: string, index: number): boolean {
+	DOCTYPE_PATTERN.lastIndex = index;
+	return DOCTYPE_PATTERN.test(html);
+}
+
+/** Parse markup into a document fragment. `_contextTag` is accepted for compatibility and ignored. */
+export function parseFragment(html: string, document: Document, _contextTag?: string): DocumentFragment {
 	const fragment = document.createDocumentFragment();
-	parseInto(html, document, fragment, contextTag);
+	parseInto(html, document, fragment);
 	return fragment;
 }
 

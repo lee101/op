@@ -1,30 +1,64 @@
 /**
- * GitHub Copilot OAuth flow (opencode OAuth app)
+ * GitHub Copilot OAuth flow (OpenCode OAuth app, minimal read:user grant).
+ *
+ * The device flow intentionally uses the OpenCode app identity rather than
+ * the official Copilot CLI app: GitHub renders each app's existing per-user
+ * grant (Existing access) on the consent page, and Enterprise orgs that
+ * restrict OAuth apps block the CLI app's broad historic grant
+ * (repo/gist/codespace) no matter what scope this request asks for
+ * (issue #11275). API request identity still mimics the Copilot CLI via
+ * COPILOT_API_HEADERS. Enterprise domains keep the GitHub-owned Copilot CLI
+ * client: private instances run their own OAuth registry and reject the
+ * github.com-registered OpenCode client.
  */
 import { scheduler } from "node:timers/promises";
-import { getBundledModels } from "@openpaths/catalog/models";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	COPILOT_API_HEADERS,
-	discoverGitHubCopilotApiEndpoint,
+	COPILOT_CHAT_INTEGRATION_ID,
+	discoverGitHubCopilotAccount,
 	getGitHubCopilotBaseUrl,
 	isPublicGitHubHost,
+	normalizeCopilotIntegrationId,
 	normalizeDomain,
 	normalizeGitHubCopilotEnterpriseDomain,
-	OPENCODE_HEADERS,
-} from "@openpaths/catalog/wire/github-copilot";
+} from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import {
+	resolveCopilotIntegrationIdOverride,
+	wrapFetchForCopilotFallback,
+} from "../../providers/github-copilot-headers";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
-import type { OAuthCredentials } from "./types";
+import { fetchOkJson } from "../../utils/fetch-json";
+import type { OAuthController, OAuthCredentials, OAuthPrompt } from "./types";
 
-const CLIENT_ID = "Ov23li8tweQw6odWQebz";
+const OPENCODE_CLIENT_ID = "Ov23li8tweQw6odWQebz";
+const COPILOT_CLI_CLIENT_ID = "Ov23ctDVkRmgkPke0Mmm";
+
+/**
+ * OAuth client for the device flow. Public github.com uses the minimal-grant
+ * OpenCode app (narrow consent, issue #11275); private GitHub Enterprise
+ * instances run their own OAuth registry, which does not know that github.com
+ * registration, so they keep the GitHub-owned Copilot CLI client.
+ */
+function resolveOAuthClientId(domain: string): string {
+	return isPublicGitHubHost(domain) ? OPENCODE_CLIENT_ID : COPILOT_CLI_CLIENT_ID;
+}
+const OAUTH_SCOPE = "read:user";
+const OAUTH_HEADERS = {
+	Accept: "application/json",
+	"Content-Type": "application/x-www-form-urlencoded",
+	"User-Agent": "copilot-developer-action/0.0.1",
+} as const;
 
 const INITIAL_POLL_INTERVAL_MULTIPLIER = 1.2;
 const SLOW_DOWN_POLL_INTERVAL_MULTIPLIER = 1.4;
 
 type GitHubCopilotLoginOptions = {
 	onAuth: (url: string, instructions?: string) => void;
-	onPrompt: (prompt: { message: string; placeholder?: string; allowEmpty?: boolean }) => Promise<string>;
+	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 	onProgress?: (message: string) => void;
+	copilotIntegrationId?: unknown;
 	signal?: AbortSignal;
 	pollIntervalFloorMs?: number;
 	pollIntervalScaleMs?: number;
@@ -60,33 +94,16 @@ function getUrls(domain: string): {
 	};
 }
 
-async function fetchJson(url: string, init: RequestInit, fetchImpl: FetchImpl): Promise<unknown> {
-	const response = await fetchImpl(url, init);
-	if (!response.ok) {
-		const text = await response.text();
-		throw new AIError.ProviderHttpError(`${response.status} ${response.statusText}: ${text}`, response.status);
-	}
-	return response.json();
-}
-
 async function startDeviceFlow(domain: string, fetchImpl: FetchImpl): Promise<DeviceCodeResponse> {
 	const urls = getUrls(domain);
-	const data = await fetchJson(
-		urls.deviceCodeUrl,
-		{
-			method: "POST",
-			headers: {
-				Accept: "application/json",
-				"Content-Type": "application/json",
-				...OPENCODE_HEADERS,
-			},
-			body: JSON.stringify({
-				client_id: CLIENT_ID,
-				scope: "read:user",
-			}),
-		},
-		fetchImpl,
-	);
+	const data = await fetchOkJson(fetchImpl, urls.deviceCodeUrl, {
+		method: "POST",
+		headers: OAUTH_HEADERS,
+		body: new URLSearchParams({
+			client_id: resolveOAuthClientId(domain),
+			scope: OAUTH_SCOPE,
+		}),
+	});
 
 	if (!data || typeof data !== "object") {
 		throw new AIError.OAuthError("Invalid device code response", { kind: "validation", provider: "github-copilot" });
@@ -149,23 +166,15 @@ async function pollForGitHubAccessToken(
 			throw new AIError.LoginCancelledError();
 		}
 
-		const raw = await fetchJson(
-			urls.accessTokenUrl,
-			{
-				method: "POST",
-				headers: {
-					Accept: "application/json",
-					"Content-Type": "application/json",
-					...OPENCODE_HEADERS,
-				},
-				body: JSON.stringify({
-					client_id: CLIENT_ID,
-					device_code: deviceCode,
-					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-				}),
-			},
-			fetchImpl,
-		);
+		const raw = await fetchOkJson(fetchImpl, urls.accessTokenUrl, {
+			method: "POST",
+			headers: OAUTH_HEADERS,
+			body: new URLSearchParams({
+				client_id: resolveOAuthClientId(domain),
+				device_code: deviceCode,
+				grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+			}),
+		});
 
 		if (raw && typeof raw === "object" && typeof (raw as DeviceTokenSuccessResponse).access_token === "string") {
 			return (raw as DeviceTokenSuccessResponse).access_token;
@@ -210,7 +219,8 @@ const FAR_FUTURE_MS = Date.now() + 10 * 365.25 * 24 * 60 * 60 * 1000;
 
 /**
  * Refresh GitHub Copilot token.
- * With the opencode OAuth flow, the GitHub token is used directly — no JWT exchange needed.
+ * GitHub OAuth tokens from both the OpenCode app and the Copilot CLI app
+ * remain directly usable, so existing logins need no token exchange or migration.
  */
 export function refreshGitHubCopilotToken(
 	refreshToken: string,
@@ -226,6 +236,10 @@ export function refreshGitHubCopilotToken(
 	};
 }
 
+export async function refreshGitHubCopilotHook(credentials: OAuthCredentials): Promise<OAuthCredentials> {
+	return refreshGitHubCopilotToken(credentials.refresh, credentials.enterpriseUrl, credentials.apiEndpoint);
+}
+
 /**
  * Enable a model for the user's GitHub Copilot account.
  * This is required for some models (like Claude, Grok) before they can be used.
@@ -236,6 +250,7 @@ async function enableGitHubCopilotModel(
 	fetchImpl: FetchImpl,
 	enterpriseDomain: string | undefined,
 	apiEndpoint: string | undefined,
+	integrationId?: string,
 ): Promise<boolean> {
 	const baseUrl = apiEndpoint ?? getGitHubCopilotBaseUrl(enterpriseDomain);
 	const url = `${baseUrl}/models/${modelId}/policy`;
@@ -247,8 +262,10 @@ async function enableGitHubCopilotModel(
 				"Content-Type": "application/json",
 				Authorization: `Bearer ${token}`,
 				...COPILOT_API_HEADERS,
-				"openai-intent": "chat-policy",
-				"x-interaction-type": "chat-policy",
+				"Copilot-Integration-Id": integrationId ?? COPILOT_CHAT_INTEGRATION_ID,
+				"Openai-Intent": "chat-policy",
+				"X-Initiator": "user",
+				"X-Interaction-Type": "chat-policy",
 			},
 			body: JSON.stringify({ state: "enabled" }),
 		});
@@ -268,16 +285,24 @@ async function enableAllGitHubCopilotModels(
 	apiEndpoint: string | undefined,
 	fetchImpl: FetchImpl,
 	onProgress?: (model: string, success: boolean) => void,
+	integrationId?: unknown,
 ): Promise<void> {
-	// Synthesized catalog variants (Copilot long-context `-1m` entries) share
-	// the upstream model id; enable each wire id exactly once.
 	const wireModelIds = [...new Set(getBundledModels("github-copilot").map(model => model.requestModelId ?? model.id))];
+	const resolvedId = normalizeCopilotIntegrationId(integrationId) ?? resolveCopilotIntegrationIdOverride();
+	const copilotFetch = wrapFetchForCopilotFallback(fetchImpl, true, resolvedId);
 	const BATCH_SIZE = 5;
 	for (let i = 0; i < wireModelIds.length; i += BATCH_SIZE) {
 		const batch = wireModelIds.slice(i, i + BATCH_SIZE);
 		await Promise.all(
 			batch.map(async modelId => {
-				const success = await enableGitHubCopilotModel(token, modelId, fetchImpl, enterpriseDomain, apiEndpoint);
+				const success = await enableGitHubCopilotModel(
+					token,
+					modelId,
+					copilotFetch,
+					enterpriseDomain,
+					apiEndpoint,
+					resolvedId,
+				);
 				onProgress?.(modelId, success);
 			}),
 		);
@@ -330,19 +355,41 @@ export async function loginGitHubCopilot(options: GitHubCopilotLoginOptions): Pr
 		options.pollIntervalScaleMs,
 	);
 
-	const apiEndpoint = await discoverGitHubCopilotApiEndpoint(githubAccessToken, fetchImpl);
+	const account = await discoverGitHubCopilotAccount(githubAccessToken, fetchImpl);
+	const apiEndpoint = account.apiEndpoint;
 
-	// With opencode OAuth, the GitHub token is used directly for all API requests
+	// Keep storing the GitHub token directly so credentials minted by the
+	// Copilot CLI OAuth app remain valid alongside new OpenCode app logins.
 	const credentials: OAuthCredentials = {
 		refresh: githubAccessToken,
 		access: githubAccessToken,
 		expires: FAR_FUTURE_MS,
 		enterpriseUrl: enterpriseDomain ?? undefined,
 		apiEndpoint,
+		...(account.tokenBasedBilling === undefined ? {} : { tokenBasedBilling: account.tokenBasedBilling }),
 	};
 
 	// Enable all models after successful login
 	options.onProgress?.("Enabling models...");
-	await enableAllGitHubCopilotModels(githubAccessToken, enterpriseDomain ?? undefined, apiEndpoint, fetchImpl);
+	await enableAllGitHubCopilotModels(
+		githubAccessToken,
+		enterpriseDomain ?? undefined,
+		apiEndpoint,
+		fetchImpl,
+		undefined,
+		options.copilotIntegrationId,
+	);
 	return credentials;
+}
+
+export async function loginGitHubCopilotHook(callbacks: OAuthController): Promise<OAuthCredentials> {
+	const onPrompt = callbacks.onPrompt;
+	if (!onPrompt) throw new AIError.OnPromptRequiredError("GitHub Copilot");
+	return loginGitHubCopilot({
+		onAuth: (url, instructions) => callbacks.onAuth?.({ url, instructions }),
+		onPrompt,
+		onProgress: callbacks.onProgress,
+		signal: callbacks.signal,
+		fetch: callbacks.fetch,
+	});
 }

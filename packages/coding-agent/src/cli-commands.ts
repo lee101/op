@@ -8,17 +8,39 @@
  * `launch` — see #1496 for the original "args silently leak to the LLM"
  * regression that motivated the split.
  */
-import type { CommandEntry } from "@openpaths/utils/cli";
+import type { CommandEntry } from "@oh-my-pi/pi-utils/cli";
 import * as commandHelp from "./cli/command-help";
-import { flagConsumesValue } from "./cli/flag-tables";
-import { launchHelp } from "./commands/launch-help";
+import {
+	EXTENSION_SHADOWABLE_STRING_FLAGS,
+	flagConsumesValue,
+	OPTIONAL_VALUE_FLAGS,
+	STRING_VALUE_FLAGS,
+	VALUELESS_FLAGS,
+} from "./cli/flag-tables";
+import type * as LaunchHelp from "./commands/launch-help";
+
+function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
+	const module: typeof LaunchHelp = require("./commands/launch-help");
+	return module.launchHelp;
+}
 
 export const commands: CommandEntry[] = [
-	{ name: "launch", load: () => import("./commands/launch").then(m => m.default), help: launchHelp },
+	{
+		name: "launch",
+		load: () => import("./commands/launch").then(m => m.default),
+		get help() {
+			return loadLaunchHelp();
+		},
+	},
 	{
 		name: "acp",
 		load: () => import("./commands/acp").then(m => m.default),
 		help: commandHelp.acpHelp,
+	},
+	{
+		name: "auth",
+		load: () => import("./commands/auth").then(m => m.default),
+		help: commandHelp.authHelp,
 	},
 	{
 		name: "auth-broker",
@@ -36,6 +58,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.agentsHelp,
 	},
 	{
+		name: "anonymize",
+		load: () => import("./commands/anonymize").then(m => m.default),
+		help: commandHelp.anonymizeHelp,
+	},
+	{
 		name: "bench",
 		load: () => import("./commands/bench").then(m => m.default),
 		help: commandHelp.benchHelp,
@@ -49,6 +76,13 @@ export const commands: CommandEntry[] = [
 		name: "cleanse",
 		load: () => import("./commands/cleanse").then(m => m.default),
 		help: commandHelp.cleanseHelp,
+	},
+	{
+		name: "collab",
+		// Keep implementation imports behind the command boundary: this table is
+		// also imported before profile bootstrap and by native-free worker entries.
+		load: () => import("./commands/collab").then(m => m.default),
+		help: commandHelp.collabHelp,
 	},
 	{
 		name: "commit",
@@ -76,9 +110,19 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.configHelp,
 	},
 	{
+		name: "debug",
+		load: () => import("./commands/debug").then(m => m.default),
+		help: commandHelp.debugHelp,
+	},
+	{
 		name: "dry-balance",
 		load: () => import("./commands/dry-balance").then(m => m.default),
 		help: commandHelp.dryBalanceHelp,
+	},
+	{
+		name: "find",
+		load: () => import("./commands/find").then(m => m.default),
+		help: commandHelp.findHelp,
 	},
 	{
 		name: "gc",
@@ -96,9 +140,35 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.galleryHelp,
 	},
 	{
+		name: "git",
+		load: () => import("./commands/git").then(m => m.default),
+		help: commandHelp.gitHelp,
+	},
+	{
 		name: "grievances",
 		load: () => import("./commands/grievances").then(m => m.default),
 		help: commandHelp.grievancesHelp,
+	},
+	{
+		name: "images",
+		load: () => import("./commands/images").then(m => m.default),
+		aliases: ["img"],
+		help: commandHelp.imagesHelp,
+	},
+	{
+		name: "if-bench",
+		load: () => import("./commands/if-bench").then(m => m.default),
+		help: commandHelp.ifBenchHelp,
+	},
+	{
+		name: "wm-bench",
+		load: () => import("./commands/wm-bench").then(m => m.default),
+		help: commandHelp.wmBenchHelp,
+	},
+	{
+		name: "size-bench",
+		load: () => import("./commands/size-bench").then(m => m.default),
+		help: commandHelp.sizeBenchHelp,
 	},
 	{
 		name: "install",
@@ -111,14 +181,35 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.joinHelp,
 	},
 	{
+		name: "login",
+		load: () => import("./commands/login").then(m => m.default),
+		help: commandHelp.loginHelp,
+	},
+	{
 		name: "models",
 		load: () => import("./commands/models").then(m => m.default),
 		help: commandHelp.modelsHelp,
 	},
 	{
+		name: "mv",
+		load: () => import("./commands/mv").then(m => m.default),
+		help: commandHelp.mvHelp,
+	},
+	{
 		name: "plugin",
 		load: () => import("./commands/plugin").then(m => m.default),
+		aliases: ["plugins"],
 		help: commandHelp.pluginHelp,
+	},
+	{
+		name: "predict",
+		load: () => import("./commands/predict").then(m => m.default),
+		help: commandHelp.predictHelp,
+	},
+	{
+		name: "ps",
+		load: () => import("./commands/ps").then(m => m.default),
+		help: commandHelp.psHelp,
 	},
 	{
 		name: "say",
@@ -126,9 +217,29 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.sayHelp,
 	},
 	{
+		name: "clip",
+		load: () => import("./commands/clip").then(m => m.default),
+		help: commandHelp.clipHelp,
+	},
+	{
+		name: "play",
+		load: () => import("./commands/play").then(m => m.default),
+		help: commandHelp.playHelp,
+	},
+	{
 		name: "share",
 		load: () => import("./commands/share").then(m => m.default),
 		help: commandHelp.shareHelp,
+	},
+	{
+		name: "secrets",
+		load: () => import("./commands/secrets").then(m => m.default),
+		help: commandHelp.secretsHelp,
+	},
+	{
+		name: "session",
+		load: () => import("./commands/session").then(m => m.default),
+		help: commandHelp.sessionHelp,
 	},
 	{
 		name: "setup",
@@ -140,10 +251,49 @@ export const commands: CommandEntry[] = [
 		load: () => import("./commands/shell").then(m => m.default),
 		help: commandHelp.shellHelp,
 	},
+	// `cli.ts` runs these before the command framework (raw argv passthrough);
+	// the entries list them in `omp --help` and the completions.
+	{
+		name: "zsh",
+		load: () => import("./commands/native-shell").then(m => m.Zsh),
+		help: commandHelp.nativeShellHelp("zsh"),
+	},
+	{
+		name: "bash",
+		load: () => import("./commands/native-shell").then(m => m.Bash),
+		help: commandHelp.nativeShellHelp("bash"),
+	},
+	{
+		name: "sh",
+		load: () => import("./commands/native-shell").then(m => m.Sh),
+		help: commandHelp.nativeShellHelp("sh"),
+	},
 	{
 		name: "read",
 		load: () => import("./commands/read").then(m => m.default),
 		help: commandHelp.readHelp,
+	},
+	{
+		name: "render",
+		load: () => import("./commands/render").then(m => m.default),
+		help: commandHelp.renderHelp,
+	},
+	{
+		name: "render-system",
+		load: () => import("./commands/render-system").then(m => m.default),
+		help: commandHelp.renderSystemHelp,
+	},
+	{
+		name: "skill",
+		load: () => import("./commands/skill").then(m => m.default),
+		aliases: ["skills"],
+		help: commandHelp.skillHelp,
+	},
+	{
+		name: "spot",
+		load: () => import("./commands/spot").then(m => m.default),
+		aliases: ["spotlight"],
+		help: commandHelp.spotHelp,
 	},
 	{
 		name: "ssh",
@@ -154,6 +304,11 @@ export const commands: CommandEntry[] = [
 		name: "stats",
 		load: () => import("./commands/stats").then(m => m.default),
 		help: commandHelp.statsHelp,
+	},
+	{
+		name: "stream",
+		load: () => import("./commands/stream").then(m => m.default),
+		help: commandHelp.streamHelp,
 	},
 	{
 		name: "update",
@@ -176,6 +331,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.tokenHelp,
 	},
 	{
+		name: "toks",
+		load: () => import("./commands/toks").then(m => m.default),
+		help: commandHelp.toksHelp,
+	},
+	{
 		name: "ttsr",
 		load: () => import("./commands/ttsr").then(m => m.default),
 		help: commandHelp.ttsrHelp,
@@ -189,41 +349,58 @@ export const commands: CommandEntry[] = [
 	{
 		name: "search",
 		load: () => import("./commands/web-search").then(m => m.default),
-		aliases: ["q"],
+		aliases: ["q", "web-search"],
 		help: commandHelp.searchHelp,
 	},
 ];
 
+const SUBCOMMAND_NAMES = new Set<string>();
+for (const command of commands) {
+	SUBCOMMAND_NAMES.add(command.name);
+	if (command.aliases) {
+		for (const alias of command.aliases) SUBCOMMAND_NAMES.add(alias);
+	}
+}
+
+/** Commands that accept launch-global flags before their command token. */
+export const LAUNCH_FLAG_COMMANDS: Readonly<Record<string, true>> = { launch: true, acp: true };
+
+/** Whether a token names a registered top-level command or alias. */
+export function isSubcommand(first: string | undefined): boolean {
+	if (!first || first.startsWith("-") || first.startsWith("@")) return false;
+	return SUBCOMMAND_NAMES.has(first);
+}
+
 // Documented-looking plugin/marketplace verbs that are NOT registered top-level
-// commands. Without a guard `resolveCliArgv` rewrites e.g. `op marketplace add
-// xyz` to `op launch marketplace add xyz`, silently forwarding the argv to the
+// commands. Without a guard `resolveCliArgv` rewrites e.g. `omp marketplace add
+// xyz` to `omp launch marketplace add xyz`, silently forwarding the argv to the
 // model as a prompt instead of managing plugins (#4845; same class as the
 // `list`/`remove` leak fixed in #2935 and the `install` leak in #1496/#1498).
-// The real commands live under `op plugin <action>`; each entry maps a verb to
+// The real commands live under `omp plugin <action>`; each entry maps a verb to
 // a hint pointing there. See {@link reservedTopLevelWordMessage} for when a hint
 // fires vs. when the argv still falls through to `launch`.
 const RESERVED_TOP_LEVEL_WORDS: Record<string, string> = {
 	extensions:
-		'`op extensions` is not a management command. Use `op plugin list` / `op plugin install`, or run `op launch extensions` if you meant to send "extensions" as a prompt.',
-	list: '`op list` is not a top-level command. Use `op plugin list` to list installed plugins, or run `op launch list` if you meant to send "list" as a prompt.',
+		'`omp extensions` is not a management command. Use `omp plugin list` / `omp plugin install`, or run `omp launch extensions` if you meant to send "extensions" as a prompt.',
+	list: '`omp list` is not a top-level command. Use `omp plugin list` to list installed plugins, or run `omp launch list` if you meant to send "list" as a prompt.',
 	remove:
-		'`op remove` is not a top-level command. Use `op plugin uninstall <name>` to remove a plugin, or run `op launch remove` if you meant to send "remove" as a prompt.',
+		'`omp remove` is not a top-level command. Use `omp plugin uninstall <name>` to remove a plugin, or run `omp launch remove` if you meant to send "remove" as a prompt.',
 	uninstall:
-		'`op uninstall` is not a top-level command. Use `op plugin uninstall <name@marketplace>` to remove a plugin, or run `op launch uninstall` if you meant to send "uninstall" as a prompt.',
+		'`omp uninstall` is not a top-level command. Use `omp plugin uninstall <name@marketplace>` to remove a plugin, or run `omp launch uninstall` if you meant to send "uninstall" as a prompt.',
 	marketplace:
-		'`op marketplace` is not a top-level command. Use `op plugin marketplace <add|remove|update|list>` to manage marketplaces, or run `op launch marketplace` if you meant to send "marketplace" as a prompt.',
+		'`omp marketplace` is not a top-level command. Use `omp plugin marketplace <add|remove|update|list>` to manage marketplaces, or run `omp launch marketplace` if you meant to send "marketplace" as a prompt.',
 	discover:
-		'`op discover` is not a top-level command. Use `op plugin discover [marketplace]` to browse available plugins, or run `op launch discover` if you meant to send "discover" as a prompt.',
+		'`omp discover` is not a top-level command. Use `omp plugin discover [marketplace]` to browse available plugins, or run `omp launch discover` if you meant to send "discover" as a prompt.',
 	upgrade:
-		'`op upgrade` is not a top-level command. Use `op plugin upgrade [name@marketplace]` to upgrade plugins, or run `op launch upgrade` if you meant to send "upgrade" as a prompt.',
+		'`omp upgrade` is not a top-level command. Use `omp plugin upgrade [name]` to upgrade plugins, or run `omp launch upgrade` if you meant to send "upgrade" as a prompt.',
 	enable:
-		'`op enable` is not a top-level command. Use `op plugin enable <name@marketplace>` to enable a plugin, or run `op launch enable` if you meant to send "enable" as a prompt.',
+		'`omp enable` is not a top-level command. Use `omp plugin enable <name@marketplace>` to enable a plugin, or run `omp launch enable` if you meant to send "enable" as a prompt.',
 	disable:
-		'`op disable` is not a top-level command. Use `op plugin disable <name@marketplace>` to disable a plugin, or run `op launch disable` if you meant to send "disable" as a prompt.',
+		'`omp disable` is not a top-level command. Use `omp plugin disable <name@marketplace>` to disable a plugin, or run `omp launch disable` if you meant to send "disable" as a prompt.',
 };
 
-// Sub-actions that make `op marketplace <sub>` unambiguously a management
-// command even when multi-word (the reporter's `op marketplace add xyz`,
+// Sub-actions that make `omp marketplace <sub>` unambiguously a management
+// command even when multi-word (the reporter's `omp marketplace add xyz`,
 // #4845). Mirrors the switch in `handleMarketplace` (cli/plugin-cli.ts).
 const MARKETPLACE_SUBCOMMANDS: Record<string, true> = { add: true, remove: true, rm: true, update: true, list: true };
 
@@ -231,11 +408,11 @@ const MARKETPLACE_SUBCOMMANDS: Record<string, true> = { add: true, remove: true,
  * Hint for a reserved plugin/marketplace verb used as a top-level command, or
  * `undefined` when the argv should fall through to `launch`.
  *
- * A bare verb (`op marketplace`) always hints. A multi-word invocation only
+ * A bare verb (`omp marketplace`) always hints. A multi-word invocation only
  * hints when the arguments follow the documented plugin grammar — a marketplace
- * sub-action (`op marketplace add …`) or a `name@marketplace` plugin id
- * (`op uninstall foo@bar`) — so genuine prompts that merely begin with one of
- * these words (`op list all my files`, `op upgrade the deps`) still launch.
+ * sub-action (`omp marketplace add …`) or a `name@marketplace` plugin id
+ * (`omp uninstall foo@bar`) — so genuine prompts that merely begin with one of
+ * these words (`omp list all my files`, `omp upgrade the deps`) still launch.
  *
  * Flags (`-…`) and `@file` arguments in the verb slot are never management
  * commands; those fall through to the default `launch` command.
@@ -253,17 +430,6 @@ export function reservedTopLevelWordMessage(argv: readonly string[]): string | u
 		if (!arg.startsWith("-") && arg.includes("@")) return hint;
 	}
 	return undefined;
-}
-
-/**
- * Return true when `first` matches a registered subcommand name or alias.
- *
- * Flags (`-…`) and `@file` arguments are never subcommands; for those the CLI
- * runner skips ahead to the default `launch` command.
- */
-export function isSubcommand(first: string | undefined): boolean {
-	if (!first || first.startsWith("-") || first.startsWith("@")) return false;
-	return commands.some(entry => entry.name === first || entry.aliases?.includes(first));
 }
 
 export type ResolvedCliArgv = { argv: string[] } | { error: string };
@@ -285,12 +451,55 @@ function leadingSubcommandIndex(argv: string[]): number {
 	return -1;
 }
 
+/** Whether `arg` names a flag from the launch surface (bare or `--flag=value`). */
+function isLaunchGlobalFlag(arg: string): boolean {
+	const eq = arg.indexOf("=");
+	const name = arg.startsWith("--") && eq !== -1 ? arg.slice(0, eq) : arg;
+	return (
+		STRING_VALUE_FLAGS.has(name) ||
+		OPTIONAL_VALUE_FLAGS.has(name) ||
+		VALUELESS_FLAGS.has(name) ||
+		EXTENSION_SHADOWABLE_STRING_FLAGS.has(name)
+	);
+}
+
+/** Non-launch subcommands that accept `--config` overlays, so a leading `--config` is forwarded (#17092). */
+const CONFIG_OVERLAY_COMMANDS: ReadonlySet<string> = new Set(["config", "models"]);
+
+/**
+ * Drop recognized launch-global flags (and any value they consume) from the
+ * leading segment before a hoisted non-launch subcommand. `--cwd` and friends
+ * belong to the launch surface and mean nothing to a subcommand like `update`,
+ * whose strict parser would otherwise reject them with a cryptic
+ * `node:util.parseArgs` error (#8891). Tokens the launch tables don't recognize
+ * are kept, so a subcommand's own leading flags still reach it.
+ */
+function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string[] {
+	const keepsConfig = CONFIG_OVERLAY_COMMANDS.has(sub);
+	const kept: string[] = [];
+	for (let index = 0; index < leading.length; index += 1) {
+		const arg = leading[index];
+		if (keepsConfig && (arg === "--config" || arg.startsWith("--config="))) {
+			kept.push(arg);
+			if (arg === "--config" && index + 1 < leading.length) kept.push(leading[++index]);
+			continue;
+		}
+		if (isLaunchGlobalFlag(arg)) {
+			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
+			continue;
+		}
+		kept.push(arg);
+	}
+	return kept;
+}
+
 /**
  * Decide what the CLI runner should do with raw argv: reject bare reserved
  * management words, pass help/version through untouched, route a recognized
  * subcommand (even behind leading global flags like `--approval-mode=yolo`) to
- * that command with the flags preserved, and forward everything else to
- * `launch` (#2970).
+ * that command, and forward everything else to `launch` (#2970). Leading
+ * launch-global flags are forwarded to launch-shaped commands but stripped for
+ * other subcommands that cannot parse them (#8891).
  */
 export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 	const first = argv[0];
@@ -301,13 +510,19 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 	}
 	if (isSubcommand(first)) return { argv };
 	// A subcommand can hide behind leading global option flags
-	// (`op --approval-mode=yolo acp`). `run` dispatches strictly on argv[0], so
-	// hoist the subcommand to the front and keep the leading flags as its own
-	// argv; the command's parser then applies them. Genuine launch prompts (no
-	// trailing subcommand) are untouched.
+	// (`omp --approval-mode=yolo acp`). `run` dispatches strictly on argv[0], so
+	// hoist the subcommand to the front. Launch-shaped commands share the launch
+	// flag surface, so their leading flags are forwarded and applied; every other
+	// subcommand parses only its own flags, so launch-global flags placed before
+	// it (`omp --cwd <dir> update`) are stripped rather than forwarded into a
+	// crash (#8891). Genuine launch prompts (no trailing subcommand) are untouched.
 	const subIndex = leadingSubcommandIndex(argv);
 	if (subIndex >= 0) {
-		return { argv: [argv[subIndex], ...argv.slice(0, subIndex), ...argv.slice(subIndex + 1)] };
+		const sub = argv[subIndex];
+		const leading = argv.slice(0, subIndex);
+		const trailing = argv.slice(subIndex + 1);
+		const forwardedLeading = LAUNCH_FLAG_COMMANDS[sub] === true ? leading : stripLaunchGlobalFlags(sub, leading);
+		return { argv: [sub, ...forwardedLeading, ...trailing] };
 	}
 	return { argv: ["launch", ...argv] };
 }

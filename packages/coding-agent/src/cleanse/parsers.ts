@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { isRecord, sanitizeText } from "@openpaths/utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { CleanseDiagnostic, CleanseSeverity } from "./types";
 
 /** Machine and fallback output formats understood by cleanse. */
@@ -67,7 +67,180 @@ interface ParsedLocation {
 
 /** Parse one checker invocation into normalized, project-relative diagnostics. */
 export function parseCleanseDiagnostics(kind: CleanseParserKind, input: CleanseParserInput): CleanseDiagnostic[] {
-	const parsed = (() => {
+	const parsed = parsePrimary(kind, input);
+	return deduplicateDiagnostics(parsed.length > 0 || !GENERIC_FALLBACK[kind] ? parsed : parseGeneric(input));
+}
+
+/** Kinds whose own format falls back to the generic line parser when it matches nothing. */
+const GENERIC_FALLBACK: Partial<Record<CleanseParserKind, true>> = { go: true, "go-test": true };
+
+/**
+ * Where partial output on one stream may be cut so both sides parse independently:
+ * at any line end, or only at line ends outside every JSON document.
+ */
+type StreamFraming = "lines" | "json";
+
+const LINES: { stdout: StreamFraming; stderr: StreamFraming } = { stdout: "lines", stderr: "lines" };
+const JSON_BOTH: { stdout: StreamFraming; stderr: StreamFraming } = { stdout: "json", stderr: "json" };
+const JSON_STDOUT: { stdout: StreamFraming; stderr: StreamFraming } = { stdout: "json", stderr: "lines" };
+
+const STREAM_FRAMING: Record<CleanseParserKind, { stdout: StreamFraming; stderr: StreamFraming }> = {
+	rust: JSON_STDOUT,
+	"rust-test": JSON_STDOUT,
+	go: JSON_BOTH,
+	"go-test": JSON_STDOUT,
+	staticcheck: JSON_BOTH,
+	golangci: LINES,
+	ruff: JSON_BOTH,
+	pyright: JSON_BOTH,
+	mypy: LINES,
+	pylint: JSON_BOTH,
+	flake8: LINES,
+	ty: LINES,
+	eslint: JSON_BOTH,
+	biome: JSON_BOTH,
+	oxlint: LINES,
+	"deno-lint": JSON_BOTH,
+	stylelint: JSON_BOTH,
+	rubocop: JSON_BOTH,
+	phpstan: JSON_BOTH,
+	psalm: JSON_BOTH,
+	swiftlint: JSON_BOTH,
+	dart: LINES,
+	credo: JSON_BOTH,
+	shellcheck: JSON_BOTH,
+	hlint: JSON_BOTH,
+	terraform: JSON_BOTH,
+	tflint: JSON_BOTH,
+	actionlint: JSON_BOTH,
+	generic: LINES,
+};
+
+/**
+ * Incremental parser for output of a checker that is still running.
+ *
+ * Each {@link push} takes the text appended to stdout/stderr since the previous call and
+ * parses only the output completed since then, cut where the format parses independently:
+ * at line ends, and for JSON streams only between documents. The diagnostics yielded across
+ * calls match re-parsing the whole completed prefix each time; callers dedupe across calls.
+ */
+export class CleanseStreamParser {
+	readonly #kind: CleanseParserKind;
+	readonly #context: Omit<CleanseParserInput, "stdout" | "stderr">;
+	readonly #stdout: StreamCutter;
+	readonly #stderr: StreamCutter;
+	#primaryFound = false;
+
+	constructor(kind: CleanseParserKind, context: Omit<CleanseParserInput, "stdout" | "stderr">) {
+		this.#kind = kind;
+		this.#context = context;
+		const framing = STREAM_FRAMING[kind];
+		this.#stdout = new StreamCutter(framing.stdout);
+		this.#stderr = new StreamCutter(framing.stderr);
+	}
+
+	/** Feed newly produced output; returns diagnostics parsed from newly completed segments. */
+	push(stdout: string, stderr: string): CleanseDiagnostic[] {
+		const input: CleanseParserInput = {
+			...this.#context,
+			stdout: this.#stdout.push(stdout),
+			stderr: this.#stderr.push(stderr),
+		};
+		if (!input.stdout && !input.stderr) return [];
+		const parsed = parsePrimary(this.#kind, input);
+		if (parsed.length > 0) this.#primaryFound = true;
+		// The generic fallback applies only while the primary format has matched nothing
+		// in the whole prefix, exactly as a full re-parse of that prefix would decide.
+		const fallback = !this.#primaryFound && GENERIC_FALLBACK[this.#kind];
+		return deduplicateDiagnostics(fallback ? parseGeneric(input) : parsed);
+	}
+}
+
+/** Splits one growing output stream into sanitized segments that parse independently. */
+class StreamCutter {
+	readonly #json: boolean;
+	/** Raw output after the last newline seen, as received; joined once its line completes. */
+	#partial: string[] = [];
+	/** Sanitized complete lines held back while a JSON document is open; joined once it closes. */
+	#held: string[] = [];
+	// JSON scanner state at the end of #held, mirroring parseJsonValues.
+	#inDocument = false;
+	#depth = 0;
+	#inString = false;
+	#escaped = false;
+	/** Whether the current line already has non-whitespace text outside a document. */
+	#lineHasText = false;
+
+	constructor(framing: StreamFraming) {
+		this.#json = framing === "json";
+	}
+
+	push(chunk: string): string {
+		const newline = chunk.lastIndexOf("\n");
+		if (newline < 0) {
+			if (chunk.length > 0) this.#partial.push(chunk);
+			return "";
+		}
+		this.#partial.push(chunk.slice(0, newline + 1));
+		const lines = this.#partial.join("");
+		this.#partial = newline + 1 < chunk.length ? [chunk.slice(newline + 1)] : [];
+		// Sanitize whole lines only: ANSI sequences never span a newline, so this
+		// equals the corresponding slice of the full sanitized output.
+		const complete = sanitizeText(lines);
+		if (!this.#json) return complete;
+		const cut = this.#scan(complete);
+		if (cut === 0) {
+			this.#held.push(complete);
+			return "";
+		}
+		this.#held.push(complete.slice(0, cut));
+		const emitted = this.#held.join("");
+		this.#held = cut < complete.length ? [complete.slice(cut)] : [];
+		return emitted;
+	}
+
+	/**
+	 * Advance the scanner over newly completed `text`; returns the offset in it
+	 * after the last line end outside a document, or 0. A document opens only
+	 * at a line's first non-whitespace character, so a brace inside a plain
+	 * text diagnostic (`expected '{'`) does not hold the stream back.
+	 */
+	#scan(text: string): number {
+		let cut = 0;
+		for (let index = 0; index < text.length; index += 1) {
+			const char = text[index];
+			if (!this.#inDocument) {
+				if (char === "\n") {
+					cut = index + 1;
+					this.#lineHasText = false;
+				} else if (!this.#lineHasText && (char === "{" || char === "[")) {
+					this.#inDocument = true;
+					this.#depth = 1;
+					this.#inString = false;
+					this.#escaped = false;
+				} else if (char !== " " && char !== "\t" && char !== "\r") {
+					this.#lineHasText = true;
+				}
+				continue;
+			}
+			if (this.#inString) {
+				if (this.#escaped) this.#escaped = false;
+				else if (char === "\\") this.#escaped = true;
+				else if (char === '"') this.#inString = false;
+				continue;
+			}
+			if (char === '"') this.#inString = true;
+			else if (char === "{" || char === "[") this.#depth += 1;
+			else if (char === "}" || char === "]") this.#depth -= 1;
+			if (this.#depth === 0) this.#inDocument = false;
+		}
+		return cut;
+	}
+}
+
+/** The kind's own format, without the generic fallback. */
+function parsePrimary(kind: CleanseParserKind, input: CleanseParserInput): CleanseDiagnostic[] {
+	return (() => {
 		switch (kind) {
 			case "rust":
 				return parseRust(input);
@@ -129,7 +302,6 @@ export function parseCleanseDiagnostics(kind: CleanseParserKind, input: CleanseP
 				return parseGeneric(input);
 		}
 	})();
-	return deduplicateDiagnostics(parsed);
 }
 
 function toRecord(value: unknown): Record<string, unknown> | undefined {
@@ -254,6 +426,59 @@ function allJsonValues(input: CleanseParserInput): unknown[] {
 	return [...parseJsonValues(input.stdout), ...parseJsonValues(input.stderr)];
 }
 
+/** Diagnostics from the output lines (stdout, then stderr; trimmed) that `pattern` matches: groups 1-3 are file, line and column, and `fields` maps the rest. */
+function lineMatchDiagnostics(
+	input: CleanseParserInput,
+	pattern: RegExp,
+	fields: (match: RegExpExecArray) => Omit<DiagnosticFields, "file" | "line" | "column">,
+): CleanseDiagnostic[] {
+	const diagnostics: CleanseDiagnostic[] = [];
+	for (const line of sanitizeText(`${input.stdout}\n${input.stderr}`).split("\n")) {
+		const match = pattern.exec(line.trim());
+		if (!match) continue;
+		addDiagnostic(diagnostics, input, {
+			file: match[1],
+			line: Number.parseInt(match[2], 10),
+			column: Number.parseInt(match[3], 10),
+			...fields(match),
+		});
+	}
+	return diagnostics;
+}
+
+/**
+ * Diagnostics from the records listed by each JSON output value, mapped by `fields`: the value is the list, or holds
+ * it under `key`.
+ */
+function jsonListDiagnostics(
+	input: CleanseParserInput,
+	key: string | undefined,
+	fields: (record: Record<string, unknown> | undefined) => DiagnosticFields,
+): CleanseDiagnostic[] {
+	const diagnostics: CleanseDiagnostic[] = [];
+	for (const root of allJsonValues(input)) {
+		for (const value of toArray(key === undefined ? root : toRecord(root)?.[key])) {
+			addDiagnostic(diagnostics, input, fields(toRecord(value)));
+		}
+	}
+	return diagnostics;
+}
+
+/** File and span of a Terraform-style `range`: `filename` plus `start`/`end` line and column. */
+function rangeLocation(
+	range: Record<string, unknown> | undefined,
+): Pick<DiagnosticFields, "file" | "line" | "column" | "endLine" | "endColumn"> {
+	const start = nestedRecord(range, "start");
+	const end = nestedRecord(range, "end");
+	return {
+		file: stringField(range, "filename"),
+		line: numberField(start, "line"),
+		column: numberField(start, "column"),
+		endLine: numberField(end, "line"),
+		endColumn: numberField(end, "column"),
+	};
+}
+
 function parseRust(input: CleanseParserInput): CleanseDiagnostic[] {
 	const diagnostics: CleanseDiagnostic[] = [];
 	for (const value of parseJsonValues(input.stdout)) {
@@ -326,7 +551,7 @@ function parseGo(input: CleanseParserInput): CleanseDiagnostic[] {
 		for (const key in record) visit(record[key], key);
 	};
 	for (const value of allJsonValues(input)) visit(value);
-	return diagnostics.length > 0 ? diagnostics : parseGeneric(input);
+	return diagnostics;
 }
 
 function parseGoTest(input: CleanseParserInput): CleanseDiagnostic[] {
@@ -357,7 +582,7 @@ function parseGoTest(input: CleanseParserInput): CleanseDiagnostic[] {
 			});
 		}
 	}
-	return diagnostics.length > 0 ? diagnostics : parseGeneric(input);
+	return diagnostics;
 }
 
 function parseStaticcheck(input: CleanseParserInput): CleanseDiagnostic[] {
@@ -381,125 +606,76 @@ function parseStaticcheck(input: CleanseParserInput): CleanseDiagnostic[] {
 }
 
 function parseGolangci(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	const text = sanitizeText(`${input.stdout}\n${input.stderr}`);
-	for (const line of text.split("\n")) {
-		const match = /^(.+?):(\d+):(\d+):\s+(.*?)\s+\(([A-Za-z0-9_-]+)\)$/.exec(line.trim());
-		if (!match) continue;
-		addDiagnostic(diagnostics, input, {
-			file: match[1],
-			line: Number.parseInt(match[2], 10),
-			column: Number.parseInt(match[3], 10),
-			code: match[5],
-			severity: "warning",
-			message: match[4],
-		});
-	}
-	return diagnostics;
+	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+(.*?)\s+\(([A-Za-z0-9_-]+)\)$/, match => ({
+		code: match[5],
+		severity: "warning",
+		message: match[4],
+	}));
 }
 
 function parseRuff(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const root of allJsonValues(input)) {
-		for (const value of toArray(root)) {
-			const record = toRecord(value);
-			const location = nestedRecord(record, "location");
-			const endLocation = nestedRecord(record, "end_location");
-			const fix = nestedRecord(record, "fix");
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "filename"),
-				line: numberField(location, "row"),
-				column: numberField(location, "column"),
-				endLine: numberField(endLocation, "row"),
-				endColumn: numberField(endLocation, "column"),
-				code: stringField(record, "code"),
-				severity: "warning",
-				message: stringField(record, "message"),
-				suggestion: stringField(fix, "message"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, undefined, record => {
+		const location = nestedRecord(record, "location");
+		const endLocation = nestedRecord(record, "end_location");
+		return {
+			file: stringField(record, "filename"),
+			line: numberField(location, "row"),
+			column: numberField(location, "column"),
+			endLine: numberField(endLocation, "row"),
+			endColumn: numberField(endLocation, "column"),
+			code: stringField(record, "code"),
+			severity: "warning",
+			message: stringField(record, "message"),
+			suggestion: stringField(nestedRecord(record, "fix"), "message"),
+		};
+	});
 }
 
 function parsePyright(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const rootValue of allJsonValues(input)) {
-		const root = toRecord(rootValue);
-		for (const value of toArray(root?.generalDiagnostics)) {
-			const record = toRecord(value);
-			const range = nestedRecord(record, "range");
-			const start = nestedRecord(range, "start");
-			const end = nestedRecord(range, "end");
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "file"),
-				line: zeroBased(numberField(start, "line")),
-				column: zeroBased(numberField(start, "character")),
-				endLine: zeroBased(numberField(end, "line")),
-				endColumn: zeroBased(numberField(end, "character")),
-				code: stringField(record, "rule"),
-				severity: stringField(record, "severity"),
-				message: stringField(record, "message"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, "generalDiagnostics", record => {
+		const range = nestedRecord(record, "range");
+		const start = nestedRecord(range, "start");
+		const end = nestedRecord(range, "end");
+		return {
+			file: stringField(record, "file"),
+			line: zeroBased(numberField(start, "line")),
+			column: zeroBased(numberField(start, "character")),
+			endLine: zeroBased(numberField(end, "line")),
+			endColumn: zeroBased(numberField(end, "character")),
+			code: stringField(record, "rule"),
+			severity: stringField(record, "severity"),
+			message: stringField(record, "message"),
+		};
+	});
 }
 
 function parsePylint(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const root of allJsonValues(input)) {
-		for (const value of toArray(root)) {
-			const record = toRecord(value);
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "path"),
-				line: numberField(record, "line"),
-				column: zeroBased(numberField(record, "column")),
-				endLine: numberField(record, "endLine"),
-				endColumn: zeroBased(numberField(record, "endColumn")),
-				code: stringField(record, "symbol") ?? stringField(record, "message-id"),
-				severity: stringField(record, "type"),
-				message: stringField(record, "message"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, undefined, record => ({
+		file: stringField(record, "path"),
+		line: numberField(record, "line"),
+		column: zeroBased(numberField(record, "column")),
+		endLine: numberField(record, "endLine"),
+		endColumn: zeroBased(numberField(record, "endColumn")),
+		code: stringField(record, "symbol") ?? stringField(record, "message-id"),
+		severity: stringField(record, "type"),
+		message: stringField(record, "message"),
+	}));
 }
 
 function parseFlake8(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	const text = sanitizeText(`${input.stdout}\n${input.stderr}`);
-	for (const line of text.split("\n")) {
-		const match = /^(.+?):(\d+):(\d+):\s+([A-Z]+\d+)\s+(.*)$/.exec(line.trim());
-		if (!match) continue;
-		addDiagnostic(diagnostics, input, {
-			file: match[1],
-			line: Number.parseInt(match[2], 10),
-			column: Number.parseInt(match[3], 10),
-			code: match[4],
-			severity: match[4].startsWith("F") || match[4].startsWith("E9") ? "error" : "warning",
-			message: match[5],
-		});
-	}
-	return diagnostics;
+	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+([A-Z]+\d+)\s+(.*)$/, match => ({
+		code: match[4],
+		severity: match[4].startsWith("F") || match[4].startsWith("E9") ? "error" : "warning",
+		message: match[5],
+	}));
 }
 
 function parseTy(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	const text = sanitizeText(`${input.stdout}\n${input.stderr}`);
-	for (const line of text.split("\n")) {
-		const match = /^(.+?):(\d+):(\d+):\s+(error|warning|info)\[([^\]]+)\]\s+(.*)$/.exec(line.trim());
-		if (!match) continue;
-		addDiagnostic(diagnostics, input, {
-			file: match[1],
-			line: Number.parseInt(match[2], 10),
-			column: Number.parseInt(match[3], 10),
-			code: match[5],
-			severity: match[4],
-			message: match[6],
-		});
-	}
-	return diagnostics;
+	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+(error|warning|info)\[([^\]]+)\]\s+(.*)$/, match => ({
+		code: match[5],
+		severity: match[4],
+		message: match[6],
+	}));
 }
 
 function zeroBased(value: number | undefined): number | undefined {
@@ -532,42 +708,23 @@ function parseEslint(input: CleanseParserInput): CleanseDiagnostic[] {
 }
 
 function parseBiome(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const rootValue of allJsonValues(input)) {
-		const root = toRecord(rootValue);
-		for (const value of toArray(root?.diagnostics)) {
-			const record = toRecord(value);
-			const location = nestedRecord(record, "location");
-			const pathRecord = nestedRecord(location, "path");
-			const message =
-				stringField(record, "description") ?? stringField(record, "message") ?? stringField(record, "title");
-			addDiagnostic(diagnostics, input, {
-				file: stringField(pathRecord, "file") ?? stringField(location, "path"),
-				code: stringField(record, "category"),
-				severity: stringField(record, "severity"),
-				message,
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, "diagnostics", record => {
+		const location = nestedRecord(record, "location");
+		return {
+			file: stringField(nestedRecord(location, "path"), "file") ?? stringField(location, "path"),
+			code: stringField(record, "category"),
+			severity: stringField(record, "severity"),
+			message: stringField(record, "description") ?? stringField(record, "message") ?? stringField(record, "title"),
+		};
+	});
 }
 
 function parseUnixFormat(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	const text = sanitizeText(`${input.stdout}\n${input.stderr}`);
-	for (const line of text.split("\n")) {
-		const match = /^(.+?):(\d+):(\d+):\s+(.*?)\s+\[(Error|Warning)\/([^\]]+)\]$/i.exec(line.trim());
-		if (!match) continue;
-		addDiagnostic(diagnostics, input, {
-			file: match[1],
-			line: Number.parseInt(match[2], 10),
-			column: Number.parseInt(match[3], 10),
-			code: match[6],
-			severity: match[5],
-			message: match[4],
-		});
-	}
-	return diagnostics;
+	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+(.*?)\s+\[(Error|Warning)\/([^\]]+)\]$/i, match => ({
+		code: match[6],
+		severity: match[5],
+		message: match[4],
+	}));
 }
 
 function parseDenoLint(input: CleanseParserInput): CleanseDiagnostic[] {
@@ -683,42 +840,30 @@ function parsePhpstan(input: CleanseParserInput): CleanseDiagnostic[] {
 }
 
 function parsePsalm(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const root of allJsonValues(input)) {
-		for (const value of toArray(root)) {
-			const record = toRecord(value);
-			const shortcode = numberField(record, "shortcode");
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "file_name") ?? stringField(record, "file_path"),
-				line: numberField(record, "line_from"),
-				column: numberField(record, "column_from"),
-				endLine: numberField(record, "line_to"),
-				endColumn: numberField(record, "column_to"),
-				code: stringField(record, "type") ?? (shortcode === undefined ? undefined : String(shortcode)),
-				severity: stringField(record, "severity"),
-				message: stringField(record, "message"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, undefined, record => {
+		const shortcode = numberField(record, "shortcode");
+		return {
+			file: stringField(record, "file_name") ?? stringField(record, "file_path"),
+			line: numberField(record, "line_from"),
+			column: numberField(record, "column_from"),
+			endLine: numberField(record, "line_to"),
+			endColumn: numberField(record, "column_to"),
+			code: stringField(record, "type") ?? (shortcode === undefined ? undefined : String(shortcode)),
+			severity: stringField(record, "severity"),
+			message: stringField(record, "message"),
+		};
+	});
 }
 
 function parseSwiftlint(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const root of allJsonValues(input)) {
-		for (const value of toArray(root)) {
-			const record = toRecord(value);
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "file"),
-				line: numberField(record, "line"),
-				column: numberField(record, "character"),
-				code: stringField(record, "rule_id"),
-				severity: stringField(record, "severity"),
-				message: stringField(record, "reason"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, undefined, record => ({
+		file: stringField(record, "file"),
+		line: numberField(record, "line"),
+		column: numberField(record, "character"),
+		code: stringField(record, "rule_id"),
+		severity: stringField(record, "severity"),
+		message: stringField(record, "reason"),
+	}));
 }
 
 function parseDart(input: CleanseParserInput): CleanseDiagnostic[] {
@@ -739,22 +884,14 @@ function parseDart(input: CleanseParserInput): CleanseDiagnostic[] {
 }
 
 function parseCredo(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const rootValue of allJsonValues(input)) {
-		const root = toRecord(rootValue);
-		for (const value of toArray(root?.issues)) {
-			const record = toRecord(value);
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "filename"),
-				line: numberField(record, "line_no") ?? numberField(record, "line"),
-				column: numberField(record, "column"),
-				code: stringField(record, "check"),
-				severity: stringField(record, "priority") ?? stringField(record, "category"),
-				message: stringField(record, "message"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, "issues", record => ({
+		file: stringField(record, "filename"),
+		line: numberField(record, "line_no") ?? numberField(record, "line"),
+		column: numberField(record, "column"),
+		code: stringField(record, "check"),
+		severity: stringField(record, "priority") ?? stringField(record, "category"),
+		message: stringField(record, "message"),
+	}));
 }
 
 function parseShellcheck(input: CleanseParserInput): CleanseDiagnostic[] {
@@ -782,49 +919,25 @@ function parseShellcheck(input: CleanseParserInput): CleanseDiagnostic[] {
 }
 
 function parseHlint(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const root of allJsonValues(input)) {
-		for (const value of toArray(root)) {
-			const record = toRecord(value);
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "file"),
-				line: numberField(record, "startLine"),
-				column: numberField(record, "startColumn"),
-				endLine: numberField(record, "endLine"),
-				endColumn: numberField(record, "endColumn"),
-				code: stringField(record, "hint"),
-				severity: stringField(record, "severity"),
-				message: stringField(record, "hint") ?? stringField(record, "from"),
-				suggestion: stringField(record, "to"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, undefined, record => ({
+		file: stringField(record, "file"),
+		line: numberField(record, "startLine"),
+		column: numberField(record, "startColumn"),
+		endLine: numberField(record, "endLine"),
+		endColumn: numberField(record, "endColumn"),
+		code: stringField(record, "hint"),
+		severity: stringField(record, "severity"),
+		message: stringField(record, "hint") ?? stringField(record, "from"),
+		suggestion: stringField(record, "to"),
+	}));
 }
 
 function parseTerraform(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const rootValue of allJsonValues(input)) {
-		const root = toRecord(rootValue);
-		for (const value of toArray(root?.diagnostics)) {
-			const record = toRecord(value);
-			const range = nestedRecord(record, "range");
-			const start = nestedRecord(range, "start");
-			const end = nestedRecord(range, "end");
-			const summary = stringField(record, "summary");
-			const detail = stringField(record, "detail");
-			addDiagnostic(diagnostics, input, {
-				file: stringField(range, "filename"),
-				line: numberField(start, "line"),
-				column: numberField(start, "column"),
-				endLine: numberField(end, "line"),
-				endColumn: numberField(end, "column"),
-				severity: stringField(record, "severity"),
-				message: [summary, detail].filter(Boolean).join(": "),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, "diagnostics", record => ({
+		...rangeLocation(nestedRecord(record, "range")),
+		severity: stringField(record, "severity"),
+		message: [stringField(record, "summary"), stringField(record, "detail")].filter(Boolean).join(": "),
+	}));
 }
 
 function parseTflint(input: CleanseParserInput): CleanseDiagnostic[] {
@@ -834,15 +947,8 @@ function parseTflint(input: CleanseParserInput): CleanseDiagnostic[] {
 		for (const value of toArray(root?.issues)) {
 			const record = toRecord(value);
 			const rule = nestedRecord(record, "rule");
-			const range = nestedRecord(record, "range");
-			const start = nestedRecord(range, "start");
-			const end = nestedRecord(range, "end");
 			addDiagnostic(diagnostics, input, {
-				file: stringField(range, "filename"),
-				line: numberField(start, "line"),
-				column: numberField(start, "column"),
-				endLine: numberField(end, "line"),
-				endColumn: numberField(end, "column"),
+				...rangeLocation(nestedRecord(record, "range")),
 				code: stringField(rule, "name"),
 				severity: stringField(rule, "severity"),
 				message: stringField(record, "message"),
@@ -860,21 +966,14 @@ function parseTflint(input: CleanseParserInput): CleanseDiagnostic[] {
 }
 
 function parseActionlint(input: CleanseParserInput): CleanseDiagnostic[] {
-	const diagnostics: CleanseDiagnostic[] = [];
-	for (const root of allJsonValues(input)) {
-		for (const value of toArray(root)) {
-			const record = toRecord(value);
-			addDiagnostic(diagnostics, input, {
-				file: stringField(record, "filepath"),
-				line: numberField(record, "line"),
-				column: numberField(record, "column"),
-				code: stringField(record, "kind"),
-				severity: "error",
-				message: stringField(record, "message"),
-			});
-		}
-	}
-	return diagnostics;
+	return jsonListDiagnostics(input, undefined, record => ({
+		file: stringField(record, "filepath"),
+		line: numberField(record, "line"),
+		column: numberField(record, "column"),
+		code: stringField(record, "kind"),
+		severity: "error",
+		message: stringField(record, "message"),
+	}));
 }
 
 function parseGeneric(input: CleanseParserInput): CleanseDiagnostic[] {

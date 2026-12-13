@@ -1,12 +1,12 @@
 /**
  * Regression test for issue #5296: the stealth `puppeteer-core` patch
- * (`patches/puppeteer-core@25.3.0.patch`) re-implements world acquisition
+ * (`patches/puppeteer-core@25.18.1.patch`) re-implements world acquisition
  * without `Runtime.enable`. Its new catch handlers in `FrameManager` called the
  * bare `debugError` logger, which puppeteer leaves `undefined` when the
  * `puppeteer:error` debug channel is disabled (the default). A transient CDP
  * failure during world re-acquire then threw `TypeError: debugError is not a
  * function` from `#doAcquireWorlds`, escaped as an `unhandledRejection`, and the
- * postmortem handler killed the whole OP process (parent session + every
+ * postmortem handler killed the whole OMP process (parent session + every
  * subagent).
  *
  * The test drives the real patched `FrameManager` with a `send()` that always
@@ -23,14 +23,16 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { FrameEvent } from "puppeteer-core/lib/puppeteer/api/Frame.js";
 import { CdpFrame } from "puppeteer-core/lib/puppeteer/cdp/Frame.js";
 import { FrameManager } from "puppeteer-core/lib/puppeteer/cdp/FrameManager.js";
 import { MAIN_WORLD, PUPPETEER_WORLD } from "puppeteer-core/lib/puppeteer/cdp/IsolatedWorlds.js";
 import { EventEmitter } from "puppeteer-core/lib/puppeteer/common/EventEmitter.js";
 import { TimeoutSettings } from "puppeteer-core/lib/puppeteer/common/TimeoutSettings.js";
-import { debugError } from "puppeteer-core/lib/puppeteer/common/util.js";
+import type { Logger } from "puppeteer-core";
 
 const ACQUIRE_TIMEOUT_MS = 40;
+const silentLogger: Logger = () => undefined;
 
 // A CDP session double whose every `send` rejects, modelling a navigation that
 // tears the target's execution contexts down mid-acquire.
@@ -49,7 +51,7 @@ class RejectingSession extends EventEmitter<Record<string, unknown>> {
 	}
 }
 
-function makeFrameManager(session: RejectingSession): FrameManager {
+function makeFrameManager(session: EventEmitter<Record<string, unknown>>): FrameManager {
 	const browser = { isNetworkEnabled: () => false, isIssuesEnabled: () => false, connected: true };
 	const page = { browser: () => browser, isClosed: () => false, emit() {}, once() {}, off() {} };
 	const timeoutSettings = new TimeoutSettings();
@@ -57,7 +59,7 @@ function makeFrameManager(session: RejectingSession): FrameManager {
 	// The patched FrameManager only touches the members exercised here; the
 	// puppeteer-internal `CdpCDPSession` / `CdpPage` types are far wider than the
 	// acquire path needs, so the doubles cross the boundary with a cast.
-	return new FrameManager(session as never, page as never, timeoutSettings);
+	return new FrameManager(session as never, page as never, timeoutSettings, silentLogger);
 }
 
 describe("stealth FrameManager world acquire — issue #5296", () => {
@@ -73,16 +75,10 @@ describe("stealth FrameManager world acquire — issue #5296", () => {
 		process.off("unhandledRejection", onUnhandled);
 	});
 
-	it("keeps disabled debugError undefined so bare calls would crash", () => {
-		// The precondition that makes the bug fatal: with the puppeteer:error
-		// channel off, the logger the patch used is not callable.
-		expect(debugError).toBeUndefined();
-	});
-
 	it("does not emit an unhandled TypeError when acquire fails mid-flight", async () => {
 		const session = new RejectingSession("S1");
 		const frameManager = makeFrameManager(session);
-		const frame = new CdpFrame(frameManager, "F1", undefined, session as never);
+		const frame = new CdpFrame(frameManager, "F1", undefined, session as never, silentLogger);
 		frameManager._frameTree.addFrame(frame);
 
 		// Navigation installs the lazy context providers and invalidates the old
@@ -96,7 +92,7 @@ describe("stealth FrameManager world acquire — issue #5296", () => {
 		// Concurrent pulls on both worlds force the coalescing acquirer to
 		// re-run (`void this.#acquireWorlds` in its `finally`), which is the exact
 		// path where `#doAcquireWorlds`'s catch previously threw a bare
-		// `debugError(error)`.
+		// `debugError(error)`; it now logs through the optional instance logger.
 		const main = frame.worlds[MAIN_WORLD];
 		const util = frame.worlds[PUPPETEER_WORLD];
 		const results = await Promise.allSettled([main.evaluate(() => 1), util.evaluate(() => 1)]);
@@ -113,5 +109,63 @@ describe("stealth FrameManager world acquire — issue #5296", () => {
 		// The failure is still observable as an ordinary, recoverable evaluate
 		// error rather than a silent process death.
 		expect(results.every(r => r.status === "rejected")).toBe(true);
+	});
+});
+
+// A CDP session double for one tab: `Page.createIsolatedWorld` hands out the
+// current document's utility context, the context-less `globalThis` probe that
+// resolves the main world waits for the test to answer it, and an evaluation
+// answers with the id of the context it ran in.
+class ScriptedSession extends EventEmitter<Record<string, unknown>> {
+	utilityContextId = 0;
+	probe = Promise.withResolvers<(mainContextId: number) => void>();
+	id(): string {
+		return "S1";
+	}
+	target(): unknown {
+		return { _targetId: "T", type: () => "page" };
+	}
+	send(method: string, params: { contextId?: number } = {}): Promise<unknown> {
+		if (method === "Page.createIsolatedWorld") return Promise.resolve({ executionContextId: this.utilityContextId });
+		if (method === "Runtime.evaluate" && params.contextId === undefined) {
+			const answer = Promise.withResolvers<unknown>();
+			this.probe.resolve(mainContextId => answer.resolve({ result: { objectId: `1.${mainContextId}.1` } }));
+			return answer.promise;
+		}
+		if (method === "Runtime.evaluate")
+			return Promise.resolve({ result: { type: "number", value: params.contextId } });
+		return Promise.resolve({});
+	}
+}
+
+describe("stealth FrameManager world acquire across a superseding navigation", () => {
+	it("acquires the document that committed while the previous one was being probed", async () => {
+		const session = new ScriptedSession();
+		const frameManager = makeFrameManager(session);
+		const frame = new CdpFrame(frameManager, "F1", undefined, session as never, silentLogger);
+		frameManager._frameTree.addFrame(frame);
+		const navigate = (url: string): Promise<unknown> => {
+			const navigated = Promise.withResolvers<unknown>();
+			frame.once(FrameEvent.FrameNavigated, navigated.resolve);
+			session.emit("Page.frameNavigated", { frame: { id: "F1", parentId: undefined, url }, type: "Navigation" });
+			return navigated.promise;
+		};
+
+		await navigate("http://127.0.0.1/b");
+		session.utilityContextId = 11;
+		const evaluation = frame.worlds[MAIN_WORLD].evaluate("location.pathname");
+
+		// /b redirects to /c: the probe answer for /b and the commit of /c arrive
+		// back to back, before Puppeteer has handled either.
+		const answerB = await session.probe.promise;
+		session.probe = Promise.withResolvers();
+		session.utilityContextId = 21;
+		answerB(12);
+		const committedC = navigate("http://127.0.0.1/c");
+
+		const answerC = await session.probe.promise;
+		await committedC;
+		answerC(22);
+		expect(await evaluation).toBe(22);
 	});
 });

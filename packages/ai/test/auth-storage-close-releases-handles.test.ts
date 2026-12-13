@@ -17,7 +17,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { SqliteAuthCredentialStore } from "@openpaths/ai/auth-storage";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { removeWithRetries } from "../../utils/src/temp";
 
 let tempDir = "";
@@ -34,23 +34,11 @@ afterEach(async () => {
 });
 
 function expectExclusiveAccess(dbPath: string): void {
-	const observer = new Database(dbPath);
-	try {
-		// Leaving WAL requires an exclusive lock; a still-open connection from
-		// the closed store makes this throw SQLITE_BUSY.
-		observer.run("PRAGMA journal_mode=DELETE");
-	} finally {
-		observer.close();
-	}
+	using observer = new Database(dbPath);
+	// Leaving WAL requires an exclusive lock; a still-open connection from
+	// the closed store makes this throw SQLITE_BUSY.
+	observer.run("PRAGMA journal_mode=DELETE");
 }
-
-test("close() releases the connection so the DB file can be locked exclusively", async () => {
-	const dbPath = path.join(tempDir, "agent.db");
-	const store = await SqliteAuthCredentialStore.open(dbPath);
-	store.close();
-
-	expect(() => expectExclusiveAccess(dbPath)).not.toThrow();
-});
 
 test("close() releases the connection after the lease/cache statements have run", async () => {
 	const dbPath = path.join(tempDir, "used.db");

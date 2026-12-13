@@ -1,65 +1,28 @@
-import { describe, expect, it } from "bun:test";
-import { ThinkingLevel } from "@openpaths/agent-core";
-import { Effort } from "@openpaths/ai";
-import { parseArgs } from "@openpaths/coding-agent/cli/args";
-import { AUTO_THINKING } from "@openpaths/coding-agent/thinking";
+import { expect, it } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 
-describe("parseArgs — --hide-thinking flag", () => {
-	it("parses --hide-thinking as a boolean flag", () => {
-		const result = parseArgs(["--hide-thinking"]);
-		expect(result.hideThinking).toBe(true);
-	});
-
-	it("defaults hideThinking to undefined when flag is not provided", () => {
-		const result = parseArgs([]);
-		expect(result.hideThinking).toBeUndefined();
-	});
-
-	it("parses --hide-thinking with other flags", () => {
-		const result = parseArgs(["--hide-thinking", "--model", "opus", "hello"]);
-		expect(result.hideThinking).toBe(true);
-		expect(result.model).toBe("opus");
-		expect(result.messages).toContain("hello");
-	});
-
-	it("parses --hide-thinking with --thinking flag (both can coexist)", () => {
-		const result = parseArgs(["--hide-thinking", "--thinking", "xhigh"]);
-		expect(result.hideThinking).toBe(true);
-		expect(result.thinking).toBe(Effort.XHigh);
-	});
-
-	it("parses --hide-thinking in any position", () => {
-		const result1 = parseArgs(["--hide-thinking", "prompt"]);
-		const result2 = parseArgs(["prompt", "--hide-thinking"]);
-		const result3 = parseArgs(["--model", "opus", "--hide-thinking", "prompt"]);
-
-		expect(result1.hideThinking).toBe(true);
-		expect(result2.hideThinking).toBe(true);
-		expect(result3.hideThinking).toBe(true);
-	});
-
-	it("does not consume a value after --hide-thinking", () => {
-		const result = parseArgs(["--hide-thinking", "--model", "opus"]);
-		expect(result.hideThinking).toBe(true);
-		expect(result.model).toBe("opus");
-		expect(result.messages).toEqual([]);
+it("keeps the model, reasoning selector and prompt separate from --hide-thinking", () => {
+	expect(parseArgs(["--hide-thinking", "prompt", "--model", "opus", "--thinking", "xhigh"])).toMatchObject({
+		hideThinking: true,
+		thinking: Effort.XHigh,
+		model: "opus",
+		messages: ["prompt"],
 	});
 });
 
-describe("parseArgs — --thinking flag", () => {
-	it("accepts off so reasoning can be disabled from the CLI", () => {
-		expect(parseArgs(["--thinking", "off"]).thinking).toBe(ThinkingLevel.Off);
-		expect(parseArgs(["--thinking=off"]).thinking).toBe(ThinkingLevel.Off);
-	});
+it.each([
+	[["--thinking", "off"], ThinkingLevel.Off],
+	[["--thinking=off"], ThinkingLevel.Off],
+	[["--thinking", "auto"], AUTO_THINKING],
+	[["--thinking", "max"], ThinkingLevel.Max],
+	[["--thinking", "persistent"], ThinkingLevel.Persistent],
+])("accepts %j as a reasoning selector", (argv, thinking) => expect(parseArgs(argv).thinking).toBe(thinking));
 
-	it("accepts auto and every concrete effort including max", () => {
-		expect(parseArgs(["--thinking", "auto"]).thinking).toBe(AUTO_THINKING);
-		expect(parseArgs(["--thinking", "medium"]).thinking).toBe(Effort.Medium);
-		expect(parseArgs(["--thinking", "max"]).thinking).toBe(ThinkingLevel.Max);
-	});
-
-	it("ignores invalid levels and the internal inherit selector", () => {
-		expect(parseArgs(["--thinking", "bogus"]).thinking).toBeUndefined();
-		expect(parseArgs(["--thinking", "inherit"]).thinking).toBeUndefined();
-	});
+it.each(["bogus", "inherit"])("reports %s as a CLI usage error", value => {
+	const { thinking, invalidFlagValues } = parseArgs(["--thinking", value]);
+	expect(thinking).toBeUndefined();
+	expect(invalidFlagValues).toEqual([expect.stringContaining(`Invalid --thinking value: "${value}"`)]);
 });

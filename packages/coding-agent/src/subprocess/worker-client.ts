@@ -3,13 +3,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	$env,
+	$which,
+	directoryIsEnterableSync,
+	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
+	isExecutable,
+	isFullyQualifiedPath,
 	logger,
+	postmortem,
 	stripWindowsExtendedLengthPathPrefix,
+	WhichCachePolicy,
 	workerHostEntry,
-} from "@openpaths/utils";
+} from "@oh-my-pi/pi-utils";
+import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
+import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -25,9 +34,6 @@ import type { Subprocess } from "bun";
  * teardown semantics.
  */
 
-/** Minimal inbound contract shared by every worker: a correlated `ping`. */
-export type WorkerInboundBase = { type: "ping"; id: string };
-
 /** Structured log line forwarded from a worker to the parent logger. */
 export type WorkerLogMessage = {
 	type: "log";
@@ -35,12 +41,6 @@ export type WorkerLogMessage = {
 	msg: string;
 	meta?: Record<string, unknown>;
 };
-
-/** Minimal outbound contract shared by every worker: `pong`, `error`, `log`. */
-export type WorkerOutboundBase =
-	| { type: "pong"; id: string }
-	| { type: "error"; id: string; error: string }
-	| WorkerLogMessage;
 
 /**
  * Parent-side view of a worker subprocess: send typed inbound messages,
@@ -51,17 +51,6 @@ export interface WorkerHandle<Inbound, Outbound> {
 	onMessage(handler: (message: Outbound) => void): () => void;
 	onError(handler: (error: Error) => void): () => void;
 	terminate(): Promise<void>;
-}
-
-/**
- * A {@link WorkerHandle} that can also be (un)referenced so a pending request
- * keeps the parent event loop alive while an idle worker never blocks exit.
- */
-export interface RefCountedWorkerHandle<Inbound, Outbound> extends WorkerHandle<Inbound, Outbound> {
-	/** Re-reference the subprocess so a pending request keeps the parent event loop alive. */
-	ref(): void;
-	/** Drop the reference once the worker is idle so it never blocks process exit. */
-	unref(): void;
 }
 
 /** The raw spawned subprocess plus the parent-side fan-out sets. */
@@ -84,6 +73,12 @@ export interface SpawnedSubprocess<Outbound> {
 	 * wall-clock timers.
 	 */
 	stderrDrained: Promise<void>;
+	/**
+	 * Resolves once the IPC channel closed (the child exited, a SIGKILL included, or either side
+	 * disconnected). Bun hands every message the child sent before that to `inbound` first, so a
+	 * caller that awaits it after a kill has seen the child's last message.
+	 */
+	disconnected: Promise<void>;
 }
 
 /**
@@ -106,19 +101,125 @@ export interface WorkerSpawnCommand {
 export const SMOKE_TEST_TIMEOUT_MS = 30_000;
 
 /**
+ * Resolve the current executable path, falling back to finding the binary on
+ * PATH if the original physical path was unlinked on disk (e.g. Homebrew or a
+ * package manager pruned the prior version directory during an in-flight
+ * upgrade, leaving `process.execPath` pointing at a missing path).
+ */
+export function resolveExecutablePath(): string {
+	const executable = stripWindowsExtendedLengthPathPrefix(process.execPath);
+	if (isCompiledBinary() && !isExecutable(executable)) {
+		const argv0 = stripWindowsExtendedLengthPathPrefix(process.argv0);
+		const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
+		const candidates = [
+			// Prefer the original launcher when invoked with an absolute path
+			isFullyQualifiedPath(argv0) ? argv0 : null,
+			!isPath ? $which(argv0, { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass }) : null,
+			// Generic fallback to finding "omp" on PATH
+			$which("omp", { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass }),
+		];
+		for (const candidate of candidates) {
+			if (candidate && isExecutable(candidate)) {
+				return candidate;
+			}
+		}
+	}
+	return executable;
+}
+
+/**
+ * Resolve the command that re-enters this CLI's entrypoint: the compiled
+ * binary itself, or the runtime plus the declared worker-host entry. Used by
+ * the TUI `/restart` relaunch; workers go through {@link resolveWorkerSpawnCmd},
+ * whose no-host fallback deliberately differs (cwd-relative entry pinned to the
+ * package root for `bun test` IPC). Outside a CLI host this falls back to the
+ * absolute path of `src/cli.ts` so the relaunch keeps the caller's cwd.
+ */
+export function resolveCliEntryCmd(): string[] {
+	const executable = resolveExecutablePath();
+	if (isCompiledBinary()) return [executable];
+	const hostEntry = workerHostEntry();
+	if (hostEntry) return [executable, hostEntry];
+	return [executable, path.resolve(import.meta.dir, "..", "cli.ts")];
+}
+
+/**
+ * Resolve the command that relaunches omp later: `/restart` re-execs it, and
+ * OSC 7577 reports it as the resume command a terminal may run after a reboot.
+ * A compiled binary's `process.execPath` is the realpath of the image that
+ * started this process; versioned installs (Homebrew kegs, mise, Nix, asdf)
+ * put it in a per-version directory behind a stable launcher, repoint the
+ * launcher on upgrade, and eventually delete the old directory. Naming
+ * `process.execPath` would bring the session back on the old version
+ * (issue #19454) or, once it is pruned, not at all (issue #21641). Name the
+ * launcher this process was started through instead, spelled as found and not
+ * resolved through symlinks: `argv0` itself when it is a full path, else its
+ * PATH lookup. Never a different `omp` on PATH: a build started by path
+ * restarts as itself. On Windows a bare `argv0` names no launcher: `cmd.exe`
+ * runs a copy in the current directory before PATH and still passes the bare
+ * name, while PowerShell passes the full path. Keep the entry command when no
+ * executable launcher is found, and leave workers on
+ * {@link resolveExecutablePath} so they stay pinned to the parent build
+ * (issues #16262, #19259).
+ */
+export function resolveRestartCmd(): string[] {
+	if (!isCompiledBinary()) return resolveCliEntryCmd();
+	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
+	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
+	const launcher = isPath
+		? isFullyQualifiedPath(argv0)
+			? argv0
+			: null
+		: process.platform === "win32"
+			? null
+			: $which(argv0, { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass });
+	return launcher && isExecutable(launcher) ? [launcher] : [resolveExecutablePath()];
+}
+
+/** Whether the file at `process.execPath` is no longer the image this process runs (replaced or unlinked). */
+function runningImageReplaced(): boolean {
+	try {
+		const running = fs.statSync("/proc/self/exe");
+		const onDisk = fs.statSync(process.execPath, { throwIfNoEntry: false });
+		return onDisk?.ino !== running.ino || onDisk.dev !== running.dev;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Resolve the command used to relaunch the agent CLI into worker mode. In a
  * compiled binary the entry point is the binary itself; otherwise re-enter the
- * declared worker-host entry with a cwd-relative script path (Bun's subprocess
- * IPC is more reliable that way under `bun test`), falling back to this
- * package's own `src/cli.ts` when no host entry is declared (bun test, SDK
- * embedding).
+ * declared worker-host entry by absolute path. Workers deliberately spawn
+ * without a pinned cwd there: they share the parent's foreground process
+ * group, and terminal cwd heuristics (kitty's new_tab_with_cwd) read the
+ * newest process in that group, so anchoring them to the install dir leaks
+ * into newly opened terminal tabs. With no declared host entry (bun test, SDK
+ * embedding) fall back to a cwd-relative `src/cli.ts`, which Bun subprocess
+ * IPC handles more reliably under `bun test`. A compiled binary refuses to
+ * start in a deleted working directory, so once this process's cwd is gone
+ * (e.g. a removed worktree) the hosted branches pin {@link getSafeProjectCwd}.
+ *
+ * `sameBuild` keeps a worker that runs host-sent code (JS eval preludes) on
+ * this process's build: after an in-place upgrade the on-disk binary is a
+ * different one, but Linux can still exec the running image.
  */
-export function resolveWorkerSpawnCmd(workerArg: string): WorkerSpawnCommand {
-	const executable = stripWindowsExtendedLengthPathPrefix(process.execPath);
-	if (isCompiledBinary()) return { cmd: [executable, workerArg] };
+export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?: boolean }): WorkerSpawnCommand {
+	const executable =
+		options?.sameBuild && process.platform === "linux" && isCompiledBinary() && runningImageReplaced()
+			? "/proc/self/exe"
+			: resolveExecutablePath();
+	// Bun caches `process.cwd()` on the main thread (it throws only in workers),
+	// so check the directory itself.
+	let inherited: string | undefined;
+	try {
+		inherited = process.cwd();
+	} catch {}
+	const cwd = inherited !== undefined && directoryIsEnterableSync(inherited) ? undefined : getSafeProjectCwd();
+	if (isCompiledBinary()) return { cmd: [executable, workerArg], cwd };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
-		return { cmd: [executable, path.basename(hostEntry), workerArg], cwd: path.dirname(hostEntry) };
+		return { cmd: [executable, hostEntry, workerArg], cwd };
 	}
 	const packageRoot = path.resolve(import.meta.dir, "..", "..");
 	return { cmd: [executable, "src/cli.ts", workerArg], cwd: packageRoot };
@@ -136,10 +237,45 @@ export function workerEnvFromParent(overlay?: Record<string, string>): Record<st
 		const value = base[key];
 		if (typeof value === "string") merged[key] = value;
 	}
+	// Inherited repo-location overrides must not reach a worker or the PTY
+	// daemons it hosts (issue #11082); an explicit overlay still wins below.
+	stripGitRepoLocationEnv(merged);
 	if (overlay) {
 		for (const key in overlay) merged[key] = overlay[key];
 	}
 	return merged;
+}
+
+/**
+ * `LD_LIBRARY_PATH` overlay that lets a dlopen'd native addon find its C++
+ * runtime. The ONNX addons installed on demand under `~/.omp/agent/cache/**`
+ * are `process.dlopen`'d and need `libstdc++.so.6` / `libgcc_s.so.1`; because
+ * each addon carries its own `DT_RUNPATH`, an RPATH on our executable cannot
+ * satisfy them, so the path has to come from the environment. On distros where
+ * those libraries are outside the loader's default search path (NixOS) the
+ * packaged build exports `OMP_NATIVE_LIBRARY_PATH` (see `nix/package.nix`).
+ * Appended last so an inherited `LD_LIBRARY_PATH` keeps precedence.
+ * Pure for testability; see {@link inferenceWorkerEnv} for the spawn-time glue.
+ */
+export function nativeLibraryPathOverlay(
+	env: Record<string, string | undefined>,
+	platform: NodeJS.Platform,
+): Record<string, string> {
+	if (platform !== "linux") return {};
+	const native = env.OMP_NATIVE_LIBRARY_PATH;
+	if (typeof native !== "string" || native.length === 0) return {};
+	const inherited = env.LD_LIBRARY_PATH;
+	return { LD_LIBRARY_PATH: inherited ? `${inherited}:${native}` : native };
+}
+
+/**
+ * Env for an ONNX inference worker: the parent env plus the native library
+ * path. Only these workers get it — the daemon spawns user PTY sessions
+ * and eval kernels through {@link workerEnvFromParent}, and rewriting the
+ * loader search path of arbitrary user commands risks a `GLIBCXX` mismatch.
+ */
+export function inferenceWorkerEnv(overlay?: Record<string, string>): Record<string, string> {
+	return workerEnvFromParent({ ...nativeLibraryPathOverlay($env, process.platform), ...overlay });
 }
 
 /**
@@ -171,8 +307,12 @@ export function createWorkerSubprocess<Outbound>(options: {
 	const intentionalExit = { value: false };
 	const stderrTail = new StderrTail(STDERR_TAIL_LIMIT_BYTES);
 	const stderrDrained = Promise.withResolvers<void>();
+	const disconnected = Promise.withResolvers<void>();
 	const stderrCapture = createStderrCapture(options.exitLabel);
 	let stderrDrainStarted = false;
+	// Reassigned once the worker IPC fault handler is registered (after spawn);
+	// invoked from onExit to drop the registration.
+	let unregisterFault: () => void = () => {};
 	const startStderrDrain = (): void => {
 		if (stderrDrainStarted) return;
 		stderrDrainStarted = true;
@@ -191,7 +331,11 @@ export function createWorkerSubprocess<Outbound>(options: {
 		ipc(message) {
 			for (const handler of inbound) handler(message as Outbound);
 		},
+		onDisconnect() {
+			disconnected.resolve();
+		},
 		onExit(_proc, exitCode, signalCode) {
+			unregisterFault();
 			startStderrDrain();
 			if (exitCode === 0 && !options.reportCleanExit) return;
 			// Swallow only the expected SIGKILL from `terminate()`; every other
@@ -210,11 +354,38 @@ export function createWorkerSubprocess<Outbound>(options: {
 			});
 		},
 	});
+	// Bun raises a malformed advanced-serialization frame as a process-global
+	// uncaughtException with no channel attribution (oven-sh/bun#37287). Register
+	// a fault handler so that failure rejects this worker's in-flight requests and
+	// recycles it — a worker that sent a bad frame but stays alive never fires
+	// onExit, so callers would otherwise await forever. Unregistered in onExit.
+	let faulted = false;
+	unregisterFault = postmortem.registerWorkerIpcFaultHandler(cause => {
+		if (faulted) return;
+		faulted = true;
+		const err = new Error(`${options.exitLabel}: worker sent a malformed IPC frame; recycling worker`, { cause });
+		for (const handler of errors) handler(err);
+		// Recycle the (possibly still-alive) worker; mark the exit intentional so
+		// the SIGKILL's onExit does not surface a duplicate error.
+		intentionalExit.value = true;
+		try {
+			proc.kill("SIGKILL");
+		} catch {
+			// Already gone.
+		}
+	});
 	// Don't keep the parent event loop alive on an idle worker; the dispose
 	// path calls `terminate()` explicitly. Bun's test runner starves IPC for
 	// unref'd subprocesses, so keep it referenced only under tests.
 	if (!isBunTestRuntime() && options.unref !== false) proc.unref();
-	return { proc, inbound, errors, intentionalExit, stderrDrained: stderrDrained.promise };
+	return {
+		proc,
+		inbound,
+		errors,
+		intentionalExit,
+		stderrDrained: stderrDrained.promise,
+		disconnected: disconnected.promise,
+	};
 }
 
 /**
@@ -269,8 +440,11 @@ interface StderrCapture {
 /** Create a file-backed stderr target that does not pin Bun's event loop. */
 function createStderrCapture(exitLabel: string): StderrCapture {
 	try {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "op-worker-stderr-"));
-		const fd = fs.openSync(path.join(dir, "stderr.log"), "w+");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-worker-stderr-"));
+		const fd = fs.openSync(
+			path.join(dir, "stderr.log"),
+			fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC,
+		);
 		const cleanupOnExit = (): void => cleanupStderrCapture({ target: fd, fd, dir, cleanupOnExit: null });
 		process.once("exit", cleanupOnExit);
 		return { target: fd, fd, dir, cleanupOnExit };
@@ -364,62 +538,32 @@ export function createWorkerHandle<Inbound, Outbound>(
 	};
 }
 
-/**
- * A stand-in handle used when the worker subprocess cannot be spawned. It
- * ponges `ping` (so the smoke probe and readiness checks still resolve) and
- * answers every other request with the spawn error so callers fail fast
- * instead of awaiting forever.
- */
-export function createUnavailableWorker<
-	Inbound extends { type: string; id: string },
-	Outbound extends { type: string },
->(error: unknown): WorkerHandle<Inbound, Outbound> {
-	const listeners = new Set<(message: Outbound) => void>();
-	const errorMessage = error instanceof Error ? error.message : String(error);
-	const emit = (message: WorkerOutboundBase): void => {
-		// The stub only ever emits pong/error — members of every concrete worker
-		// Outbound union — but the generic cannot prove it, hence the assertion.
-		for (const listener of listeners) listener(message as unknown as Outbound);
-	};
-	return {
-		send(message) {
-			queueMicrotask(() => {
-				if (message.type === "ping") {
-					emit({ type: "pong", id: message.id });
-					return;
-				}
-				emit({ type: "error", id: message.id, error: errorMessage });
-			});
-		},
-		onMessage(handler) {
-			listeners.add(handler);
-			return () => listeners.delete(handler);
-		},
-		onError() {
-			return () => {};
-		},
-		async terminate() {
-			listeners.clear();
-		},
-	};
+/** Builds the error {@link listenWorkerErrors} reports for each Worker failure event. */
+export interface WorkerErrorSources {
+	event(event: ErrorEvent): Error;
+	messageError(data: unknown): Error;
+	/** When set, the worker's `close` event is reported as this error. */
+	exit?(): Error;
 }
 
-/**
- * Spawn a worker handle, falling back to {@link createUnavailableWorker} (after
- * a warning) when the subprocess cannot be created so the feature degrades
- * gracefully instead of throwing into callers.
- */
-export function spawnWorkerOrUnavailable<Handle>(
-	spawn: () => Handle,
-	unavailable: (error: unknown) => Handle,
-	warnMessage: string,
-): Handle {
-	try {
-		return spawn();
-	} catch (error) {
-		logger.warn(warnMessage, { error: error instanceof Error ? error.message : String(error) });
-		return unavailable(error);
-	}
+/** Forwards a Worker's `error`, `messageerror` and (optionally) `close` events to `handler`; returns the unsubscribe. Shared by the in-thread worker handles. */
+export function listenWorkerErrors(
+	worker: Worker,
+	handler: (error: Error) => void,
+	sources: WorkerErrorSources,
+): () => void {
+	const onError = (event: ErrorEvent): void => handler(sources.event(event));
+	const onMessageError = (event: MessageEvent): void => handler(sources.messageError(event.data));
+	const exit = sources.exit;
+	const onClose = exit ? (): void => handler(exit()) : undefined;
+	worker.addEventListener("error", onError);
+	worker.addEventListener("messageerror", onMessageError);
+	if (onClose) worker.addEventListener("close", onClose);
+	return () => {
+		worker.removeEventListener("error", onError);
+		worker.removeEventListener("messageerror", onMessageError);
+		if (onClose) worker.removeEventListener("close", onClose);
+	};
 }
 
 /** Forward a worker's structured `log` message to the matching logger level. */
@@ -427,37 +571,4 @@ export function logWorkerMessage(message: WorkerLogMessage): void {
 	if (message.level === "debug") logger.debug(message.msg, message.meta);
 	else if (message.level === "warn") logger.warn(message.msg, message.meta);
 	else logger.error(message.msg, message.meta);
-}
-
-/**
- * Drive the ping/pong readiness probe wired into `op --smoke-test`: send one
- * `ping`, resolve on the first `pong` (ignoring `log` chatter), and reject on
- * any other message, a worker error, or the timeout. Always tears the handle
- * down on the way out. `label` prefixes the failure messages.
- */
-export async function smokeTestWorker<Inbound extends { type: string; id: string }, Outbound extends { type: string }>(
-	handle: WorkerHandle<Inbound, Outbound>,
-	label: string,
-	timeoutMs: number,
-): Promise<void> {
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const timer = setTimeout(() => reject(new Error(`${label} did not pong within ${timeoutMs}ms`)), timeoutMs);
-	const unsubscribeMessage = handle.onMessage(message => {
-		if (message.type === "pong") {
-			resolve();
-			return;
-		}
-		if (message.type === "log") return;
-		reject(new Error(`${label}: expected pong, got ${JSON.stringify(message)}`));
-	});
-	const unsubscribeError = handle.onError(reject);
-	try {
-		handle.send({ type: "ping", id: "smoke" } as Inbound);
-		await promise;
-	} finally {
-		clearTimeout(timer);
-		unsubscribeMessage();
-		unsubscribeError();
-		await handle.terminate();
-	}
 }

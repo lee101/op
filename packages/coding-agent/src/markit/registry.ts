@@ -1,5 +1,6 @@
 // Adapted from markit-ai (MIT). See ./NOTICE.
 import * as path from "node:path";
+import { toError } from "@oh-my-pi/pi-utils";
 import { DocxConverter } from "./converters/docx";
 import { EpubConverter } from "./converters/epub";
 import { PdfConverter } from "./converters/pdf";
@@ -10,7 +11,7 @@ import type { ConversionResult, Converter, MarkitOptions, StreamInfo } from "./t
 /**
  * In-house document → markdown engine (replaces the `markit-ai` package).
  *
- * Only the document converters op routes are registered (pdf, docx, pptx,
+ * Only the document converters omp routes are registered (pdf, docx, pptx,
  * xlsx, epub). The first converter whose `accepts()` returns true and whose
  * `convert()` succeeds wins.
  */
@@ -47,7 +48,7 @@ export class Markit {
 			try {
 				return await converter.convert(input, streamInfo, this.#options);
 			} catch (err) {
-				errors.push({ converter: converter.name, error: err instanceof Error ? err : new Error(String(err)) });
+				errors.push({ converter: converter.name, error: toError(err) });
 			}
 		}
 		if (errors.length > 0) {

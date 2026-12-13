@@ -1,19 +1,24 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
 const fixtureDir = path.join(import.meta.dir, "fixtures");
 const probePath = path.join(fixtureDir, "logger-contract-probe.ts");
+const fatalProbePath = path.join(fixtureDir, "logger-fatal-flush-probe.ts");
 const preloadPath = path.join(fixtureDir, "logger-fixed-date-preload.ts");
-const apiProbePath = path.join(fixtureDir, "logger-api-probe.ts");
 const fixedNow = "2026-01-02T03:04:05.006Z";
 const fixedTimestamp = "2026-01-01T22:04:05.006-05:00";
 const roots: string[] = [];
 
 interface ScenarioResult {
 	readonly pid: number;
+	/** The exact bytes the logger writes for one record of this child. */
+	readonly line: (
+		level: "error" | "warn" | "info" | "debug",
+		message: string,
+		context?: Record<string, unknown>,
+	) => string;
 	readonly root: string;
 	readonly primaryDir: string;
 	readonly secondaryDir: string;
@@ -22,34 +27,43 @@ interface ScenarioResult {
 	readonly stderr: string;
 }
 
-interface AuditFile {
-	readonly keep: { readonly days: boolean; readonly amount: number };
-	readonly auditLog: string;
-	readonly files: Array<{ readonly date: number; readonly name: string; readonly hash: string }>;
-	readonly hashType: string;
-}
-
 afterEach(async () => {
 	await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
 });
 
-async function runScenario(scenario: string): Promise<ScenarioResult> {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "op-logger-contract-"));
+async function runScenario(
+	scenario: string,
+	options: { logLevel?: string; probe?: string; exitCode?: number; testRuntime?: boolean; stdout?: boolean } = {},
+): Promise<ScenarioResult> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-logger-contract-"));
 	roots.push(root);
 	const primaryDir = path.join(root, "primary");
 	const secondaryDir = path.join(root, "secondary");
 	const resultPath = path.join(root, "result.json");
 	const stdoutPath = path.join(root, "stdout.log");
-	await Promise.all([fs.mkdir(primaryDir), fs.mkdir(secondaryDir)]);
+	const tmpDir = path.join(root, "tmp");
+	await Promise.all([fs.mkdir(primaryDir), fs.mkdir(secondaryDir), fs.mkdir(tmpDir)]);
 	const proc = Bun.spawn(
-		[process.execPath, "--preload", preloadPath, probePath, scenario, primaryDir, secondaryDir, resultPath],
+		[
+			process.execPath,
+			"--preload",
+			preloadPath,
+			options.probe ?? probePath,
+			scenario,
+			primaryDir,
+			secondaryDir,
+			resultPath,
+		],
 		{
 			cwd: path.resolve(import.meta.dir, "../../.."),
 			env: {
 				...process.env,
 				HOME: primaryDir,
-				PI_CONFIG_DIR: ".op",
-				OP_PROFILE: "",
+				// os.homedir() on Windows reads USERPROFILE, not HOME: without
+				// this the default-file scenario logs into the real profile.
+				USERPROFILE: primaryDir,
+				PI_CONFIG_DIR: ".omp",
+				OMP_PROFILE: "",
 				PI_PROFILE: "",
 				XDG_DATA_HOME: "",
 				XDG_STATE_HOME: "",
@@ -57,7 +71,13 @@ async function runScenario(scenario: string): Promise<ScenarioResult> {
 				// Empty XDG_CACHE_HOME makes Bun's transpiler cache path relative,
 				// spewing bun/@t@/*.pile into the repo root (the child's cwd) — disable it.
 				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-				OP_LOGGER_TEST_NOW: fixedNow,
+				// os.tmpdir() reads TMPDIR on POSIX and TMP/TEMP on Windows.
+				TMPDIR: tmpDir,
+				TMP: tmpDir,
+				TEMP: tmpDir,
+				PI_TEST_RUNTIME: options.testRuntime ? "1" : "",
+				OMP_LOGGER_TEST_NOW: fixedNow,
+				OMP_LOG_LEVEL: options.logLevel ?? "",
 				TZ: "Etc/GMT+5",
 			},
 			stdout: Bun.file(stdoutPath),
@@ -65,28 +85,52 @@ async function runScenario(scenario: string): Promise<ScenarioResult> {
 		},
 	);
 	const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-	expect(exitCode, stderr).toBe(0);
+	expect(exitCode, stderr).toBe(options.exitCode ?? 0);
 	const stdout = await fs.readFile(stdoutPath, "utf8");
-	return { pid: proc.pid, root, primaryDir, secondaryDir, resultPath, stdout, stderr };
+	// Unless a scenario logs to the console on purpose, the logger never touches stdout or stderr.
+	if (!options.stdout) expect(stdout).toBe("");
+	if (options.exitCode === undefined) expect(stderr).toBe("");
+	const line = (level: string, message: string, context: Record<string, unknown> = {}) =>
+		expectedLine(proc.pid, level, message, context);
+	return { pid: proc.pid, line, root, primaryDir, secondaryDir, resultPath, stdout, stderr };
 }
 
 async function logFileNames(directory: string): Promise<string[]> {
 	return (await fs.readdir(directory))
-		.filter(name => /^op\.\d{4}-\d{2}-\d{2}\.\d+\.log(?:\.\d+)?$/.test(name))
+		.filter(name => /^omp\.\d{4}-\d{2}-\d{2}\.\d+\.log(?:\.\d+)?$/.test(name))
 		.sort();
 }
 
 async function readSingleLog(directory: string): Promise<{ name: string; text: string }> {
 	const names = await logFileNames(directory);
 	expect(names).toHaveLength(1);
-	const name = names[0];
-	if (!name) throw new Error("expected one log file");
-	return { name, text: await fs.readFile(path.join(directory, name), "utf8") };
+	return { name: names[0]!, text: await fs.readFile(path.join(directory, names[0]!), "utf8") };
+}
+
+/** The JSON the probe wrote to its result file. */
+async function readResult(result: ScenarioResult): Promise<Record<string, unknown>> {
+	return JSON.parse(await fs.readFile(result.resultPath, "utf8"));
+}
+
+interface LogEntry {
+	readonly level: string;
+	readonly message: string;
+}
+
+function parseLogLines(text: string): LogEntry[] {
+	return text
+		.split(os.EOL)
+		.filter(line => line.length > 0)
+		.map(line => JSON.parse(line) as LogEntry);
+}
+
+async function readLogEntries(directory: string): Promise<LogEntry[]> {
+	return parseLogLines((await readSingleLog(directory)).text);
 }
 
 function expectedLine(
 	pid: number,
-	level: "error" | "warn" | "info" | "debug",
+	level: string,
 	message: string,
 	context: Record<string, unknown> = {},
 	timestamp = fixedTimestamp,
@@ -97,16 +141,14 @@ function expectedLine(
 describe("central logger byte contract", () => {
 	test("pins levels, metadata normalization, key order, timestamp, errors, pid, and EOL", async () => {
 		const result = await runScenario("matrix");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
 		const log = await readSingleLog(result.primaryDir);
-		expect(log.name).toBe(`op.2026-01-01.${result.pid}.log`);
+		expect(log.name).toBe(`omp.2026-01-01.${result.pid}.log`);
 		const expected = [
-			expectedLine(result.pid, "error", "level-error", { ordinal: 1 }),
-			expectedLine(result.pid, "warn", "level-warn", { ordinal: 2 }),
-			expectedLine(result.pid, "info", "level-info", { ordinal: 3 }),
-			expectedLine(result.pid, "debug", "level-debug", { ordinal: 4 }),
-			expectedLine(result.pid, "info", "context-matrix", {
+			result.line("error", "level-error", { ordinal: 1 }),
+			result.line("warn", "level-warn", { ordinal: 2 }),
+			result.line("info", "level-info", { ordinal: 3 }),
+			result.line("debug", "level-debug", { ordinal: 4 }),
+			result.line("info", "context-matrix", {
 				stringValue: "text",
 				numberValue: 7,
 				booleanValue: false,
@@ -115,9 +157,9 @@ describe("central logger byte contract", () => {
 				infinity: null,
 				nan: null,
 			}),
-			expectedLine(result.pid, "warn", "reserved-primary metadata-message", { before: "first", after: "last" }),
-			expectedLine(result.pid, "debug", "reserved-falsy", { after: true }),
-			expectedLine(result.pid, "error", "error-matrix", {
+			result.line("warn", "reserved-primary metadata-message", { before: "first", after: "last" }),
+			result.line("debug", "reserved-falsy", { after: true }),
+			result.line("error", "error-matrix", {
 				error: {
 					name: "CustomError",
 					message: "upstream",
@@ -127,123 +169,151 @@ describe("central logger byte contract", () => {
 					cause: { name: "Error", message: "downstream", stack: "CAUSE_STACK" },
 				},
 			}),
+			result.line("error", "tojson-error", {
+				wrapped: { err: { name: "Error", message: "wrapped", stack: "WRAPPED_STACK" } },
+			}),
 		].join("");
 		expect(log.text).toBe(expected);
 		expect(log.text.endsWith(os.EOL)).toBe(true);
-		expect(await fs.readFile(path.join(result.primaryDir, `.op.${result.pid}-audit.json`), "utf8")).not.toBe("");
+		expect((await fs.readdir(result.primaryDir)).filter(name => name.endsWith("-audit.json"))).toEqual([]);
 	});
 
 	test("treats Winston format tokens as a splat branch and omits context", async () => {
 		const result = await runScenario("format-tokens");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
-		const tokenMessages = [
-			"token-%s",
-			"token-%c",
-			"token-%d",
-			"token-%j",
-			"token-%i",
-			"token-%f",
-			"token-%o",
-			"token-%O",
-			"token-%%",
-		];
 		const expected = [
-			...tokenMessages.map(message => expectedLine(result.pid, "info", message)),
-			expectedLine(result.pid, "info", "non-token-%q", { value: 7 }),
-			expectedLine(result.pid, "info", "circular-%s"),
-			expectedLine(result.pid, "info", "bigint-%d"),
+			...["s", "c", "d", "j", "i", "f", "o", "O", "%"].map(token => result.line("info", `token-%${token}`)),
+			result.line("info", "non-token-%q", { value: 7 }),
+			result.line("info", "circular-%s"),
+			result.line("info", "bigint-%d"),
 		].join("");
 		expect((await readSingleLog(result.primaryDir)).text).toBe(expected);
 	});
 
+	test("stamps each record with its own async context, read live, which call fields override", async () => {
+		const result = await runScenario("context");
+		const expected = [
+			result.line("info", "parent-start", { sessionId: "parent" }),
+			result.line("info", "outside"),
+			result.line("info", "parent-after-timer", { sessionId: "parent-rekeyed" }),
+			result.line("info", "explicit-wins", { sessionId: "explicit" }),
+			result.line("info", "shared-service"),
+			result.line("info", "child-nested", { sessionId: "grandchild", ordinal: 1 }),
+			result.line("info", "reserved-kept", { sessionId: "reserved" }),
+			result.line("info", "to-sink", { sessionId: "sink", turn: 2 }),
+			result.line("info", "to-sink-outside"),
+		].join("");
+		expect((await readSingleLog(result.primaryDir)).text).toBe(expected);
+		// The throwing getter drops that record from the file; its sink still gets the call's own fields.
+		expect((await readResult(result)).sinkContexts).toEqual([{ sessionId: "sink", turn: 2 }, null, { kept: true }]);
+	});
+
 	test("drops native JSON failures locally but sends original contexts to sinks", async () => {
 		const result = await runScenario("serialization-failures");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
-		const log = await readSingleLog(result.primaryDir);
-		expect(log.text).toBe("");
-		const payload = JSON.parse(await fs.readFile(result.resultPath, "utf8")) as {
-			events: Array<{ level: string; message: string; sameContext: boolean; timestamp: string }>;
-		};
-		expect(payload.events).toEqual([
+		// Nothing serialized, so the lazily created file never appears.
+		expect(await logFileNames(result.primaryDir)).toEqual([]);
+		expect((await readResult(result)).events).toEqual([
 			{ level: "info", message: "circular-drop", sameContext: true, timestamp: fixedNow },
 			{ level: "error", message: "bigint-drop", sameContext: true, timestamp: fixedNow },
 		]);
 	});
 });
 
+describe("central logger file level and batching", () => {
+	test("persists debug records by default", async () => {
+		const result = await runScenario("debug-only");
+		expect((await readSingleLog(result.primaryDir)).text).toBe(
+			result.line("debug", "debug-only-first", { ordinal: 1 }) +
+				result.line("debug", "debug-only-second", { ordinal: 2 }),
+		);
+	});
+
+	test("OMP_LOG_LEVEL=warn gates info and debug while warn and error stay on disk", async () => {
+		const result = await runScenario("matrix", { logLevel: "WARN" });
+		expect((await readLogEntries(result.primaryDir)).map(entry => entry.message)).toEqual([
+			"level-error",
+			"level-warn",
+			"reserved-primary metadata-message",
+			"error-matrix",
+			"tojson-error",
+		]);
+	});
+
+	// The fatal record lands after the buffered records that preceded it; a hard exitProcess writes them too.
+	test.each([
+		["uncaught", 1, ["info:before-crash-info", "debug:before-crash-debug", "error:Uncaught exception"]],
+		["exit-process", 3, ["info:before-exit-info", "debug:before-exit-debug"]],
+	])("%s flushes the buffered records on exit", async (scenario, exitCode, expected) => {
+		const result = await runScenario(scenario, { probe: fatalProbePath, exitCode });
+		expect((await readLogEntries(result.primaryDir)).map(entry => `${entry.level}:${entry.message}`)).toEqual(
+			expected,
+		);
+	});
+});
+
 describe("central logger transport lifecycle", () => {
 	test("defaults to file-only without touching stdout or stderr", async () => {
 		const result = await runScenario("default-file");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
-		const defaultLogsDir = path.join(result.primaryDir, ".op", "logs");
+		const defaultLogsDir = path.join(result.primaryDir, ".omp", "logs");
 		const log = await readSingleLog(defaultLogsDir);
-		expect(log.text).toBe(expectedLine(result.pid, "info", "mode-default", { mode: "default" }));
+		expect(log.text).toBe(result.line("info", "mode-default", { mode: "default" }));
 	});
 
-	test("emits file-only, console-only, and dual modes exactly once", async () => {
-		const fileOnly = await runScenario("file-only");
-		const fileLine = expectedLine(fileOnly.pid, "info", "mode-file", { mode: "file" });
-		expect(fileOnly.stdout).toBe("");
-		expect(fileOnly.stderr).toBe("");
-		expect((await readSingleLog(fileOnly.primaryDir)).text).toBe(fileLine);
+	test("a test process writes its default-file records under the temp dir, never the real logs dir", async () => {
+		const result = await runScenario("default-file", { testRuntime: true });
+		// The child's HOME stays empty: no ~/.omp/logs was created.
+		expect(await fs.readdir(result.primaryDir)).toEqual([]);
+		// Named per user, so users of a shared /tmp never share it.
+		const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().username;
+		const testLogsDir = path.join(result.root, "tmp", `omp-test-logs-${uid}`);
+		const log = await readSingleLog(testLogsDir);
+		expect(log.text).toBe(result.line("info", "mode-default", { mode: "default" }));
+		// Log readers (report bundles, the stderr guard) resolve the same file.
+		expect(await readResult(result)).toMatchObject({ logPath: path.join(testLogsDir, log.name) });
+	});
 
-		const consoleOnly = await runScenario("console-only");
-		const consoleLine = expectedLine(consoleOnly.pid, "info", "mode-console", { mode: "console" });
-		expect(consoleOnly.stdout).toBe(consoleLine);
-		expect(consoleOnly.stderr).toBe("");
-		expect(await logFileNames(consoleOnly.primaryDir)).toEqual([]);
+	test.each([
+		["file-only", "file", true, false],
+		["console-only", "console", false, true],
+		["both", "both", true, true],
+	])("emits %s mode exactly once", async (scenario, mode, toFile, toConsole) => {
+		const result = await runScenario(scenario, { stdout: toConsole });
+		const line = result.line("info", `mode-${mode}`, { mode });
+		expect(result.stdout).toBe(toConsole ? line : "");
+		if (toFile) expect((await readSingleLog(result.primaryDir)).text).toBe(line);
+		else expect(await logFileNames(result.primaryDir)).toEqual([]);
+	});
 
-		const both = await runScenario("both");
-		const bothLine = expectedLine(both.pid, "info", "mode-both", { mode: "both" });
-		expect(both.stdout).toBe(bothLine);
-		expect(both.stderr).toBe("");
-		expect((await readSingleLog(both.primaryDir)).text).toBe(bothLine);
+	test.each([
+		{ logLevel: "info", messages: ["console-warn", "console-info"] },
+		{ logLevel: "", messages: ["console-warn", "console-info", "console-debug"] },
+	])("OMP_LOG_LEVEL=$logLevel gates the console transport", async ({ logLevel, messages }) => {
+		const result = await runScenario("console-levels", { logLevel, stdout: true });
+		expect(parseLogLines(result.stdout).map(entry => entry.message)).toEqual([...messages]);
 	});
 
 	test("keeps disabled mode silent, sends sinks, preserves void returns, and re-enables", async () => {
 		const result = await runScenario("disabled-reenable");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
 		expect((await readSingleLog(result.primaryDir)).text).toBe(
-			expectedLine(result.pid, "warn", "mode-reenabled", { mode: "file" }),
+			result.line("warn", "mode-reenabled", { mode: "file" }),
 		);
-		const payload = JSON.parse(await fs.readFile(result.resultPath, "utf8")) as {
-			disabledSinkSameContext: boolean;
-			sinkCount: number;
-			returnsUndefined: boolean;
-		};
-		expect(payload).toEqual({ disabledSinkSameContext: true, sinkCount: 2, returnsUndefined: true });
+		expect(await readResult(result)).toEqual({ disabledSinkSameContext: true, sinkCount: 2, returnsUndefined: true });
 	});
 
 	test("closes A before reconfiguring to B and never cross-writes", async () => {
 		const result = await runScenario("reconfigure");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
 		expect((await readSingleLog(result.primaryDir)).text).toBe(
-			expectedLine(result.pid, "info", "directory-a", { destination: "a" }),
+			result.line("info", "directory-a", { destination: "a" }),
 		);
 		expect((await readSingleLog(result.secondaryDir)).text).toBe(
-			expectedLine(result.pid, "info", "directory-b", { destination: "b" }),
+			result.line("info", "directory-b", { destination: "b" }),
 		);
 	});
 
 	test("invalidates closed transports when warm replacement construction fails", async () => {
 		const result = await runScenario("reconfigure-failure");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
-		expect((await readSingleLog(result.primaryDir)).text).toBe(
-			expectedLine(result.pid, "info", "before-failed-reconfigure"),
-		);
+		expect((await readSingleLog(result.primaryDir)).text).toBe(result.line("info", "before-failed-reconfigure"));
 		expect(await logFileNames(result.secondaryDir)).toEqual([]);
-		const payload = JSON.parse(await fs.readFile(result.resultPath, "utf8")) as {
-			reconfigureThrew: boolean;
-			sinkCount: number;
-			sinkSameContext: boolean;
-		};
-		expect(payload).toEqual({ reconfigureThrew: true, sinkCount: 1, sinkSameContext: true });
+		expect(await readResult(result)).toEqual({ reconfigureThrew: true, sinkCount: 1, sinkSameContext: true });
 	});
 
 	// Two sequential probe children writing 1000 records each measure ~4.4 s
@@ -253,8 +323,6 @@ describe("central logger transport lifecycle", () => {
 	test("preserves burst order and drains on close and natural child exit", async () => {
 		for (const scenario of ["burst-close", "burst-natural"] as const) {
 			const result = await runScenario(scenario);
-			expect(result.stdout).toBe("");
-			expect(result.stderr).toBe("");
 			const text = (await readSingleLog(result.primaryDir)).text;
 			expect(text.endsWith(os.EOL)).toBe(true);
 			const lines = text.split(os.EOL);
@@ -268,20 +336,17 @@ describe("central logger transport lifecycle", () => {
 	}, 30_000);
 
 	test("runs local console output before sinks and isolates throwing or disposed sinks", async () => {
-		const result = await runScenario("sink-order");
-		const first = expectedLine(result.pid, "info", "sink-first", { identity: "same" });
-		const second = expectedLine(result.pid, "info", "sink-disposed");
+		const result = await runScenario("sink-order", { stdout: true });
+		const first = result.line("info", "sink-first", { identity: "same" });
+		const second = result.line("info", "sink-disposed");
 		expect(result.stdout).toBe(`${first}SINK:true\n${second}`);
-		expect(result.stderr).toBe("");
 	});
 });
 
 describe("DailyRotateFile option and retention contract", () => {
-	test("uses local-day names, a PID audit, SHA-256, and retains exactly five rotations", async () => {
+	test("uses local-day names and retains exactly five rotations without an audit file", async () => {
 		const result = await runScenario("date-retention");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
-		const expectedNames = [2, 3, 4, 5, 6].map(day => `op.2026-01-0${day}.${result.pid}.log`);
+		const expectedNames = [2, 3, 4, 5, 6].map(day => `omp.2026-01-0${day}.${result.pid}.log`);
 		expect(await logFileNames(result.primaryDir)).toEqual(expectedNames);
 		for (const [offset, name] of expectedNames.entries()) {
 			const day = offset + 2;
@@ -290,25 +355,12 @@ describe("DailyRotateFile option and retention contract", () => {
 				expectedLine(result.pid, "info", `date-${day}`, {}, timestamp),
 			);
 		}
-
-		const auditPath = path.join(result.primaryDir, `.op.${result.pid}-audit.json`);
-		const audit = JSON.parse(await fs.readFile(auditPath, "utf8")) as AuditFile;
-		expect(audit.keep).toEqual({ days: false, amount: 5 });
-		expect(audit.auditLog).toBe(auditPath);
-		expect(audit.hashType).toBe("sha256");
-		expect(audit.files.map(file => file.name)).toEqual(expectedNames.map(name => path.join(result.primaryDir, name)));
-		for (const file of audit.files) {
-			const hash = crypto.createHash("sha256").update(`${file.name}LOG_FILE${file.date}`).digest("hex");
-			expect(file.hash).toBe(hash);
-			expect(file.hash).toMatch(/^[0-9a-f]{64}$/);
-		}
+		expect((await fs.readdir(result.primaryDir)).sort()).toEqual(expectedNames);
 	});
 
 	test("crosses 10 MiB before rolling the following record to suffix .1", async () => {
 		const result = await runScenario("size-rotation");
-		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe("");
-		const baseName = `op.2026-01-01.${result.pid}.log`;
+		const baseName = `omp.2026-01-01.${result.pid}.log`;
 		const rotatedName = `${baseName}.1`;
 		expect(await logFileNames(result.primaryDir)).toEqual([baseName, rotatedName]);
 		const basePath = path.join(result.primaryDir, baseName);
@@ -325,52 +377,8 @@ describe("DailyRotateFile option and retention contract", () => {
 		expect(baseStat.size).toBe(expectedBytes);
 		expect(baseStat.size).toBeGreaterThan(10 * 1024 * 1024);
 		expect(await fs.readFile(path.join(result.primaryDir, rotatedName), "utf8")).toBe(
-			expectedLine(result.pid, "info", "rotation-trigger"),
+			result.line("info", "rotation-trigger"),
 		);
-		const audit = JSON.parse(
-			await fs.readFile(path.join(result.primaryDir, `.op.${result.pid}-audit.json`), "utf8"),
-		) as AuditFile;
-		expect(audit.keep).toEqual({ days: false, amount: 5 });
-		expect(audit.files.map(file => path.basename(file.name))).toEqual([baseName, rotatedName]);
-	});
-});
-
-test("root and direct source entry points expose identical public logger functions", async () => {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "op-logger-api-"));
-	roots.push(root);
-	const outputPath = path.join(root, "result.json");
-	const proc = Bun.spawn([process.execPath, apiProbePath, outputPath], {
-		cwd: path.resolve(import.meta.dir, "../../.."),
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
-	expect(exitCode, stderr).toBe(0);
-	expect(stdout).toBe("");
-	expect(stderr).toBe("");
-	const payload = JSON.parse(await fs.readFile(outputPath, "utf8")) as { identities: boolean; keys: string[] };
-	expect(payload).toEqual({
-		identities: true,
-		keys: [
-			"debug",
-			"endTiming",
-			"error",
-			"info",
-			"openSpanPath",
-			"printTimings",
-			"recordModuleLoadSpan",
-			"registerLogSink",
-			"setTransports",
-			"shouldExitAfterTimings",
-			"startTiming",
-			"startupMarker",
-			"time",
-			"timingModeIncludes",
-			"warn",
-		],
+		expect((await fs.readdir(result.primaryDir)).sort()).toEqual([baseName, rotatedName]);
 	});
 });

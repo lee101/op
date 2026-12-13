@@ -13,11 +13,15 @@ import tomllib
 from collections.abc import Mapping
 from functools import cache
 from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from robomp.git_ops import DirtyState
-from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
+from robomp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRequestInfo, RepoInfo
+from robomp.issue_index import entry_state
 from robomp.sandbox import Workspace
+
+if TYPE_CHECKING:
+    from robomp.worker import ReleaseTaskContext
 
 _PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 
@@ -142,8 +146,58 @@ def system_append_pr_review(*, repo: RepoInfo, issue: IssueInfo, workspace: Work
     )
 
 
-def kickoff(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace) -> str:
-    return render(_load("kickoff_issue.md"), {"repo": repo, "issue": issue, "workspace": workspace})
+def system_append_release(
+    *,
+    repo: RepoInfo,
+    release: ReleaseTaskContext,
+    workspace: Workspace,
+    release_commit_prefix: str,
+) -> str:
+    """Render the invariant release-repair instructions for every round."""
+    return render(
+        _load("system_append_release.md"),
+        {
+            "repo": repo,
+            "release": release,
+            "workspace": workspace,
+            "release_commit_prefix": release_commit_prefix,
+        },
+    )
+
+
+def kickoff_release(*, repo: RepoInfo, release: ReleaseTaskContext, workspace: Workspace) -> str:
+    """Render the first failed-CI round for a release."""
+    return render(
+        _load("kickoff_release.md"),
+        {"repo": repo, "release": release, "workspace": workspace},
+    )
+
+
+def followup_release(*, repo: RepoInfo, release: ReleaseTaskContext, workspace: Workspace) -> str:
+    """Render a later or crash-resumed failed-CI release round."""
+    return render(
+        _load("followup_release.md"),
+        {"repo": repo, "release": release, "workspace": workspace},
+    )
+
+
+def _render_candidates(candidates: list[IssueIndexEntry] | None) -> str:
+    """Render `issue_index.duplicate_candidates` output as a markdown list for the kickoff."""
+    if candidates is None:
+        return "(local issue index not built yet; rely on `gh_search_issues`)"
+    if not candidates:
+        return "(no similar issues or PRs in the local index)"
+    return "\n".join(
+        f"- #{c.number} ({'PR' if c.is_pull_request else 'issue'}, {entry_state(c)}) {c.title}" for c in candidates
+    )
+
+
+def kickoff(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace, candidates: list[IssueIndexEntry] | None) -> str:
+    """First-triage prompt; `candidates` are the local index's closest text matches to `issue`."""
+    return render(
+        _load("kickoff_issue.md"),
+        {"repo": repo, "issue": issue, "workspace": workspace, "candidates": _render_candidates(candidates)},
+    )
 
 
 def kickoff_pr_review(*, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspace) -> str:
@@ -151,7 +205,7 @@ def kickoff_pr_review(*, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspa
 
 
 def resume_triage(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace) -> str:
-    """Resume prompt for a `triage_issue` task whose op session already exists."""
+    """Resume prompt for a `triage_issue` task whose omp session already exists."""
     return render(_load("resume_triage.md"), {"repo": repo, "issue": issue, "workspace": workspace})
 
 
@@ -359,6 +413,11 @@ def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str) -> str:
     )
 
 
+def duplicate_close_comment(*, header: str, body: str) -> str:
+    """Comment `gh_close_duplicate` posts: `header` (`Duplicate of #N` / `Fixed in <sha>`) leads so GitHub links it."""
+    return render(_load("duplicate_close_comment.md").rstrip(), {"header": header, "body": body})
+
+
 def finalized_issue_comment() -> str:
     return _load("finalized_issue_comment.md").strip()
 
@@ -387,18 +446,22 @@ def question_autoclose_suffix(hours: float) -> str:
 __all__ = [
     "classify_next_step",
     "directive",
+    "duplicate_close_comment",
     "finalized_issue_comment",
     "finalized_pr_comment",
     "followup_comment",
+    "followup_release",
     "followup_review",
     "host_tool_description",
     "host_tool_parameter_description",
     "kickoff",
     "kickoff_directive",
+    "kickoff_release",
     "kickoff_pr_review",
     "render",
     "completion_reminder",
     "review_completion_reminder",
+    "system_append_release",
     "system_append_pr_review",
     "dirty_state_reminder",
     "resume_triage",

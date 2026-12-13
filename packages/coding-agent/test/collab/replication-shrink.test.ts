@@ -1,60 +1,41 @@
 /**
- * Regression contract for issue #3739: a session entry whose serialized JSON
- * exceeds the relay's per-frame `maxPayloadLength` MUST NOT kill the host's
- * WebSocket. Before the fix, `CollabHost.#sendSnapshotChunks` shipped any
- * single oversized entry as its own oversized chunk; the relay closed the
- * host with `1006 Received too big message`, `CollabSocket` reconnected on
- * the non-fatal code, the next guest hello triggered the same oversized
- * send, and the loop never broke ("/collab disconnects when session is too
- * large").
+ * #3739: a session entry whose JSON exceeds the relay's `maxPayloadLength`
+ * must not kill the host's WebSocket (the relay closed it, the socket
+ * reconnected, the next hello resent it, forever). Every replicated entry runs
+ * through `serializeReplicatedEntry`, so a head-truncated mirror ships instead.
  *
- * The fixed host runs every replicated entry through
- * `shrinkForReplication` so a head-truncated mirror ships instead. The test
- * stands up a real Bun.serve relay with `maxPayloadLength` set tight, hosts
- * a snapshot containing one ~5 MB entry, and asserts:
- *
- *   1. The host's connection survives — no `Connection ended` close, no
- *      "reconnecting…" status loop.
- *   2. The guest receives a final `snapshot-chunk` train carrying the
- *      oversized entry with its content head-truncated and the elision
- *      marker present.
+ * #11433: the ceiling is enforced, not approached — size in object keys, a
+ * walk deep enough to overflow the stack, and UTF-8 bytes rather than UTF-16
+ * units. The helper never throws, always returns something under
+ * {@link MAX_REPLICATED_PAYLOAD_BYTES}, and keeps the entry's id/parentId.
  */
-import { afterEach, describe, expect, it } from "bun:test";
-import { importRoomKey } from "@openpaths/coding-agent/collab/crypto";
-import { CollabHost } from "@openpaths/coding-agent/collab/host";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { rewriteEnvelopePeer, unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import {
-	COLLAB_PROTO,
-	type CollabFrame,
-	parseCollabLink,
-	rewriteEnvelopePeer,
-	unpackEnvelope,
-} from "@openpaths/coding-agent/collab/protocol";
-import { CollabSocket } from "@openpaths/coding-agent/collab/relay-client";
-import {
+	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
-	shrinkForReplication,
-} from "@openpaths/coding-agent/collab/replication-shrink";
-import type { InteractiveModeContext } from "@openpaths/coding-agent/modes/types";
-import type { SessionEntry } from "@openpaths/coding-agent/session/session-entries";
+	type ReplicatedEntry,
+	replicationByteLength,
+	serializeReplicatedEntry,
+	serializeReplicatedEvent,
+} from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { hostContext, joinRawGuest, runDeferred, sessionHeader, startHost } from "../helpers/tcodingagen21";
+import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
 
-interface RelayData {
-	role: "host" | "guest";
-	peerId: number;
-}
+/** Tighter than Bun's 16 MB default, like real proxies, so oversized frames hit the relay's close path. */
+const RELAY_MAX_PAYLOAD = 8 * 1024 * 1024;
+const MiB = 1024 * 1024;
 
-type RelaySocket = Bun.ServerWebSocket<RelayData>;
+type RelaySocket = Bun.ServerWebSocket<{ role: "host" | "guest"; peerId: number }>;
 
-interface TestRelay {
-	url: string;
-	stop(): void;
-}
-
-/**
- * Single-room relay mirroring the op-collab-relay forwarding contract, with
- * a configurable `maxPayloadLength` so the test asserts the same close path
- * the public relay (Bun.serve default = 16 MB, proxies often lower) exposes.
- */
-function startTestRelay(maxPayloadLength: number): TestRelay {
+/** Single-room relay mirroring the omp-collab-relay forwarding contract. */
+function startTestRelay(): string {
 	let host: RelaySocket | null = null;
 	const guests = new Map<number, RelaySocket>();
 	let nextPeerId = 1;
@@ -62,12 +43,11 @@ function startTestRelay(maxPayloadLength: number): TestRelay {
 		port: 0,
 		fetch(req, srv): Response | undefined {
 			const role = new URL(req.url).searchParams.get("role") === "host" ? "host" : "guest";
-			const data: RelayData = { role, peerId: 0 };
-			if (srv.upgrade(req, { data })) return undefined;
+			if (srv.upgrade(req, { data: { role, peerId: 0 } })) return undefined;
 			return new Response("upgrade failed", { status: 400 });
 		},
 		websocket: {
-			maxPayloadLength,
+			maxPayloadLength: RELAY_MAX_PAYLOAD,
 			open(ws: RelaySocket): void {
 				if (ws.data.role === "host") {
 					host = ws;
@@ -80,255 +60,297 @@ function startTestRelay(maxPayloadLength: number): TestRelay {
 			message(ws: RelaySocket, message: string | Buffer): void {
 				if (typeof message === "string") return;
 				const bytes = new Uint8Array(message);
-				if (ws.data.role === "host") {
-					const envelope = unpackEnvelope(bytes);
-					if (!envelope) return;
-					if (envelope.peerId === 0) {
-						for (const guest of guests.values()) guest.send(bytes);
-					} else {
-						guests.get(envelope.peerId)?.send(bytes);
-					}
+				if (ws.data.role === "guest") {
+					rewriteEnvelopePeer(bytes, ws.data.peerId);
+					host?.send(bytes);
 					return;
 				}
-				rewriteEnvelopePeer(bytes, ws.data.peerId);
-				host?.send(bytes);
+				const peerId = unpackEnvelope(bytes)?.peerId;
+				if (peerId === 0) for (const guest of guests.values()) guest.send(bytes);
+				else if (peerId !== undefined) guests.get(peerId)?.send(bytes);
 			},
 			close(ws: RelaySocket): void {
-				if (ws.data.role === "guest") {
-					guests.delete(ws.data.peerId);
-					host?.send(JSON.stringify({ t: "peer-left", peer: ws.data.peerId }));
-				}
+				if (ws.data.role !== "guest") return;
+				guests.delete(ws.data.peerId);
+				host?.send(JSON.stringify({ t: "peer-left", peer: ws.data.peerId }));
 			},
 		},
 	});
-	return { url: `ws://localhost:${server.port}`, stop: () => server.stop(true) };
+	cleanups.push(() => server.stop(true));
+	return `ws://localhost:${server.port}`;
 }
 
-interface OversizedSnapshot {
-	header: { type: "session"; id: string; timestamp: string; cwd: string };
-	entries: SessionEntry[];
-	bigEntryId: string;
-	bigPayloadLength: number;
-}
+const cleanups: (() => void)[] = [];
+beforeEach(installTestCollabHome);
+afterEach(async () => {
+	await runDeferred();
+	for (const cleanup of cleanups.splice(0)) cleanup();
+	uninstallTestCollabHome();
+});
 
-/**
- * Snapshot with one well-formed small entry plus one ~5 MB entry. The
- * oversized payload sits in a `MessageEntry`'s user `content` because that
- * matches the realistic trigger (a tool result/message accumulated multiple
- * megabytes of `read`/`bash`/`search` output during the host session).
- */
-function makeOversizedSnapshot(bigBytes: number): OversizedSnapshot {
-	const big = "x".repeat(bigBytes);
-	const entries: SessionEntry[] = [
-		{
-			type: "message",
-			id: "small-1",
-			parentId: null,
-			timestamp: "2026-06-28T00:00:00Z",
-			message: { role: "user", content: "hi", timestamp: 0 },
-		},
-		{
-			type: "message",
-			id: "big-1",
-			parentId: null,
-			timestamp: "2026-06-28T00:00:01Z",
-			message: { role: "user", content: big, timestamp: 0 },
-		},
-	];
+function userMessage(id: string, parentId: string | null, content: string): ReplicatedEntry {
 	return {
-		header: { type: "session", id: "sess-big", timestamp: "2026-06-28T00:00:00Z", cwd: "/tmp" },
-		entries,
-		bigEntryId: "big-1",
-		bigPayloadLength: bigBytes,
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2026-09-13T00:00:00Z",
+		message: { role: "user", content, timestamp: 0 },
 	};
 }
 
-interface HostHarness {
-	ctx: InteractiveModeContext;
-	statusMessages: string[];
+/** A user message entry carrying an arbitrary `blob` field beside empty content. */
+function blobEntry(id: string, parentId: string | null, blob: unknown, content = ""): ReplicatedEntry {
+	return {
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2026-09-13T00:00:00Z",
+		message: { role: "user", content, timestamp: 0, blob },
+	} as unknown as ReplicatedEntry;
 }
 
-function makeHostContext(snapshot: OversizedSnapshot): HostHarness {
-	const statusMessages: string[] = [];
-	const ctx = {
-		settings: { get: () => "" },
-		sessionManager: {
-			getSessionId: () => snapshot.header.id,
-			getCwd: () => snapshot.header.cwd,
-			snapshotForReplication: () => snapshot,
-			onEntryAppended: undefined,
-		},
-		session: {
-			isStreaming: false,
-			isAborting: false,
-			queuedMessageCount: 0,
-			sessionName: "big",
-			model: undefined,
-			thinkingLevel: undefined,
-			subscribe: () => () => {},
-			emitNotice: () => {},
-			promptCustomMessage: () => Promise.resolve(),
-			abort: () => Promise.resolve(),
-		},
-		eventBus: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
-		},
-		ui: { requestRender: () => {} },
-		showStatus: (msg: string) => statusMessages.push(msg),
-		collabHost: undefined,
-	} as unknown as InteractiveModeContext;
-	return { ctx, statusMessages };
+/** 17 MiB of size living in one object key, which no string/array pass may drop. */
+const giantKeyBlob = () => ({ ["k".repeat(17 * MiB)]: 1 });
+
+function expectBounded(value: unknown): void {
+	expect(replicationByteLength(value) ?? Infinity).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
 }
 
-// ── Fixture ────────────────────────────────────────────────────────────────
+/** The bounded entry/event, after checking its JSON is exactly what the frame would carry. */
+function bound<T extends ReplicatedEntry | AgentSessionEvent>(value: T): T {
+	const result =
+		"id" in value && "parentId" in value
+			? serializeReplicatedEntry(value as ReplicatedEntry)
+			: serializeReplicatedEvent(value as AgentSessionEvent);
+	expect(result.json).toBe(JSON.stringify(result.value));
+	return result.value as T;
+}
 
 /**
- * 5 MB single-entry payload is comfortably above the 1 MB replication ceiling
- * the host's `shrinkForReplication` enforces but well below the relay's
- * `maxPayloadLength` here (8 MB). Pre-fix this entry shipped as its own
- * ~5 MB chunk through the relay; today it ships head-truncated to ~64 KB.
+ * Host `entries` (or a real manager) over a real relay and collect a guest's
+ * snapshot train; a relay close fails with its reason instead of stalling.
  */
-const BIG_PAYLOAD_BYTES = 5 * 1024 * 1024;
-
-/** Tighter than Bun's 16 MB default so the test reliably exercises the same
- * close path real relays expose without making the test heavy. */
-const RELAY_MAX_PAYLOAD = 8 * 1024 * 1024;
-
-const cleanups: (() => void | Promise<void>)[] = [];
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-
-describe("collab replication shrinking (#3739)", () => {
-	it("ships an oversized entry without disconnecting the host", async () => {
-		const relay = startTestRelay(RELAY_MAX_PAYLOAD);
-		cleanups.push(() => relay.stop());
-
-		const snapshot = makeOversizedSnapshot(BIG_PAYLOAD_BYTES);
-		const harness = makeHostContext(snapshot);
-		const host = new CollabHost(harness.ctx);
-		await host.start(relay.url);
-		cleanups.push(() => host.stop("test done"));
-
-		const parsed = parseCollabLink(host.link);
-		if ("error" in parsed) throw new Error(parsed.error);
-		const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
-		const key = await importRoomKey(parsed.key);
-
-		const guest = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
-		cleanups.push(() => guest.close());
-
-		const frames: CollabFrame[] = [];
-		const closes: { reason: string; willReconnect: boolean }[] = [];
-		const trainDone = Promise.withResolvers<void>();
-		guest.onFrame = frame => {
+async function snapshotTrain(source: SessionManager | readonly SessionEntry[]) {
+	const url = startTestRelay();
+	const statusMessages: string[] = [];
+	const sessionManager =
+		source instanceof SessionManager
+			? source
+			: {
+					getSessionId: () => "sess-big",
+					getCwd: () => "/tmp",
+					getEntry: (id: string) => source.find(entry => entry.id === id),
+					snapshotForReplication: () => ({ header: sessionHeader("sess-big"), entries: source }),
+					onEntryAppended: undefined,
+				};
+	const host = await startHost(
+		hostContext({ sessionManager, showStatus: (msg: string) => statusMessages.push(msg) }),
+		{},
+		url,
+	);
+	const frames: CollabFrame[] = [];
+	const done = Promise.withResolvers<void>();
+	const guest = await joinRawGuest(host.link, {
+		onFrame: frame => {
 			frames.push(frame);
-			if (frame.t === "snapshot-chunk" && frame.final) trainDone.resolve();
-		};
-		guest.onOpen = () => guest.send({ t: "hello", proto: COLLAB_PROTO, name: "test", writeToken });
-		const guestClosed = Promise.withResolvers<void>();
-		guest.onClose = (reason, willReconnect) => {
-			closes.push({ reason, willReconnect });
-			guestClosed.resolve();
-		};
-		guest.connect();
+			if (frame.t === "snapshot-chunk" && frame.final) done.resolve();
+		},
+	});
+	guest.socket.onClose = reason => done.reject(new Error(`snapshot train aborted by relay close: ${reason}`));
+	await done.promise;
+	expect(statusMessages.some(msg => msg.includes("reconnecting"))).toBe(false);
+	const entries = frames.flatMap(f => (f.t === "snapshot-chunk" ? f.entries : []));
+	return { frames, entries, entry: (id: string) => entries.find(entry => entry.id === id) };
+}
 
-		// Pre-fix, the host's oversized chunk killed its WebSocket; the relay
-		// then fanned `room closed` (4001) to the guest. Race the train against
-		// that close so the test fails fast with a clear cause instead of
-		// stalling out the bun:test per-test timeout. Both paths are real
-		// signals — no wall-clock sleeps.
-		await Promise.race([
-			trainDone.promise,
-			guestClosed.promise.then(() => {
-				throw new Error(`snapshot train aborted by relay close: ${JSON.stringify(closes)}`);
-			}),
+/** The replica a guest walks: its branch must stay connected across substituted entries. */
+function replicaBranch(entries: readonly SessionEntry[]): string[] {
+	const replica = SessionManager.inMemory();
+	for (const entry of entries) replica.ingestReplicatedEntry(entry);
+	return replica.getBranch().map(entry => entry.id);
+}
+
+describe("collab snapshot trains over a real relay", () => {
+	it("ships a 5 MB entry head-truncated without disconnecting the host (#3739)", async () => {
+		const entries = [userMessage("small-1", null, "hi"), userMessage("big-1", "small-1", "x".repeat(5 * MiB))];
+		const { frames, entry } = await snapshotTrain(entries);
+		expect(frames.find(f => f.t === "welcome")).toMatchObject({ entryCount: 2 });
+		const big = entry("big-1");
+		if (big?.type !== "message" || big.message.role !== "user" || typeof big.message.content !== "string") {
+			throw new Error("expected the shrunk big user message");
+		}
+		expect(big.message.content.length).toBeLessThan(MiB / 2);
+		expect(big.message.content).toContain("chars elided for collab session");
+	});
+
+	it("terminates the train and substitutes a typed placeholder for an unshrinkable entry (#11433)", async () => {
+		const { entries, entry } = await snapshotTrain([
+			userMessage("small-1", null, "hi"),
+			blobEntry("huge-key-1", "small-1", giantKeyBlob()),
 		]);
+		expect(entry("huge-key-1")).toMatchObject({
+			type: "custom_message",
+			customType: COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+			parentId: "small-1",
+			display: true,
+		});
+		expect(replicaBranch(entries)).toEqual(["small-1", "huge-key-1"]);
+	});
 
-		// Host stayed up: no relay-side close fanned the room shutdown to the
-		// guest, and no "reconnecting…" status fired.
-		expect(closes).toEqual([]);
-		expect(harness.statusMessages.some(msg => msg.includes("reconnecting"))).toBe(false);
+	it("degrades a too-deep entry from a real SessionManager instead of aborting the train (#11433)", async () => {
+		// The real manager makes the host serialize live entries itself, where a copy used to throw.
+		let deep: unknown = "leaf";
+		for (let i = 0; i < 50_000; i++) deep = { next: deep };
+		const manager = SessionManager.inMemory();
+		manager.ingestReplicatedEntry(userMessage("small-1", null, "hi"));
+		manager.ingestReplicatedEntry(blobEntry("deep-1", "small-1", deep, "probe"));
 
-		// Guest received the welcome plus a chunk train carrying both entries.
-		const welcome = frames.find(f => f.t === "welcome");
-		expect(welcome).toBeDefined();
-		if (welcome?.t !== "welcome") throw new Error("expected welcome frame");
-		expect(welcome.entryCount).toBe(snapshot.entries.length);
+		const { entries, entry } = await snapshotTrain(manager);
+		// The too-deep branch is elided; the entry keeps its identity rather than becoming a placeholder.
+		const shipped = entry("deep-1");
+		expect(shipped).toMatchObject({ type: "message", parentId: "small-1" });
+		expect(JSON.stringify(shipped)).toContain("deeper levels elided for collab session");
+		expectBounded(shipped);
+		expect(replicaBranch(entries)).toEqual(["small-1", "deep-1"]);
+	});
 
-		const chunkEntries: SessionEntry[] = [];
-		for (const f of frames) if (f.t === "snapshot-chunk") chunkEntries.push(...f.entries);
-		expect(chunkEntries.map(e => e.id)).toEqual(snapshot.entries.map(e => e.id));
+	it("strips images from the guest's snapshot without touching the host's live entry", async () => {
+		// 25 MB of filler pushes the snapshot past the host's 24 MB welcome threshold.
+		const manager = SessionManager.inMemory();
+		manager.ingestReplicatedEntry(userMessage("filler-1", null, "x".repeat(25 * MiB)));
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
+		const content = [{ type: "text" as const, text: "look" }, image];
+		manager.ingestReplicatedEntry({
+			type: "message",
+			id: "image-1",
+			parentId: "filler-1",
+			timestamp: "2026-09-13T00:00:01Z",
+			message: { role: "user", content, timestamp: 0 },
+		});
 
-		const bigShrunk = chunkEntries.find(e => e.id === snapshot.bigEntryId);
-		if (bigShrunk?.type !== "message") throw new Error("expected shrunk big message entry");
-		const bigMessage = bigShrunk.message;
-		if (bigMessage.role !== "user") throw new Error("expected shrunk big user message");
-		const shrunkContent = bigMessage.content;
-		if (typeof shrunkContent !== "string") throw new Error("expected string content after shrink");
-		// Original was 5 MB; the head-truncation marker carries the exact
-		// number of dropped chars so the guest can show "this was bigger".
-		expect(shrunkContent.length).toBeLessThan(snapshot.bigPayloadLength / 10);
-		expect(shrunkContent).toContain("chars elided for collab session");
+		const { entries, entry } = await snapshotTrain(manager);
+		expect(entries.map(e => e.id)).toEqual(["filler-1", "image-1"]);
+		expect(entry("image-1")).toMatchObject({ message: { content: [{ type: "text", text: "look" }] } });
+		// The host reads live entries without a copy: an in-place strip would edit its own transcript.
+		expect(manager.getEntry("image-1")).toMatchObject({ message: { content } });
 	});
 });
 
-describe("shrinkForReplication (#3740 review)", () => {
-	it("passes already-small values through by reference", () => {
-		const small = { type: "message", id: "x", text: "hi" };
-		expect(shrinkForReplication(small)).toBe(small);
+describe("serializeReplicatedEntry (#11433)", () => {
+	it("passes an entry that already fits through verbatim", () => {
+		const serialized = JSON.stringify(bound(userMessage("m1", null, "hi")));
+		expect(serialized).toBe(JSON.stringify(userMessage("m1", null, "hi")));
+		expect(serialized).not.toContain(COLLAB_ENTRY_OMITTED_CUSTOM_TYPE);
 	});
 
-	it("clamps a single giant string under the cap with an elision marker", () => {
-		const giant = { content: "x".repeat(5 * 1024 * 1024) };
-		const shrunk = shrinkForReplication(giant);
-		const size = JSON.stringify(shrunk).length;
-		expect(size).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
-		expect(shrunk).not.toBe(giant);
-		expect(shrunk.content).toContain("chars elided for collab session");
+	it("clips a payload of many short strings by eliding array items", () => {
+		// No individual string crosses the final pass's floor, so the array itself must be clipped.
+		const content = Array.from({ length: 100_000 }, (_, i) => ({ type: "text", text: `block-${i}` }));
+		const entry = {
+			...userMessage("m1", null, ""),
+			message: { role: "toolResult", content, timestamp: 0 },
+		} as unknown as ReplicatedEntry;
+		expect(replicationByteLength(entry) ?? 0).toBeGreaterThan(MAX_REPLICATED_PAYLOAD_BYTES);
+		const shrunk = bound(entry);
+		expectBounded(shrunk);
+		expect(JSON.stringify(shrunk)).toContain("items elided for collab session");
 	});
 
-	it("clamps a payload built of many short strings (no individual oversized) under the cap", () => {
-		// Realistic shape: a tool result content array with thousands of small
-		// text blocks. ~3 MB total; no individual string crosses the 64 B
-		// floor of the final shrink pass, so the helper MUST clip the array,
-		// not just the strings.
-		const content = Array.from({ length: 100_000 }, (_, i) => ({
-			type: "text",
-			text: `block-${i}`,
-		}));
-		const payload = { role: "toolResult", content };
-		const original = JSON.stringify(payload).length;
-		expect(original).toBeGreaterThan(MAX_REPLICATED_PAYLOAD_BYTES);
-		const shrunk = shrinkForReplication(payload);
-		const shrunkSize = JSON.stringify(shrunk).length;
-		expect(shrunkSize).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
-		// Array was clipped with a summary marker reporting the dropped count.
-		const shrunkContent = shrunk.content;
-		expect(Array.isArray(shrunkContent)).toBe(true);
-		const marker = shrunkContent.find(
-			(item: unknown) => typeof item === "string" && item.includes("items elided for collab session"),
-		);
-		expect(marker).toBeDefined();
+	it.each([
+		["one giant object key", giantKeyBlob],
+		["the number of its keys", () => Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`k${i}`, i]))],
+	])("replaces an entry whose size lives in %s with a placeholder keeping its identity", (_, blob) => {
+		const shrunk = bound(blobEntry("m1", "parent-1", blob()));
+		expect(shrunk).toMatchObject({
+			type: "custom_message",
+			customType: COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+			id: "m1",
+			parentId: "parent-1",
+		});
+		expectBounded(shrunk);
 	});
 
-	it("preserves the wire discriminator on a fully-shrunk payload", () => {
-		// Even the worst-case final pass keeps the discriminator key/value
-		// pairs intact (only string leaves and array tails are touched), so
-		// guests still see the entry/event as the correct kind.
-		const evt = {
-			type: "tool_execution_end",
-			toolCallId: "call-1",
-			toolName: "read",
-			result: { text: "x".repeat(8 * 1024 * 1024) },
-		};
-		const shrunk = shrinkForReplication(evt);
+	it("degrades a 50,000-deep entry instead of blowing the stack", () => {
+		// The engine's own JSON.stringify/structuredClone throw at ~40,000 levels.
+		let deep: unknown = "leaf";
+		for (let i = 0; i < 50_000; i++) deep = { a: deep };
+		const shrunk = bound(blobEntry("m3", "parent-3", deep));
+		expectBounded(shrunk);
+		expect((JSON.parse(JSON.stringify(shrunk)) as SessionEntry).id).toBe("m3");
+	});
+
+	it("measures the ceiling in UTF-8 bytes, not UTF-16 code units", () => {
+		const entry = userMessage("m4", null, "中".repeat(400_000));
+		const json = JSON.stringify(entry);
+		expect(json.length).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
+		expect(Buffer.byteLength(json, "utf8")).toBeGreaterThan(MAX_REPLICATED_PAYLOAD_BYTES);
+		expectBounded(bound(entry));
+	});
+
+	it("degrades a cyclic payload to a marker, keeping the rest of its shape", () => {
+		const cyclic: Record<string, unknown> = { id: "m5" };
+		cyclic.self = cyclic;
+		const entry = blobEntry("m5", null, cyclic);
+		// Unmeasurable, which is what routes it through the walk rather than returning it by reference.
+		expect(replicationByteLength(entry)).toBeNull();
+		const shrunk = bound(entry);
+		expectBounded(shrunk);
+		expect(shrunk).toMatchObject({
+			type: "message",
+			id: "m5",
+			message: { blob: { id: "m5", self: expect.stringContaining("cyclic reference elided for collab session") } },
+		});
+	});
+});
+
+describe("serializeReplicatedEvent (#11433)", () => {
+	const toolEnd = (result: unknown) =>
+		({ type: "tool_execution_end", toolCallId: "call-1", toolName: "read", result }) as unknown as AgentSessionEvent;
+
+	it("passes a fitting event through and shrinks one whose size lives in a string leaf", () => {
+		const fitting = bound({ type: "agent_end", messages: [] } as unknown as AgentSessionEvent);
+		expect(JSON.stringify(fitting)).toBe('{"type":"agent_end","messages":[]}');
+		const shrunk = bound(toolEnd({ text: "x".repeat(8 * MiB) }));
 		expect(shrunk.type).toBe("tool_execution_end");
-		expect(shrunk.toolCallId).toBe("call-1");
-		expect(shrunk.toolName).toBe("read");
-		expect(JSON.stringify(shrunk).length).toBeLessThanOrEqual(MAX_REPLICATED_PAYLOAD_BYTES);
+		expectBounded(shrunk);
+	});
+
+	it("replaces an unshrinkable event with a warning notice naming the omitted type", () => {
+		// A notice never enters agent state or the model context, so it cannot diverge the guest's conversation.
+		const shrunk = bound(toolEnd(giantKeyBlob()));
+		expect(shrunk).toMatchObject({
+			type: "notice",
+			level: "warning",
+			message: expect.stringContaining("tool_execution_end"),
+		});
+		expectBounded(shrunk);
+	});
+});
+
+describe("copyForReplication JSON contract (PR #11999 review)", () => {
+	it("preserves own __proto__ keys as data instead of mutating the clone's prototype", () => {
+		const value: Record<string, unknown> = Object.create(null);
+		Object.defineProperty(value, "__proto__", {
+			value: { injected: true },
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+		value.normal = "metadata";
+
+		const copy = copyForReplication(value) as Record<string, unknown>;
+		expect(Object.getPrototypeOf(copy)).toBe(null);
+		expect(Object.hasOwn(copy, "__proto__")).toBe(true);
+		expect(JSON.stringify(copy)).toBe('{"__proto__":{"injected":true},"normal":"metadata"}');
+		// One level down, exactly where an extension payload would carry it.
+		const nested = copyForReplication({ details: value }) as { details: Record<string, unknown> };
+		expect(Object.hasOwn(nested.details, "__proto__")).toBe(true);
+		expect(JSON.stringify(nested.details)).toContain("injected");
+	});
+
+	it("honors own toJSON on snapshot leaves instead of walking them as empty objects", () => {
+		const copy = copyForReplication({ details: { at: new Date("2026-09-13T12:00:00.000Z"), label: "x" } });
+		expect(JSON.stringify(copy)).toBe('{"details":{"at":"2026-09-13T12:00:00.000Z","label":"x"}}');
+		expect(replicationByteLength(copy)).not.toBe(null);
 	});
 });

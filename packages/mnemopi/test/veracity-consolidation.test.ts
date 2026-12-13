@@ -1,20 +1,24 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
-import { VeracityConsolidator } from "@openpaths/mnemopi/core/veracity-consolidation";
+import { expect, it } from "bun:test";
+import { computeFactId, VeracityConsolidator } from "@oh-my-pi/pi-mnemopi/core/veracity-consolidation";
 
-describe("VeracityConsolidator", () => {
-	it("does not close a caller-owned Database handle", () => {
-		const db = new Database(":memory:", { create: true, readwrite: true, strict: true });
-		try {
-			const consolidator = new VeracityConsolidator(":memory:", db);
-			consolidator.consolidateFact("Alice", "likes", "tea", "stated", "test");
-
-			consolidator.close();
-
-			const row = db.query("SELECT COUNT(*) AS count FROM consolidated_facts").get() as { count: number };
-			expect(row.count).toBe(1);
-		} finally {
-			db.close();
-		}
-	});
+it("tracks single-valued contradictions and leaves the caller's database open", () => {
+	using db = new Database(":memory:");
+	const consolidator = new VeracityConsolidator(":memory:", db);
+	const inputs = [
+		["lives_in", "Paris"],
+		["lives_in", "Rome"],
+		["related_to", "Rust"],
+		["related_to", "Go"],
+	];
+	for (const [index, [predicate, object]] of inputs.entries())
+		consolidator.consolidateFact("Alice", predicate, object, "stated", `m${index}`);
+	const conflicts = consolidator.getConflicts();
+	expect(conflicts).toHaveLength(1);
+	expect(conflicts[0]?.type).toBe("contradiction");
+	expect([conflicts[0]?.fact_a_id, conflicts[0]?.fact_b_id].sort()).toEqual(
+		[computeFactId("Alice", "lives_in", "Paris"), computeFactId("Alice", "lives_in", "Rome")].sort(),
+	);
+	consolidator.close();
+	expect(db.query("SELECT COUNT(*) AS count FROM consolidated_facts").get()).toEqual({ count: 4 });
 });

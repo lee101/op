@@ -1,247 +1,125 @@
 # TUI runtime internals
 
-This document maps the non-theme runtime path from terminal input to rendered output in interactive mode. It focuses on behavior in `packages/tui` and its integration from `packages/coding-agent` controllers.
+This document maps terminal input and rendering ownership in interactive mode. See [`tui-core-renderer.md`](./tui-core-renderer.md) for terminal-write invariants.
 
-> **Editing the rendering engine itself?** Read
-> [`tui-core-renderer.md`](./tui-core-renderer.md) first — it documents the
-> failure modes (yank / corruption / flash / width crashes) and the invariants
-> the render planner, native-scrollback bookkeeping, and capability detection
-> must not violate.
+## Ownership
 
-## Runtime layers and ownership
+- **`packages/tui`** (`@oh-my-pi/pi-tui`) owns terminal lifecycle (`host.ts`), the driver (`driver/`: input decoding, probes, the frame writer `driver/output/writer.ts`, images), the terminal backend (`term/backend.ts`: history batches, commit frontier, natural streaming, viewport allocation, replay, shutdown flush), painters (`term/painters/`) and the native Tern backend (`native/`).
+- **`packages/coding-agent`** owns session semantics: it builds the surface (`src/modes/interactive/`: the transcript as `main`, composer/status/HUD as `dock`) and settles blocks when messages and tools finalize. Tool looks render viewport allocations (`src/ui/styles/tools/block.ts`).
 
-- **`packages/tui` engine**: terminal lifecycle, stdin normalization, focus routing, render scheduling, differential painting, overlay composition, hardware cursor placement.
-- **`packages/coding-agent` interactive mode**: builds component tree, binds editor callbacks and keymaps, reacts to agent/session events, and translates domain state (streaming, tool execution, retries, plan mode) into UI components.
+The terminal backend never interprets messages, tools or transcript blocks: it sees `main` nodes, their settle marks and the rows (and stable heads) their painters return.
 
-Boundary rule: the TUI engine is message-agnostic. It only knows `Component.render(width)`, `handleInput(data)`, focus, and overlays. Agent semantics stay in interactive controllers.
+## Boot and root composition
 
-## Implementation files
+`startHost()` starts the driver, negotiates TSP, and renders the program's `Surface` natively (Tern) or with the `TermBackend`. The coding agent's frame puts the transcript blocks in `main` and live chrome in `dock`.
 
-- [`packages/coding-agent/src/modes/interactive-mode.ts`](../packages/coding-agent/src/modes/interactive-mode.ts)
-- [`packages/coding-agent/src/modes/session-teardown.ts`](../packages/coding-agent/src/modes/session-teardown.ts)
-- [`packages/coding-agent/src/modes/controllers/event-controller.ts`](../packages/coding-agent/src/modes/controllers/event-controller.ts)
-- [`packages/coding-agent/src/modes/controllers/input-controller.ts`](../packages/coding-agent/src/modes/controllers/input-controller.ts)
-- [`packages/coding-agent/src/modes/components/custom-editor.ts`](../packages/coding-agent/src/modes/components/custom-editor.ts)
-- [`packages/tui/src/tui.ts`](../packages/tui/src/tui.ts)
-- [`packages/tui/src/terminal.ts`](../packages/tui/src/terminal.ts)
-- [`packages/tui/src/editor-component.ts`](../packages/tui/src/editor-component.ts)
-- [`packages/tui/src/stdin-buffer.ts`](../packages/tui/src/stdin-buffer.ts)
-- [`packages/tui/src/components/loader.ts`](../packages/tui/src/components/loader.ts)
+`HostOptions.screen` (the coding agent's `tui.screen`, also cached for the prepaint frame) picks the terminal backend's screen mode: `inline` (below) or `fullscreen`, where every frame is an alternate-screen frame with the dock pinned to the bottom and `main` scrolled in an app-owned window (see [fullscreen screen mode](./tui-core-renderer.md#22-fullscreen-screen-mode)). It may change at runtime; Tern ignores it. In fullscreen the shell requests drag and focus reports (or hover reports with `tui.mouse`) so selection and wheel input reach the window, unless `tui.fullscreenMouse` is disabled. The composer routes `app.transcript.*` actions ahead of the editor (the completion popup keeps its own paging); submitting a prompt follows the tail again.
 
-## Boot and component tree assembly
+Each terminal frame (`TermBackend.#compose`):
 
-`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `tui.maxInlineImages` and Kitty text-sizing settings, then creates persistent containers:
+1. Paint the dock; the rest of the screen height is the room for `main`.
+2. Under row pressure, offer the settled prefix after the commit frontier that must retire for the live tail to fit, or stable rows of the first live block (a streaming head). A display that lost its history gets the replay batch instead (the ledger, then what retires in the same frame).
+3. Allocate the room among the live blocks (see below), composite layers.
+4. Hand one `FramePlan` to the driver; an acknowledged batch commits its blocks and schedules the next frame.
 
-- `chatContainer`
-- `pendingMessagesContainer`
-- `statusContainer`
-- `todoContainer`
-- `subagentContainer`
-- `btwContainer`
-- `omfgContainer`
-- `errorBannerContainer`
-- `modelCycleContainer` (ctrl+p model-role cycle chip track)
-- `statusLine`
-- `hookWidgetContainerAbove`
-- `editorContainer` (holds `CustomEditor`)
-- `hookWidgetContainerBelow`
+The welcome block is an ordinary settled `main` block: it stays in the viewport while the screen has room and retires first when content overflows.
 
-`init()` wires the tree in that order after any startup warnings/welcome/changelog, focuses the editor, registers input handlers via `InputController`, starts TUI, pushes terminal title state, updates the editor border, and requests a forced render.
-A forced render (`requestRender(true)`) queues a viewport repaint or explicit session replacement; it does **not** throw away previous-line history by default.
+## Input and focus
 
-## Terminal lifecycle and stdin normalization
+Input path (terminal backend):
 
-`ProcessTerminal.start()`:
+`stdin -> driver tokenizer -> decoder -> host intercept -> onKey bubbling -> focused widget -> host onKey`
 
-1. Enables raw mode and bracketed paste.
-2. Attaches resize handler and refreshes dimensions.
-3. Enables Windows VT input mode when running on win32.
-4. Creates a `StdinBuffer` to split partial escape chunks into complete sequences.
-5. Queries Kitty keyboard protocol support (`CSI ? u`), then enables protocol flags if supported; otherwise enables modifyOtherKeys fallback after a short timeout.
-6. Queries OSC 11 background color and Mode 2031 appearance notifications for dark/light theme detection.
-7. Queries OSC 99 notification capabilities.
-8. Starts periodic OSC 11 polling only where safe, then probes DEC private modes 2026/2048/2031 via DECRQM.
+`packages/tui/src/driver/input/tokenizer.ts` reassembles fragmented CSI/SS3/OSC/DCS/APC sequences and bracketed paste across reads (a lone ESC becomes Escape after a timeout). `decoder.ts` turns them into `InputEvent`s; `keys.ts` gives each key a canonical `KeyEvent.id` (`ctrl+c`, `shift+enter`, …) and a `kind` (`press`, `repeat`, `release`); `replies.ts` routes terminal reports (probe answers) to their owners so they never reach input listeners.
 
-`StdinBuffer` behavior:
+The host's `intercept` sees every decoded event first and may consume it (coding-agent's `Shell` uses it for input interceptors). `TermBackend` (`packages/tui/src/term/backend.ts`) then routes a key along the focus path (`packages/tui/src/dispatch.ts`, `bubbleKey`): `onKey` handlers from the focused node up, then the focused kind's widget (`term/widgets.ts`, `term/widgets/*`: editor edits, picker select/activate, button actions), then the host's global `onKey`. Pastes go to `onPaste` handlers and the widget's `paste`; mouse clicks resolve through the last frame's hit regions.
 
-- Buffers fragmented escape sequences (CSI/OSC/DCS/APC/SS3).
-- Emits `data` only when a sequence is complete or timeout-flushed.
-- Detects bracketed paste and emits a `paste` event with raw pasted text.
+Widgets read their keys from the widget keymap (`packages/tui/src/term/keymap.ts`: `select.*`, `editor.*`); coding-agent fills it from the user's keybindings via `setWidgetKeymap` (`packages/coding-agent/src/config/keybindings/keybindings.ts`). Matchers ignore key releases.
 
-This prevents partial escape chunks from being misinterpreted as normal keypresses.
+`Surface.focus(node)` moves focus; both backends draw the caret/focus ring on the focused node, and an `editor`/`input` painter places the terminal cursor. Under Tern the terminal handles input itself and sends the resulting events, which the native backend routes to the same node handlers.
 
-### Shutdown and terminal handoff
+## Explicit transcript lifecycle
 
-Exit from double `Ctrl+C`, empty-editor `Ctrl+D`, `/exit`, and postmortem signals converges on a promise-memoized session teardown. The first caller wins: it snapshots the editor draft, calls `beginDispose()` synchronously, attempts to save the draft, and then disposes the session. A draft-save failure is logged but does not skip disposal; later keypress or signal callers await the same promise and cannot double-run shutdown.
+`main` keeps blocks in semantic order:
 
-Interactive shutdown then follows this ownership order:
+- **active** — unsettled: mutable and viewport-resident (a streaming head may move its stable rows to history ahead of settling);
+- **settled** — `settle(node)` was called: final but still live; it repaints at the current width every frame (so resizes reflow it) until row pressure retires it — only the rows that no longer fit, so a settled block may be partly in history and still repaint the rest (a tool card collapsing with Ctrl+O below its rows in history);
+- **committed** — all its rows were acknowledged by the writer. Committed blocks always form a prefix of `main` (the commit frontier), in commit order.
 
-1. `InteractiveMode` stops live commands and transient controllers, displays the closing status, and awaits session disposal before handing the terminal back.
-2. It drains in-flight Kitty input for up to one second so release sequences do not leak into the parent shell.
-3. It disposes the run-state title/spinner state and restores the prior terminal title before stopping the UI.
-4. `TUI.stop()` leaves resize/fullscreen alternate-screen state, purges image/probe state, stops watchdog and render/resize timers, positions and forcibly restores the cursor, then delegates to `ProcessTerminal.stop()`.
-5. `ProcessTerminal.stop()` restores real stderr and terminal modes, disables keyboard/mouse/appearance protocols, clears probes and timers, destroys `StdinBuffer`, removes stdin/stdout listeners, pauses stdin, and restores its previous raw-mode state.
+Settling a later block never bypasses an active predecessor: retirement takes the rows of the settled prefix after the frontier that must leave for the live tail to fit (whole blocks, then the leading rows of the block the room ends in), stops at the first active block, and reoffers the batch until `present()` acknowledges it. An unwritten batch is prepared again, under a fresh id, if the display is lost or anything that decided it changes: the geometry, the blocks in `main`, or the rows of any block it painted (a live tail that shrank no longer presses it). `retired(node)` includes pending batches so removing or redrawing them replays; `contentInHistory(node)` counts only acknowledged rows the node wrote itself, not a separator or an empty block committed with others. An append-only head (`Block.stable`, e.g. streaming Markdown) may instead emit a monotonically extending prefix of stable rows under pressure, never more than the pressure asks; final retirement emits only the remainder. The backend checks every frame that a block partly in history still starts with the rows it wrote; one that changed them at the same width replays history. After a width change the prefix in history (kept as written, at its width) is mapped to the new rows by its letters and digits instead (no replay: `preserve` and in-place resize keep scrollback; when content overflows under these policies, pressure moves whole blocks and whole stable heads so the mapping is exact). Inserting a block above history, removing the block partly in history, or reordering committed blocks replays history, so each block is written once and in order. A backend started again after a stop (an external editor) replays history too.
 
-Terminal disconnects mark the terminal dead and stop interactive rendering. Cleanup still removes owned state, but raw-mode restoration errors are suppressed only for that dead-terminal case because there is no live TTY left to restore.
+Display replay rewrites the committed ledger under a fresh id, followed by whatever retires in the same frame (stable head rows included), at the current width. It never rewinds the commit frontier.
 
-Suspend is distinct from exit: `Ctrl+Z` stops the TUI to release terminal modes, sends `SIGTSTP`, and retains the session. Its one-shot `SIGCONT` handler starts the TUI again and forces a repaint; it does not run session teardown or terminal handoff to a parent shell.
+Separators: `separator(above, below)` blank rows go before a non-empty block, written with it into history (or shown in the viewport) and never duplicated across batches.
 
-## Input routing and focus model
+## Viewport allocation and tool collapse
 
-Input path:
+While the live tail fits it shows whole. A taller tail is allocated newest first: the dock is reserved first, every active (unsettled) block gets at least one row, newer blocks take the surplus, settled blocks get what is left. When active blocks outnumber the rows, the newest `rows - 1` keep a row each under a bounded summary row (`⋯ N more running`) — never by committing or cancelling work. The allocation's bookkeeping is O(viewport): unsettled indices are a memo over `main` and settle marks.
 
-`stdin -> ProcessTerminal -> StdinBuffer -> TUI.#handleInput -> focusedComponent.handleInput`
+A block allocated fewer rows than it has is painted at that height (`paint(node, width, height)`); painters that ignore the height are clipped to their tail. The coding agent's tool block (`src/ui/styles/tools/block.ts`, `paintAllocated`) owns compact presentation:
 
-Routing details:
+- its own look when it fits the allocation;
+- two rows: a frame edge with the title;
+- one row: a status line (spinner while running);
+- zero rows: nothing, without changing execution or finality.
 
-1. TUI runs registered input listeners first (`addInputListener`), allowing consume/transform behavior.
-2. TUI handles global debug shortcut (`shift+ctrl+d`) before component dispatch.
-3. If focused component belongs to an overlay that is now hidden/invisible, TUI reassigns focus to next visible overlay or saved pre-overlay focus.
-4. Key release events are filtered unless focused component sets `wantsKeyRelease = true`.
-5. After dispatch, TUI schedules render.
+Dock rows a painter marks `Block.covering` (the composer's completion popup) draw over the transcript: the room for `main` does not shrink for them and the live rows under them are hidden, not retired.
 
-`setFocus()` also toggles `Focusable.focused`, which controls whether components emit `CURSOR_MARKER` for hardware cursor placement.
+Once the viewport has reached the bottom of the screen, it keeps its height when live content shrinks: blank rows between the live main rows and the dock hold the dock at the bottom. Retirement and allocation ignore the padding. A resize that clears the normal screen and rebuilds history restores a previously bottom-aligned dock at the new height. An explicit display reset starts fresh. See the [renderer contract](tui-core-renderer.md) for transcript replays and fullscreen layers.
 
-## Key handling split: editor vs controller
+## Terminal write path
 
-`CustomEditor` intercepts high-priority combos first (escape, ctrl-c/d/z, ctrl-v, ctrl-p variants, ctrl-t, alt-up, extension custom keys) and delegates the rest to base `Editor` behavior (text editing, history, autocomplete, cursor movement).
+The backend hands the driver a `FramePlan` (`packages/tui/src/driver/contract.ts`): an optional history batch (`{ id, rows, kind?: "append" | "replay" }`), the viewport rows, the cursor, or a fullscreen layer.
 
-`InputController.setupKeyHandlers()` then binds editor callbacks to mode actions:
+The writer (`packages/tui/src/driver/output/writer.ts`):
 
-- cancellation / mode exits on `Escape`
-- shutdown on double `Ctrl+C` or empty-editor `Ctrl+D`
-- suspend/resume on `Ctrl+Z`
-- slash-command and selector hotkeys
-- follow-up/dequeue toggles and expansion toggles
+1. Normalizes and width-fits every row with autowrap disabled.
+2. Appends only an unacknowledged history id, right where the viewport begins (a replay first clears, unless an `append` resize asked to keep history). History under an empty viewport ends with a blank row the cursor parks on.
+3. Repaints the anchored mutable viewport in place, rewriting only changed rows.
+4. Clears stale rows below the viewport.
+5. Restores autowrap, synchronized-output state, and cursor state.
+6. Acknowledges the history id only after the sink accepted the write. A sink write that throws stops the writer for good (nothing is written or acknowledged after it) and rethrows.
 
-This keeps key parsing/editor mechanics in `packages/tui` and mode semantics in coding-agent controllers.
+Viewport-only frames cannot create history. Theme changes leave native history terminal-owned; settled resizes may replay it according to the scrollback policy.
 
-## Render loop and the default append-only contract
+## Resize
 
-`TUI.requestRender()` coalesces render requests and rate-limits ordinary frames:
+During resize, the writer normally borrows the alternate buffer. Frames show their viewport tail there, at the row the viewport held when the burst began if it did not reach the bottom (moving up only as far as the tail needs to fit), else bottom-anchored; history offers are never acknowledged there (the backend prepares an unwritten batch again at the new width). After a quiet window the writer restores the normal buffer and recovers its viewport anchor with a DSR (CSI 6n) round trip. The parked cursor offset and stale viewport rows are remeasured at the new width, including inside multiplexers.
 
-- forced renders (`requestRender(true, ...)`) schedule an immediate full-window rewrite; `clearScrollback` requests the destructive replay path
-- ordinary renders use a 30fps base cadence plus adaptive backpressure derived from the previous frame's cost
-- repeated requests while a render is pending collapse into the same scheduled frame
-- `requestComponentRender(component)` scopes composition to affected root subtrees when geometry and renderer state are safe; otherwise it downgrades to a full compose
-- `requestDirectWrite(component)` can rewrite one quiet, visible, fixed-height component segment immediately (used by loader-style animation); overlays, images, cursor markers, geometry changes, committed segments, or other unsafe state fall back to `requestComponentRender`
+Direct terminals use a bottom-preserving bound: `max(0, min(reported − reflowedParkOffset, height − staleReflowedRows))`. Multiplexer CPR replies instead outrank that bound, because height shrink can discard rows below the cursor rather than pushing rows above it. A missing reply falls back to retained geometry and tracked growth/shrink; multiplexer or growth timeouts retry once before falling back. `FrameWriter` (`packages/tui/src/driver/output/writer.ts`) owns these distinct anchor-recovery paths.
 
-`#doRender()` pipeline:
+Warp is the exception: it re-reports size on `CSI ?1049h` / `CSI ?1049l`, so borrowing that buffer loops. Warp defaults to in-place repaint outside multiplexers/ConPTY. Herdr desktop (herdr-core, `HC_TERMINAL_ID`) terminals do too outside multiplexers and native Windows ConPTY (WSL included, where the core's own pty owns the grid), since the core keeps the history an ED3 replay would erase; inside a multiplexer the mux owns the grid and consumes the toggles itself, so an inherited Warp marker keeps the mux-tuned borrow path. `PI_TUI_RESIZE_IN_PLACE=1` forces in-place repaint even inside a multiplexer or ConPTY. `PI_TUI_RESIZE_IN_PLACE=0` forces the borrow even on Warp. The first Warp height-only ±1 SIGWINCH after a toggle write is consumed as that echo: while a borrow owns the alt buffer it is swallowed without probing (a CPR issued now would snapshot the alternate grid); otherwise the in-flight anchor probe is retired and reissued at the echoed size so a predating CPR reply cannot anchor it. A later real one-row resize still restarts the transaction.
 
-1. Render the root component tree, collecting the first `NativeScrollbackLiveRegion` boundary and its optional pinned policy.
-2. Audit the already committed raw prefix for structural shifts; an insertion/deletion re-anchors commits at the first changed row so stale history may duplicate but new content is not lost.
-3. Advance the append-only ledger. Rows before the live boundary are exact/final; mutable rows that scroll above the window normally commit as frozen snapshots, while a pinned live region stays viewport-local.
-4. Extract and strip `CURSOR_MARKER`, normalize lines, slice the visible window, and composite overlays into that screen-coordinate window slice (overlays freeze commits).
-5. Emit one of: gesture-driven or divergence-rebuild full paint, scroll-append, in-window row diff, or seam rewrite.
+A ConPTY host is excluded from in-place resize for the same reason as a multiplexer: conhost owns the grid the application writes to, so `Terminal.hostOwnsGridOnResize` routes those sessions to the borrow. Measured on conhost, resizing the pseudoconsole makes it re-emit its whole viewport from `CSI H` with absolute addressing while the application writes nothing, and it re-homes the cursor, so a DSR reply after a resize reports column 1 instead of the parked tag column and can never be attributed. In-place resize has neither of its preconditions there — a recoverable anchor and a grid nobody else repaints — so the anchor probe is skipped outright (an unattributable reply would only burn a tag column for the session and stall the settled repaint for the full timeout), the settled repaint anchors on the fallback, and the `ResizeScrollbackMode` rebuild erases conhost's stale copy. Two exemptions keep the probe: inside a multiplexer the mux, not conhost, answers the DSR from its own grid, so the reply is attributable and the width-reflow and hidden-grow logic still needs it; and `PI_TUI_RESIZE_IN_PLACE=1` forces in-place there, which restores the CPR round trip along with it.
 
-By default, native scrollback is append-only: committed frame rows are never rewritten. Exact rows enter history after the component seam declares them final; an unpinned mutable row that scrolls off is recorded as the snapshot that was visible at commit time. There are no viewport-position probes or deferred reconciliation; see [`tui-core-renderer.md`](./tui-core-renderer.md).
+Warp drags therefore only re-arm the settle window and paint nothing until it goes quiet; each drag event blanks the live viewport up front (the alt path's pre-erase, without the borrow) so shrink reflows can only push committed rows or blanks into scrollback. The single settled repaint runs the same CPR anchor probe and skips the `ResizeScrollbackMode` replay, so native scrollback keeps whatever width it reflowed at instead of an ED3 rewrap. A toggle echo that arrives while a fullscreen overlay owns the alt buffer repaints the modal instead of probing the normal anchor against the alternate grid.
 
-The opt-in `tui.scrollbackRebuild` setting (default `false`) changes how a committed-prefix divergence is repaired. When finalized content replaces a scrolled-off preview, or a frame collapses into already committed rows, a direct terminal session clears native scrollback with ED3 and replays the current frame so the stale and final forms do not both remain. Multiplexer sessions never take this destructive path and retain the append/repair-below fallback. `PI_TUI_SCROLLBACK_REBUILD=1` initializes the low-level `TUI` flag, but `InteractiveMode` then applies the configured `tui.scrollbackRebuild` value; the setting is therefore the effective control in coding-agent.
+A settled borrowed-buffer resize then applies `ResizeScrollbackMode`. `rebuild` clears native history with ED3 and asks the backend to replay the complete committed ledger (and what retires with it, a streaming head's stable rows included) under a fresh monotonic id. `append` performs the same independent replay below retained history on width changes, skipping height-only duplicates. `preserve` skips replay and only repaints the anchored viewport; history keeps its old width (the backend maps a block partly in history to the new width by its words, see the transcript lifecycle). The raw default is `preserve`; the coding agent sets `rebuild`.
 
-Render writes use synchronized output mode (`CSI ? 2026 h/l`) when enabled; capability detection, DECRQM, or `PI_NO_SYNC_OUTPUT` can disable the wrappers while leaving autowrap discipline on.
+A shrink can make the terminal itself push live viewport rows into scrollback before the app hears about the resize. The writer computes which rows it pushed (blank rows below the cursor are dropped first, then top rows go), confirms that with the cursor report of the anchor recovery, and skips them when the next history batch starts with the same rows, so a transcript block retired after the shrink is not written twice. The screen itself always converges to exactly one copy. Likewise, when a history append overflows the screen, the writer first erases the old live viewport region so a scroll can only push committed rows and blanks into scrollback, never an unfinished frame.
 
-## Render safety constraints
+## Explicit display reset
 
-Critical safety checks in `TUI`:
+`Host.replayHistory()` (`driver.resetDisplay()`) is destructive and user-driven. It is reserved for session replacement, tree/resume replacement, the display-reset action (Alt+L by default), removing or redrawing a block with rows in history, and settings that rebuild the semantic transcript. The next frame carries a replay of the committed ledger under a fresh monotonic history id; it does not rewind the commit frontier. The backend replays on its own only when history no longer matches the ledger: a block inserted above committed blocks, or a streaming head whose history rows changed. Ordinary rendering, animation, and tool finalization cannot reach it.
 
-- Non-image rendered lines are expected to fit terminal width; the differential path truncates overwide lines as a last-resort guard and can write debug diagnostics when redraw debugging is enabled.
-- Overlay compositing includes defensive truncation and post-composite width guarding.
-- Width changes force repaint/rebuild planning because wrapping semantics change.
-- Cursor position is clamped before movement.
+Theme or visibility changes that affect only current/future output repaint the mutable viewport; already-retired history remains immutable.
 
-These constraints are runtime guards plus component conventions; renderers should still return width-safe lines rather than rely on truncation.
+## Overlays and images
 
-The deeper reasons these guards exist — why the renderer cannot observe scroll
-position, why ED3 (`CSI 3 J`) is confined to one path, and why the hot path
-clamps instead of throwing — are documented in
-[`tui-core-renderer.md`](./tui-core-renderer.md).
+Fullscreen overlays use the alternate buffer and never append history. Normal overlays composite over the mutable viewport only (over the whole frame in fullscreen screen mode, where pages and pickers switch frames without toggling the buffer).
 
-## Resize handling
+Inline image data and purge commands are emitted before row placements. Active images may remain graphical in the viewport; finalized history uses textual fallback unless the protocol can account for stable physical rows.
 
-Resize events are event-driven from `ProcessTerminal` to `TUI.requestRender()`.
+## Native surfaces
 
-Effects:
+A supported Tern Surface Protocol handshake bypasses the row/history renderer.
+`Composer.describeSurface()` supplies the flowing transcript as `main` and live
+chrome as `dock`; the terminal owns layout and scrolling. Components with no
+semantic `describe()` implementation fall back to `rows` nodes. Resizes update
+the fallback width without replaying history, and terminal acknowledgements pace
+native frames. See [native rendering](./tui-core-renderer.md#native-rendering-tern-surface-protocol).
 
-- Direct HerdR panes follow the in-place multiplexer path: their host owns the
-  pane, and destructive `ED3` transcript replay produces visible flashes.
-- Inside terminal multiplexers, height-only resize retains the append ledger and repaints the visible window in place after the settle debounce (issue #2088). A width change instead terminates the physical-row epoch: old committed coordinates become opaque, pane history remains immutable at its authored wrap, and the settled render establishes a complete-frame baseline. Subsequent growth writes only current-width rows newly crossing the scrollback seam before repainting the bounded viewport.
-- Nested tmux, screen, Zellij, or cmux sessions inside HerdR use the same path.
-- Terminals that re-report their size when the alternate screen buffer is toggled (Warp reports a height one row different for the alt buffer) take the in-place path too. The non-multiplexer fast path borrows the alternate screen for drag frames, so on these terminals each alt enter/leave emits a fresh resize event, which re-enters the fast path — a self-sustaining loop that floods ED3 full repaints with stable geometry. `resizeRepaintsInPlace()` (covering ED3-unsafe multiplexers and these terminals; overridable via `PI_TUI_RESIZE_IN_PLACE`) routes them through the in-place repaint, which never touches the alt buffer.
-- Overlay visibility can depend on terminal dimensions (`OverlayOptions.visible`); focus is corrected when overlays become non-visible after resize.
+## Shutdown
 
-## Streaming and incremental UI updates
+`Host.stop()` flushes before handing the terminal back (in fullscreen too, unless `tui.exitTranscript` is disabled: the flush frame is inline, so the transcript lands on the normal screen below where the session started): `TermBackend.flush()` composes one last frame that writes every live `main` block as it is now (settled or not: frozen), after the ledger a pending replay still owes, into history, with the dock as the viewport. Overlays and fullscreen layers are not part of it. When the writer cannot write inline yet (a resize borrow or quiet resize, an anchor probe), or the driver skipped it for an output backlog, the writer keeps that frame and writes it from the viewport top in `FrameWriter.stop()`, which then leaves any alternate buffer, places the shell cursor directly after the visible content, and restores autowrap and the cursor before the driver restores terminal modes. `Host.suspend()` does not flush; the backend replays history when it starts again after the external program returns.
 
-`EventController` subscribes to `AgentSessionEvent` and updates UI incrementally:
-
-- `agent_start`: starts loader in `statusContainer`.
-- `message_start` assistant: creates `streamingComponent` and mounts it.
-- `message_update`: updates streaming assistant content; creates/updates tool execution components as tool calls appear.
-- `tool_execution_update/end`: updates tool result components and completion state.
-- `message_end`: finalizes assistant stream, handles aborted/error annotations, marks pending tool args complete on normal stop.
-- `agent_end`: stops loaders, clears transient stream state, flushes deferred model switch, issues completion notification if backgrounded.
-
-Read-tool grouping is intentionally stateful (`#lastReadGroup`) to coalesce consecutive read tool calls into one visual block until a non-read break occurs.
-
-## Status and loader orchestration
-
-Status lane ownership:
-
-- `statusContainer` holds transient loaders (`loadingAnimation`, `autoCompactionLoader`, `retryLoader`).
-- `statusLine` renders persistent status/hooks/plan indicators and drives editor top border updates.
-
-Loader behavior:
-
-- `Loader` advances its spinner every 80ms (animated message colorizers redraw at ~30fps) and uses the direct-write path for quiet fixed-height frames, with automatic fallback to a component-scoped render when direct rewriting is unsafe.
-- Escape cancels an in-progress auto-compaction, handoff generation, or auto-retry: the editor's single `onEscape` handler dispatches on live session state (`isCompacting`/`isGeneratingHandoff`/`isRetrying`) and calls the matching abort method, rather than swapping the handler.
-- On end/cancel paths, controllers stop/clear the loader components.
-
-## Mode transitions and backgrounding
-
-### Bash/Python input modes
-
-Input text prefixes toggle editor border mode flags:
-
-- `!` -> bash mode
-- `$` (non-template literal prefix) -> python mode
-
-Escape exits inactive mode by clearing editor text and restoring border color; when execution is active, escape aborts the running task instead.
-
-### Plan mode
-
-`InteractiveMode` tracks plan mode flags, status-line state, active tools, and model switching. Enter/exit updates session mode entries and status/UI state, including deferred model switch if streaming is active.
-
-### Suspend/resume (`Ctrl+Z`)
-
-`InputController.handleCtrlZ()`:
-
-1. Registers one-shot `SIGCONT` handler to restart TUI and force render.
-2. Stops TUI before suspend.
-3. Sends `SIGTSTP` to process group.
-
-## Cancellation paths
-
-Primary cancellation inputs:
-
-- `Escape` during active stream loader: restores queued messages to editor and aborts agent.
-- `Escape` during bash/python execution: aborts running command.
-- `Escape` during auto-compaction, handoff generation, or auto-retry: the editor's `onEscape` dispatches on live session state (`isCompacting`/`isGeneratingHandoff`/`isRetrying`) and calls the matching abort method (`abortCompaction`/`abortHandoff`/`abortRetry`).
-- `Ctrl+C` single press: clear editor; double press within 500ms: shutdown.
-
-Cancellation is state-conditional; same key can mean abort, mode-exit, selector trigger, or no-op depending on runtime state.
-
-## Event-driven vs throttled behavior
-
-Event-driven updates:
-
-- Agent session events (`EventController`)
-- Key input callbacks (`InputController`)
-- terminal resize callback
-- terminal appearance callbacks, SIGWINCH theme reevaluation, and git branch watchers in `InteractiveMode`
-
-Throttled/debounced paths:
-
-- TUI rendering uses a 30fps base cadence, coalescing, and adaptive backpressure from render cost.
-- Loader animation is interval-driven (80ms spinner advance; ~30fps when the message colorizer is animated), using direct writes when safe and component-scoped renders otherwise.
-- Editor autocomplete updates (inside `Editor`) use debounce timers, reducing recompute churn during typing.
-
-The runtime therefore mixes event-driven state transitions with bounded render cadence to keep interactivity responsive without repaint storms.

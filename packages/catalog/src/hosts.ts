@@ -11,6 +11,8 @@
  * parse the URL and compare the hostname themselves.
  */
 
+import { $env } from "@oh-my-pi/pi-utils";
+
 interface HostClassSpec {
 	/** Provider ids that imply this host class regardless of baseUrl. */
 	readonly providers?: readonly string[];
@@ -25,6 +27,8 @@ interface HostClassSpec {
 
 export const KNOWN_HOSTS = {
 	openai: { providers: ["openai"], urlMarkers: ["api.openai.com"] },
+	/** URL-only: a Codex provider rerouted through a proxy does not imply the subscription backend's capabilities. */
+	openaiCodex: { urlMarkers: ["chatgpt.com/backend-api", "chat.openai.com/backend-api"] },
 	azureOpenAI: {
 		providers: ["azure"],
 		urlMarkers: [".openai.azure.com", "azure.com/openai", "models.inference.ai.azure.com"],
@@ -48,20 +52,25 @@ export const KNOWN_HOSTS = {
 	umans: { providers: ["umans"], urlMarkers: ["api.code.umans.ai"] },
 	xiaomi: { providers: ["xiaomi"], providerPrefixes: ["xiaomi-token-plan-"], urlMarkers: ["xiaomimimo.com"] },
 	xai: { providers: ["xai", "xai-oauth"], urlMarkers: ["api.x.ai"] },
-	mistral: { providers: ["mistral"], urlMarkers: ["mistral.ai"] },
+	mistral: { providers: ["mistral"], urlMarkers: ["mistral.ai", "/publishers/mistralai/"] },
 	together: { providers: ["together"], urlMarkers: ["api.together.xyz"] },
 	baseten: { providers: ["baseten"], urlMarkers: ["baseten.co"] },
 	/** URL-only on purpose: the `fireworks`/`firepass` providers route per-model and not every model is Fireworks-shaped. */
 	fireworks: { urlMarkers: ["fireworks.ai"] },
 	groq: { providers: ["groq"], urlMarkers: ["api.groq.com"] },
 	minimax: {
-		providers: ["minimax", "minimax-code", "minimax-code-cn"],
-		urlMarkers: ["api.minimax.io", "api.minimaxi.com"],
+		providers: ["minimax", "minimax-cn", "minimax-code", "minimax-code-cn"],
+		urlMarkers: ["api.minimax.io", "api.minimaxi.com", "api.minimax.cn"],
 	},
 	qwenPortal: { providers: ["qwen-portal"], urlMarkers: ["portal.qwen.ai"] },
 	/** NVIDIA NIM (`integrate.api.nvidia.com`). Qwen NIM endpoints take `chat_template_kwargs.enable_thinking`, never top-level `enable_thinking`. */
 	nvidia: { providers: ["nvidia"], urlMarkers: ["integrate.api.nvidia.com"] },
-	moonshotNative: { providers: ["moonshot", "kimi-code"], urlMarkers: ["api.moonshot.ai", "api.kimi.com"] },
+	/** Venice AI (`api.venice.ai`). OpenAI-compatible; drives reasoning via top-level `reasoning_effort` (and `venice_parameters.disable_thinking`), and rejects DashScope's top-level `enable_thinking` with a 400 (`additionalProperties: false` request schema). */
+	venice: { providers: ["venice"], urlMarkers: ["api.venice.ai"] },
+	moonshotNative: {
+		providers: ["moonshot", "kimi-code", "kimi-code-global"],
+		urlMarkers: ["api.moonshot.ai", "api.kimi.com", "api.kimi.ai"],
+	},
 	/** Google AI Studio's OpenAI-compatible shim (`/v1beta/openai`) — a subset of chat-completions; rejects `store` with a 400. Native Gemini uses `google-generative-ai` api instead. */
 	googleAistudio: { providers: [], urlMarkers: ["generativelanguage.googleapis.com"] },
 	opencode: { providers: ["opencode-go", "opencode-zen"], urlMarkers: ["opencode.ai"] },
@@ -72,30 +81,73 @@ export const KNOWN_HOSTS = {
 
 export type KnownHost = keyof typeof KNOWN_HOSTS;
 
+// Host checks fan out across every compatibility field for a model. Bound the
+// cache because custom providers may contribute arbitrary endpoints at runtime.
+const MAX_URL_HOST_MATCHES = 512;
+const urlHostMatches = new Map<string, Map<KnownHost, boolean>>();
+
+function getUrlHostMatches(baseUrl: string): Map<KnownHost, boolean> {
+	let matches = urlHostMatches.get(baseUrl);
+	if (matches !== undefined) return matches;
+	if (urlHostMatches.size === MAX_URL_HOST_MATCHES) urlHostMatches.clear();
+	matches = new Map<KnownHost, boolean>();
+	urlHostMatches.set(baseUrl, matches);
+	return matches;
+}
+
 /** URL-only host check (for call sites that have no provider id, e.g. raw env config). */
 export function hostMatchesUrl(baseUrl: string | undefined, host: KnownHost): boolean {
 	if (!baseUrl) return false;
+	const matches = getUrlHostMatches(baseUrl);
+	const cached = matches.get(host);
+	if (cached !== undefined) return cached;
 	const spec: HostClassSpec = KNOWN_HOSTS[host];
 	for (const marker of spec.urlMarkers) {
-		if (includesAsciiCaseInsensitive(baseUrl, marker)) return true;
+		if (includesAsciiCaseInsensitive(baseUrl, marker)) {
+			matches.set(host, true);
+			return true;
+		}
+	}
+	matches.set(host, false);
+	return false;
+}
+
+function matchesProvider(id: string, spec: HostClassSpec): boolean {
+	if (spec.providers) {
+		for (const provider of spec.providers) {
+			if (id === provider) return true;
+		}
+	}
+	if (spec.providerPrefixes) {
+		for (const prefix of spec.providerPrefixes) {
+			if (id.startsWith(prefix)) return true;
+		}
 	}
 	return false;
 }
 
 /** Provider-or-URL host check — the canonical `provider === id || baseUrl.includes(marker)` idiom. */
 export function modelMatchesHost(model: { provider: string; baseUrl: string }, host: KnownHost): boolean {
-	const spec: HostClassSpec = KNOWN_HOSTS[host];
-	if (spec.providers) {
-		for (const provider of spec.providers) {
-			if (model.provider === provider) return true;
-		}
+	return matchesProvider(model.provider, KNOWN_HOSTS[host]) || hostMatchesUrl(model.baseUrl, host);
+}
+
+function classifyHostClasses<K extends KnownHost>(
+	classes: Record<K, HostClassSpec>,
+	provider: string,
+	baseUrl: string,
+) {
+	const url: Record<K, boolean> = Object.create(null);
+	const model: Record<K, boolean> = Object.create(null);
+	for (const host in classes) {
+		url[host] = hostMatchesUrl(baseUrl, host);
+		model[host] = url[host] || matchesProvider(provider, classes[host]);
 	}
-	if (spec.providerPrefixes) {
-		for (const prefix of spec.providerPrefixes) {
-			if (model.provider.startsWith(prefix)) return true;
-		}
-	}
-	return hostMatchesUrl(model.baseUrl, host);
+	return { url, model };
+}
+
+/** Resolve both forms of host classification together when building a provider's compatibility baseline. */
+export function classifyEndpointHosts(provider: string, baseUrl: string) {
+	return classifyHostClasses(KNOWN_HOSTS, provider, baseUrl);
 }
 
 function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boolean {
@@ -131,25 +183,132 @@ export function resolveVertexEndpointHost(location: string): string {
 	return `${location}-aiplatform.googleapis.com`;
 }
 
+/**
+ * Whether `baseUrl` still names a Vertex `{project}` or `{location}`, raw or
+ * percent-encoded. A catalog row for a partner model on Vertex (Anthropic's
+ * Messages route) carries its address as such a template.
+ */
+export function hasVertexUrlTemplate(baseUrl: string | undefined): boolean {
+	if (!baseUrl) return false;
+	return (
+		baseUrl.includes("{project}") ||
+		baseUrl.includes("{location}") ||
+		baseUrl.includes("%7Bproject%7D") ||
+		baseUrl.includes("%7Blocation%7D")
+	);
+}
+
+/**
+ * The project and location that fill a Vertex URL template, from the only
+ * variables that fill it, or `undefined` when either is unset: a template no
+ * value fills is sent as it stands, and `{location}-aiplatform.googleapis.com`
+ * resolves to no host.
+ */
+export function vertexUrlTemplateValues(): { project: string; location: string } | undefined {
+	const project = $env.GOOGLE_CLOUD_PROJECT || $env.GCP_PROJECT || $env.GCLOUD_PROJECT;
+	const location = $env.GOOGLE_VERTEX_LOCATION || $env.GOOGLE_CLOUD_LOCATION || $env.VERTEX_LOCATION;
+	return project && location ? { project, location } : undefined;
+}
+
 /** Vertex AI express-mode OpenAI-compatible endpoint (`…/endpoints/openapi`). */
 export function isVertexExpressOpenAIUrl(baseUrl: string): boolean {
 	return baseUrl.includes("/endpoints/openapi");
 }
 
-/** Vertex AI Anthropic raw-predict endpoints (`:streamRawPredict` / `:rawPredict`). */
+/** Vertex AI partner-model raw-predict endpoints (`:streamRawPredict` / `:rawPredict`), e.g. Anthropic or Mistral. */
 export function isVertexRawPredictUrl(baseUrl: string): boolean {
 	return baseUrl.includes(":streamRawPredict") || baseUrl.includes(":rawPredict");
 }
 
-/** Azure OpenAI deployment-scoped path (`…/deployments/<name>/…`). */
-export function isAzureDeploymentsUrl(baseUrl: string): boolean {
-	return baseUrl.includes("/deployments/");
+/**
+ * Vertex AI Anthropic raw-predict endpoints: the only publisher whose body is the
+ * Messages shape, carrying `anthropic_version` instead of `model`.
+ */
+export function isVertexAnthropicRawPredictUrl(baseUrl: string): boolean {
+	return baseUrl.includes("/publishers/anthropic/") && isVertexRawPredictUrl(baseUrl);
 }
 
-/** Alibaba DashScope consumer `compatible-mode` endpoint (rejects multimodal arrays for some text-only SKUs). */
-export function isDashscopeCompatibleModeUrl(baseUrl: string): boolean {
-	const normalized = baseUrl.toLowerCase();
-	return (
-		normalized.includes("dashscope") && normalized.includes("aliyuncs.com") && normalized.includes("/compatible-mode")
-	);
+// Bedrock inference endpoints, per AWS's endpoint and PrivateLink docs:
+// - bedrock-runtime: `bedrock-runtime.<region>.amazonaws.com`, FIPS `bedrock-runtime-fips.<region>.amazonaws.com`
+// - bedrock-mantle: `bedrock-mantle.<region>.api.aws`; the bundled provider keeps a `{region}`
+//   template until request preparation fills it in
+// - PrivateLink endpoint-specific names for either service, Regional or zonal:
+//   `<vpce-id>[-<az>].<service>.<region>.vpce.amazonaws.com`
+// With private DNS enabled, a VPC endpoint answers on the public names above.
+const BEDROCK_PUBLIC_HOST =
+	/^(?:(?<runtime>bedrock-runtime(?:-fips)?)\.[a-z0-9-]+\.amazonaws\.com|bedrock-mantle\.(?:[a-z0-9-]+|\{region\})\.api\.aws)$/;
+const BEDROCK_PRIVATELINK_HOST =
+	/^vpce-[a-z0-9-]+\.(?:(?<runtime>bedrock-runtime(?:-fips)?)|bedrock-mantle)\.[a-z0-9-]+\.vpce\.amazonaws\.com$/;
+
+function hasPathPrefix(pathname: string, prefix: string): boolean {
+	return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+/**
+ * Amazon Bedrock API route on a bedrock-runtime or bedrock-mantle endpoint
+ * (public, FIPS, or PrivateLink hostname):
+ * - `anthropic`: the Anthropic Messages API under `/anthropic`.
+ * - `openai`: the OpenAI-compatible APIs under `/openai`, plus Mantle's
+ *   documented `/v1` base (`https://bedrock-mantle.<region>.api.aws/v1`).
+ * - `runtime`: the bedrock-runtime origin itself, where Converse and
+ *   InvokeModel live under `/model/<id>/…`.
+ *
+ * Hostnames are parsed strictly so proxies that embed these hosts in a path
+ * do not match.
+ */
+export function isBedrockRouteUrl(baseUrl: string | undefined, route: "openai" | "anthropic" | "runtime"): boolean {
+	if (!baseUrl) return false;
+	let url: URL;
+	try {
+		url = new URL(baseUrl);
+	} catch {
+		return false;
+	}
+	if (url.protocol !== "https:") return false;
+	const host = BEDROCK_PUBLIC_HOST.exec(url.hostname) ?? BEDROCK_PRIVATELINK_HOST.exec(url.hostname);
+	if (!host) return false;
+	const isMantle = host.groups?.runtime === undefined;
+	if (route === "runtime") return !isMantle && url.pathname === "/";
+	if (route === "anthropic") return hasPathPrefix(url.pathname, "/anthropic");
+	return hasPathPrefix(url.pathname, "/openai") || (isMantle && hasPathPrefix(url.pathname, "/v1"));
+}
+
+/** Amazon Bedrock's OpenAI-compatible routes; see {@link isBedrockRouteUrl}. */
+export function isBedrockOpenAIUrl(baseUrl: string | undefined): boolean {
+	return isBedrockRouteUrl(baseUrl, "openai");
+}
+
+/**
+ * True when `baseUrl` resolves to a loopback, RFC1918 or `.local` host — local/LAN servers
+ * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
+ * unparseable URLs do not count.
+ */
+export function hasLocalLoopbackBaseUrl(
+	baseUrl: string | undefined,
+	options?: { stripTrailingDot?: boolean },
+): boolean {
+	if (!baseUrl) return false;
+	let hostname: string;
+	try {
+		hostname = new URL(baseUrl).hostname.toLowerCase();
+		if (options?.stripTrailingDot !== false && hostname.endsWith(".")) hostname = hostname.slice(0, -1);
+	} catch {
+		return false;
+	}
+	if (
+		hostname === "localhost" ||
+		hostname === "127.0.0.1" ||
+		hostname === "0.0.0.0" ||
+		hostname === "::1" ||
+		hostname === "[::1]"
+	) {
+		return true;
+	}
+	// RFC1918 private IPv4 ranges.
+	if (hostname.startsWith("10.")) return true;
+	if (hostname.startsWith("192.168.")) return true;
+	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
+	// Common ".local" mDNS hostnames used for home-LAN boxes.
+	if (hostname.endsWith(".local")) return true;
+	return false;
 }

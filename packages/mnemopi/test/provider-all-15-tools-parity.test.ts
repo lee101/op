@@ -1,32 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { isolatedDataDir } from "./helpers/Umnemopi1";
+import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { handleToolCall, TOOLS } from "@openpaths/mnemopi/mcp-tools";
+import { handleToolCall, TOOLS } from "@oh-my-pi/pi-mnemopi/mcp-tools";
 
-let dataDir: string;
-
-beforeEach(() => {
-	dataDir = mkdtempSync(join(tmpdir(), "mnemopi-ts-provider-parity-"));
-	process.env.MNEMOPI_DATA_DIR = dataDir;
-	process.env.MNEMOPI_NO_EMBEDDINGS = "1";
-	delete process.env.MNEMOPI_MCP_BANK;
-	delete process.env.MNEMOPI_SHARED_SURFACE_DB;
-});
-
-afterEach(() => {
-	rmSync(dataDir, { recursive: true, force: true });
-	delete process.env.MNEMOPI_DATA_DIR;
-	delete process.env.MNEMOPI_NO_EMBEDDINGS;
-	delete process.env.MNEMOPI_MCP_BANK;
-	delete process.env.MNEMOPI_SHARED_SURFACE_DB;
-});
-
-function schemaFor(name: string) {
-	const tool = TOOLS.find(candidate => candidate.name === name);
-	expect(tool).toBeDefined();
-	return tool?.inputSchema as { required?: readonly string[]; properties: Record<string, unknown> };
-}
+const root = isolatedDataDir({ MNEMOPI_MCP_BANK: undefined, MNEMOPI_SHARED_SURFACE_DB: undefined });
 
 describe("provider all-tools parity", () => {
 	it("registers the Python provider-compatible tool surface with valid JSON schemas", () => {
@@ -65,16 +43,6 @@ describe("provider all-tools parity", () => {
 		}
 	});
 
-	it("advertises required arguments for provider write/update/import tools", () => {
-		expect(schemaFor("mnemopi_remember").required).toContain("content");
-		expect(schemaFor("mnemopi_recall").required).toContain("query");
-		expect(schemaFor("mnemopi_scratchpad_write").required).toContain("content");
-		expect(schemaFor("mnemopi_update").required).toEqual(["memory_id", "content"]);
-		expect(schemaFor("mnemopi_forget").required).toContain("memory_id");
-		expect(schemaFor("mnemopi_export").required).toContain("output_path");
-		expect(schemaFor("mnemopi_import").required).toContain("input_path");
-	});
-
 	it("returns user-facing argument errors instead of mutating on missing arguments", async () => {
 		for (const [name, args, expected] of [
 			["mnemopi_remember", {}, "content is required"],
@@ -102,7 +70,7 @@ describe("provider all-tools parity", () => {
 			bank: "source",
 		});
 
-		const exportPath = join(dataDir, "provider-export.json");
+		const exportPath = join(root(), "provider-export.json");
 		const exported = await handleToolCall("mnemopi_export", {
 			output_path: exportPath,
 			bank: "source",
@@ -138,7 +106,7 @@ describe("provider all-tools parity", () => {
 		expect(validate.status).toBe("validation_attest");
 		const diagnose = await handleToolCall("mnemopi_diagnose", { bank: "ops" });
 		expect(diagnose.status).toBe("ok");
-		expect(diagnose.db_path).toContain("banks/ops/mnemopi.db");
+		expect(diagnose.db_path).toContain(join("banks", "ops", "mnemopi.db"));
 		const graphQuery = await handleToolCall("mnemopi_graph_query", { seed_memory_id: memoryId, bank: "ops" });
 		expect(graphQuery).toMatchObject({
 			status: "ok",

@@ -1,3 +1,14 @@
+import {
+	CloserIndexes,
+	canCloseDelimiter,
+	canOpenDelimiter,
+	escapedAt,
+	InlineClosers,
+	matchDestination,
+	PUNCTUATION,
+} from "./inline-closers";
+import { TextRun, TextStops } from "./inline-text";
+
 /** Token shapes emitted by the Markdown lexer. */
 export namespace Tokens {
 	/** A block quote. */
@@ -237,6 +248,17 @@ export type TokensList = Token[] & { links: Links };
 /** Context supplied to extension tokenizers. */
 export interface TokenizerThis {
 	lexer: Lexer;
+	/**
+	 * The whole source the lexer works through. The `src` a tokenizer receives is the part of it before `end` that
+	 * starts at `end - src.length`. For a block tokenizer, `source` is the text passed to one `blockTokens` call and
+	 * `end` its length. For an inline tokenizer, it is the inline source, such as a paragraph's text: inside a link
+	 * label or the text of emphasis, `end` is where that text ends, right before its closer, and a token there must
+	 * not reach past it. Tokenizers get one context object per source, the same for every call while the lexer works
+	 * through it (and, inline, the labels and emphasis inside it), so a tokenizer can keep state for it in a `WeakMap`.
+	 */
+	source?: string;
+	/** Where the text the lexer works through ends in `source` (see `source`). */
+	end?: number;
 }
 /** A tokenizer extension callback. */
 export type TokenizerExtensionFunction = (
@@ -246,11 +268,25 @@ export type TokenizerExtensionFunction = (
 ) => Tokens.Generic | undefined;
 /** A tokenizer extension start hint. */
 export type TokenizerStartFunction = (this: TokenizerThis, src: string) => number | void;
+/**
+ * An offset form of a start hint: the first index at or after `from` in `src` where the extension's tokenizer could
+ * match, or `undefined` (not -1) when there is none; anything else below `from` throws. The test at each index must
+ * read `src` only from that index on, so the answer for `from` is also the answer for every later offset up to it,
+ * and must still pass where `src` goes on past its end: for a link label or the text of emphasis, the lexer asks on
+ * the inline source it lies in, then asks again on the label or text at the index it got, if that lies inside.
+ */
+export type TokenizerStartFromFunction = (this: TokenizerThis, src: string, from: number) => number | undefined;
 /** An inline or block tokenizer extension. */
 export interface TokenizerExtension {
 	name: string;
 	level: "block" | "inline";
 	start?: TokenizerStartFunction;
+	/**
+	 * Replaces `start` for inline text when present. Inline lexing calls it on the whole inline source and reuses
+	 * the answer until lexing passes it, inside link labels and emphasis too, instead of calling `start` on the rest
+	 * of the source at every text step, so a hint that stops at its answer keeps a long paragraph linear.
+	 */
+	startFrom?: TokenizerStartFromFunction;
 	tokenizer: TokenizerExtensionFunction;
 	childTokens?: string[];
 }
@@ -341,10 +377,16 @@ const DEFAULTS: MarkedOptions = {
 	walkTokens: null,
 	extensions: null,
 };
-const PUNCTUATION = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
 
-function tokenList(links: Links = {}): TokensList {
+function tokenList(links: Links = Object.create(null)): TokensList {
 	const list = [] as unknown as TokensList;
+	// The reference-definition map is keyed by user-controlled labels. A plain
+	// `{}` inherits `Object.prototype`, so a reference-style link whose label is
+	// an inherited member (`[x][constructor]`, `[x][__proto__]`) resolves to a
+	// truthy non-definition and yields a link token with `href: undefined`
+	// (issue #10283). A null-prototype map makes such lookups miss, so the link
+	// correctly falls back to literal text, and label writes cannot pollute the
+	// prototype.
 	list.links = links;
 	return list;
 }
@@ -372,82 +414,11 @@ function escapeHtml(value: string, encode = true): string {
 	return out;
 }
 
-function findClosingBracket(src: string, start: number, open: string, close: string): number {
-	let depth = 0;
-	for (let i = start; i < src.length; i++) {
-		if (src[i] === "\\") {
-			i++;
-			continue;
-		}
-		if (src[i] === open) depth++;
-		else if (src[i] === close) {
-			if (depth === 0) return i;
-			depth--;
-		}
-	}
-	return -1;
-}
-
 function findDelimiter(src: string, delimiter: string, from: number): number {
 	let at = src.indexOf(delimiter, from);
-	while (at !== -1) {
-		let escapes = 0;
-		for (let i = at - 1; i >= 0 && src[i] === "\\"; i--) escapes++;
-		if (escapes % 2 === 0) return at;
-		at = src.indexOf(delimiter, at + delimiter.length);
-	}
-	return -1;
+	while (at !== -1 && escapedAt(src, at)) at = src.indexOf(delimiter, at + delimiter.length);
+	return at;
 }
-
-function canOpenDelimiter(src: string, index: number, width: number, marker: string, previous = "\n"): boolean {
-	const before = index === 0 ? previous : src[index - 1]!;
-	if (index === 0 && before === marker) return false;
-	const after = src[index + width];
-	if (after === undefined || /\s/.test(after)) return false;
-	if (marker === "_" && /[\p{L}\p{N}]/u.test(before) && /[\p{L}\p{N}]/u.test(after)) return false;
-	return true;
-}
-
-function canCloseDelimiter(src: string, index: number, marker: string): boolean {
-	const before = src[index - 1];
-	const after = src[index + 1] ?? "\n";
-	if (before === undefined || /\s/.test(before)) return false;
-	if (marker === "_" && /[\p{L}\p{N}]/u.test(before) && /[\p{L}\p{N}]/u.test(after)) return false;
-	return !PUNCTUATION.test(before) || /\s/.test(after) || PUNCTUATION.test(after);
-}
-function inlineHtmlPrefix(src: string): string | undefined {
-	if (src.startsWith("<!--")) {
-		const end = src.indexOf("-->", 4);
-		return end === -1 ? undefined : src.slice(0, end + 3);
-	}
-	if (!/^<\/?[A-Za-z][A-Za-z0-9-]*(?:\s|\/?>)/.test(src)) return undefined;
-	let quote = "";
-	for (let i = 1; i < src.length; i++) {
-		const char = src[i]!;
-		if (quote !== "") {
-			if (char === quote) quote = "";
-			continue;
-		}
-		if (char === '"' || char === "'") {
-			quote = char;
-			continue;
-		}
-		if (char === ">") return src.slice(0, i + 1);
-	}
-	return undefined;
-}
-
-function appendText(tokens: Token[], raw: string, text = raw, escaped = false): void {
-	if (raw === "") return;
-	const previous = tokens.at(-1);
-	if (previous?.type === "text" && previous.tokens === undefined && previous.escaped === escaped) {
-		previous.raw += raw;
-		previous.text += text;
-		return;
-	}
-	tokens.push({ type: "text", raw, text, escaped });
-}
-
 /** Tokenizes the built-in inline Markdown surface. */
 export class Tokenizer {
 	options: MarkedOptions;
@@ -466,49 +437,163 @@ export class Tokenizer {
 	}
 }
 
-function matchLink(src: string, lexer: Lexer): Tokens.Link | Tokens.Image | undefined {
+// A nested inline source (a link label, the text of emphasis) shares the closers, text stops and tokenizer context of
+// the source it lies in, which are offered to the next inline lex on that lexer. They are offered for the call that
+// lexes the nested source through `lexer.inlineTokens`, which a subclass may override; the first lex that call
+// reaches takes them if it lexes exactly that string, or else starts a root source.
+let offered: { lexer: Lexer; nested: NestedMatch; outer: InlineLex } | undefined;
+
+/** Starts the lex of `src` on `lexer`: of the nested source offered for it, else of a root source. Clears the offer. */
+function openInlineSource(src: string, lexer: Lexer, output: Token[]): InlineLex {
+	const offer = offered;
+	offered = undefined;
+	const shared = offer?.lexer === lexer && offer.nested.src === src ? offer : undefined;
+	const closers = shared ? shared.nested.closers : new InlineClosers(new CloserIndexes(src), src.length);
+	return {
+		src,
+		lexer,
+		output,
+		closers,
+		stops: shared ? shared.outer.stops.nested(src, closers.end) : new TextStops(src, lexer),
+		textRun: new TextRun(src),
+		context: shared ? shared.outer.context : { lexer, source: src, end: src.length },
+		rest: src,
+	};
+}
+
+/**
+ * Whether any label can resolve in `links`. The map every lexer starts with has no prototype, so it resolves none
+ * until a definition is added.
+ */
+function hasDefinitions(links: Links): boolean {
+	if (Object.getPrototypeOf(links) !== null) return true;
+	for (const _label in links) return true;
+	return false;
+}
+
+/**
+ * A link, image, emphasis or strong emphasis token whose `tokens` are still to be lexed from `src`, a part of the
+ * source that shares `closers`. `inlineTokens` lexes it once the rule that matched it has returned.
+ */
+interface NestedMatch {
+	token: Tokens.Link | Tokens.Image | Tokens.Em | Tokens.Strong;
+	src: string;
+	closers: InlineClosers;
+}
+
+/** Matches a link or image at the start of `src`, a suffix of `closers`' source. */
+function matchLink(src: string, lexer: Lexer, closers: InlineClosers): NestedMatch | undefined {
 	const image = src.startsWith("![");
 	if (!(image || src.startsWith("["))) return undefined;
 	const labelStart = image ? 2 : 1;
-	const labelEnd = findClosingBracket(src, labelStart, "[", "]");
+	const labelEnd = closers.closeSquare(src, labelStart);
 	if (labelEnd === -1) return undefined;
 	const label = src.slice(labelStart, labelEnd);
 	if (src[labelEnd + 1] === "(") {
-		const destinationEnd = findClosingBracket(src, labelEnd + 2, "(", ")");
+		const destinationEnd = closers.closeRound(src, labelEnd + 2);
 		if (destinationEnd === -1) return undefined;
-		const inside = src.slice(labelEnd + 2, destinationEnd).trim();
-		let href = inside;
-		let title: string | null = null;
-		const titleMatch = /^(<[^>]*>|\S+?)(?:\s+(?:"([\s\S]*)"|'([\s\S]*)'|\(([\s\S]*)\)))?$/.exec(inside);
+		const titleMatch = matchDestination(src.slice(labelEnd + 2, destinationEnd));
 		if (!titleMatch) return undefined;
-		href = cleanUrl(titleMatch[1]!);
-		title = titleMatch[2] ?? titleMatch[3] ?? titleMatch[4] ?? null;
+		const href = cleanUrl(titleMatch[1]!);
+		const title = titleMatch[2] ?? titleMatch[3] ?? titleMatch[4] ?? null;
 		const raw = src.slice(0, destinationEnd + 1);
-		const tokens = lexer.inlineTokens(label);
-		return image
-			? { type: "image", raw, href, title, text: unescapeMarkdown(label), tokens }
-			: { type: "link", raw, href, title, text: label, tokens };
+		// An image's text is its label unescaped. Nested images each unescape their label, so a label without an escape
+		// is taken as it is instead of read again.
+		return {
+			token: image
+				? {
+						type: "image",
+						raw,
+						href,
+						title,
+						text: closers.escapeWithin(src, labelStart, labelEnd) ? unescapeMarkdown(label) : label,
+						tokens: [],
+					}
+				: { type: "link", raw, href, title, text: label, tokens: [] },
+			src: label,
+			closers: closers.nested(src, labelEnd),
+		};
 	}
 	let rawEnd = labelEnd + 1;
-	let ref = label;
+	let refStart = labelStart;
+	let refEnd = labelEnd;
 	if (src[rawEnd] === "[") {
-		const refEnd = findClosingBracket(src, rawEnd + 1, "[", "]");
-		if (refEnd === -1) return undefined;
-		ref = src.slice(rawEnd + 1, refEnd) || label;
-		rawEnd = refEnd + 1;
+		const end = closers.closeSquare(src, rawEnd + 1);
+		if (end === -1) return undefined;
+		if (end > rawEnd + 1) {
+			refStart = rawEnd + 1;
+			refEnd = end;
+		}
+		rawEnd = end + 1;
 	}
-	const def = lexer.tokens.links[ref.replace(/\s+/g, " ").toLowerCase()];
+	// Definition labels come from `[^\]]+`, so a reference holding an unescaped "]" names none. Skip normalizing it,
+	// and every reference while there are no definitions.
+	const links = lexer.tokens.links;
+	if (!hasDefinitions(links) || closers.squareCloserWithin(src, refStart, refEnd)) return undefined;
+	const def = links[src.slice(refStart, refEnd).replace(/\s+/g, " ").toLowerCase()];
 	if (!def) return undefined;
 	const raw = src.slice(0, rawEnd);
-	const tokens = lexer.inlineTokens(label);
-	return image
-		? { type: "image", raw, href: def.href, title: def.title ?? null, text: unescapeMarkdown(label), tokens }
-		: { type: "link", raw, href: def.href, title: def.title ?? null, text: label, tokens };
+	return {
+		token: image
+			? {
+					type: "image",
+					raw,
+					href: def.href,
+					title: def.title ?? null,
+					text: closers.escapeWithin(src, labelStart, labelEnd) ? unescapeMarkdown(label) : label,
+					tokens: [],
+				}
+			: { type: "link", raw, href: def.href, title: def.title ?? null, text: label, tokens: [] },
+		src: label,
+		closers: closers.nested(src, labelEnd),
+	};
+}
+
+/** Matches emphasis or strong emphasis at the start of `rest`, a suffix of `closers`' source, lexed after `output`. */
+function matchEmphasis(rest: string, output: Token[], closers: InlineClosers): NestedMatch | undefined {
+	const marker = rest[0];
+	const previous = output.at(-1)?.raw.at(-1) ?? "\n";
+	if (marker !== "*" && marker !== "_") return undefined;
+	if (rest.startsWith(marker.repeat(3)) && canOpenDelimiter(rest, 0, 3, marker, previous)) {
+		const end = closers.findDelimiter(rest, marker.repeat(3), 3);
+		if (end !== -1 && canCloseDelimiter(rest, end, marker)) {
+			// The text between the delimiters inside the outer two markers of each: `**inner**`.
+			const text = rest.slice(1, end + 2);
+			return {
+				token: { type: "em", raw: rest.slice(0, end + 3), text, tokens: [] },
+				src: text,
+				closers: closers.nested(rest, end + 2),
+			};
+		}
+	}
+	const width = rest[1] === marker ? 2 : 1;
+	if (!canOpenDelimiter(rest, 0, width, marker, previous)) return undefined;
+	const end = closers.closeEmphasis(rest, marker, width);
+	if (end === -1) return undefined;
+	const raw = rest.slice(0, end + width);
+	const text = rest.slice(width, end);
+	return {
+		token: width === 2 ? { type: "strong", raw, text, tokens: [] } : { type: "em", raw, text, tokens: [] },
+		src: text,
+		closers: closers.nested(rest, end),
+	};
 }
 
 function trimBareUrl(candidate: string): string {
-	let out = candidate;
-	while (/[.,:;!?]$/.test(out)) out = out.slice(0, -1);
+	// A URL runs to the next space, so in text without spaces between words (Korean, Japanese, Chinese) an unbalanced
+	// ")" closing the parentheses around the URL is followed by the next word: the URL ends at that ")".
+	let depth = 0;
+	let end = candidate.length;
+	for (let i = 0; i < end; i++) {
+		const char = candidate[i]!;
+		if (char === "(") depth++;
+		else if (char === ")" && depth > 0) depth--;
+		else if (char === ")" && i + 1 < end && candidate.charCodeAt(i + 1) > 0x7f) end = i;
+	}
+	candidate = candidate.slice(0, end);
+	end = candidate.length;
+	while (end > 0 && ".,:;!?".includes(candidate[end - 1]!)) end--;
+	let out = candidate.slice(0, end);
 	let opens = 0;
 	let closes = 0;
 	for (const char of out) {
@@ -522,108 +607,104 @@ function trimBareUrl(candidate: string): string {
 	return out;
 }
 
-function inlineTokens(src: string, lexer: Lexer, output: Token[] = []): Token[] {
-	let rest = src;
+/** The lex of one inline source, carried across the nested sources lexed inside it. */
+interface InlineLex {
+	readonly src: string;
+	readonly lexer: Lexer;
+	readonly output: Token[];
+	readonly closers: InlineClosers;
+	readonly stops: TextStops;
+	readonly textRun: TextRun;
+	readonly context: TokenizerThis;
+	/** The part of `src` not lexed yet, always a suffix of it. */
+	rest: string;
+}
+
+// Each level of nested links or emphasis keeps only this loop's small frame on the stack while the level inside it
+// is lexed: the rules run in `lexToNested`, which returns each link, image or emphasis before its content is lexed.
+function inlineTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
+	const lex = openInlineSource(src, lexer, output);
+	for (let nested = lexToNested(lex); nested; nested = lexToNested(lex)) {
+		offered = { lexer, nested, outer: lex };
+		nested.token.tokens = lexer.inlineTokens(nested.src);
+		// An override that returned without lexing the text leaves its offer to no later lex of an equal string.
+		offered = undefined;
+		output.push(nested.token);
+	}
+	return output;
+}
+
+/** Lexes `lex.rest` up to the next link, image or emphasis, which it returns with `lex.rest` past it, or to its end. */
+function lexToNested(lex: InlineLex): NestedMatch | undefined {
+	const { src, lexer, output, closers, stops, textRun, context } = lex;
+	// The context is shared with the sources nested in this one, which move its end while they are lexed.
+	context.end = closers.end;
+	let rest = lex.rest;
+	// A token the lexer consumed ends the walk, so the backticks left where the next token starts are a string of their
+	// own even when the run they belong to began earlier: an extension, an override or an escape token may leave the
+	// scan inside a run, and a code span opens there. Only the text step's own advance leaves the scan inside a run
+	// without consuming a token, and no span opens at such a position.
+	let resumed = false;
+	/** Pushes `token` and moves past its raw, which is where the next token starts. */
+	const consumeToken = (token: Token): void => {
+		output.push(token);
+		rest = rest.slice(token.raw.length);
+		resumed = true;
+	};
 	while (rest !== "") {
+		const resumedHere = resumed;
+		resumed = false;
 		let custom: Tokens.Generic | undefined;
 		for (const extension of lexer.extensions.inline) {
-			custom = extension.tokenizer.call({ lexer }, rest, output);
+			custom = extension.tokenizer.call(context, rest, output);
 			if (custom?.raw) break;
 		}
 		if (custom?.raw) {
-			output.push(custom);
-			rest = rest.slice(custom.raw.length);
+			consumeToken(custom);
 			continue;
 		}
 
 		const escaped = /^\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/.exec(rest);
 		if (escaped) {
-			output.push({ type: "escape", raw: escaped[0], text: escaped[1]! });
-			rest = rest.slice(2);
+			consumeToken({ type: "escape", raw: escaped[0], text: escaped[1]! });
 			continue;
 		}
 		const br = lexer.options.breaks ? /^(?: {2,}|\\)?\n/.exec(rest) : /^(?: {2,}|\\)\n/.exec(rest);
 		if (br) {
-			output.push({ type: "br", raw: br[0] });
-			rest = rest.slice(br[0].length);
+			consumeToken({ type: "br", raw: br[0] });
 			continue;
 		}
 		if (rest[0] === "`") {
-			const opener = /^`+/.exec(rest)![0];
-			const end = findDelimiter(rest, opener, opener.length);
-			if (end !== -1) {
-				const raw = rest.slice(0, end + opener.length);
-				let text = rest.slice(opener.length, end).replace(/\n/g, " ");
-				if (/^ .* $/.test(text) && text.trim() !== "") text = text.slice(1, -1);
-				output.push({ type: "codespan", raw, text });
-				rest = rest.slice(raw.length);
-				continue;
-			}
-		}
-		const auto = /^<((?:https?:\/\/|ftp:\/\/)[^ >]+|[^ <>@]+@[^ <>@]+)>/i.exec(rest);
-		if (auto) {
-			const text = auto[1]!;
-			const href = text.includes("@") && !/^[a-z][a-z+.-]*:\/\//i.test(text) ? `mailto:${text}` : text;
-			output.push({ type: "link", raw: auto[0], text, href, tokens: [{ type: "text", raw: text, text }] });
-			rest = rest.slice(auto[0].length);
-			continue;
-		}
-		const html = inlineHtmlPrefix(rest);
-		if (html) {
-			output.push({ type: "html", raw: html, inLink: false, inRawBlock: false, block: false, text: html });
-			rest = rest.slice(html.length);
-			continue;
-		}
-		const link = matchLink(rest, lexer);
-		if (link) {
-			output.push(link);
-			rest = rest.slice(link.raw.length);
-			continue;
-		}
-
-		const marker = rest[0];
-		const previous = output.at(-1)?.raw.at(-1) ?? "\n";
-		if (
-			(marker === "*" || marker === "_") &&
-			rest.startsWith(marker.repeat(3)) &&
-			canOpenDelimiter(rest, 0, 3, marker, previous)
-		) {
-			const end = findDelimiter(rest, marker.repeat(3), 3);
-			if (end !== -1 && canCloseDelimiter(rest, end, marker)) {
-				const raw = rest.slice(0, end + 3);
-				const inner = rest.slice(3, end);
-				const text = `${marker.repeat(2)}${inner}${marker.repeat(2)}`;
-				output.push({ type: "em", raw, text, tokens: lexer.inlineTokens(text) });
-				rest = rest.slice(raw.length);
-				continue;
-			}
-		}
-		if (
-			(marker === "*" || marker === "_") &&
-			canOpenDelimiter(rest, 0, rest[1] === marker ? 2 : 1, marker, previous)
-		) {
-			const width = rest[1] === marker ? 2 : 1;
-			const delimiter = marker.repeat(width);
-			let end = findDelimiter(rest, delimiter, width);
-			let nested = 0;
-			while (end !== -1) {
-				if (!canCloseDelimiter(rest, end, marker) && canOpenDelimiter(rest, end, width, marker)) {
-					nested++;
-				} else if (canCloseDelimiter(rest, end, marker) && nested > 0) {
-					nested--;
-				} else if (canCloseDelimiter(rest, end, marker)) {
-					break;
-				}
-				end = findDelimiter(rest, delimiter, end + width);
-			}
+			const width = closers.codeOpenerWidth(rest, resumedHere);
+			const end = closers.closeCode(rest, width);
 			if (end !== -1) {
 				const raw = rest.slice(0, end + width);
-				const text = rest.slice(width, end);
-				const tokens = lexer.inlineTokens(text);
-				output.push(width === 2 ? { type: "strong", raw, text, tokens } : { type: "em", raw, text, tokens });
-				rest = rest.slice(raw.length);
+				let text = rest.slice(width, end).replace(/\n/g, " ");
+				if (/^ .* $/.test(text) && text.trim() !== "") text = text.slice(1, -1);
+				consumeToken({ type: "codespan", raw, text });
 				continue;
 			}
+		}
+		if (rest.startsWith("<")) {
+			const autolink = closers.autolinkLength(rest);
+			if (autolink !== -1) {
+				const raw = rest.slice(0, autolink);
+				const text = raw.slice(1, -1);
+				const href = text.includes("@") && !/^[a-z][a-z+.-]*:\/\//i.test(text) ? `mailto:${text}` : text;
+				consumeToken({ type: "link", raw, text, href, tokens: [{ type: "text", raw: text, text }] });
+				continue;
+			}
+			const html = closers.htmlLength(rest);
+			if (html !== -1) {
+				const raw = rest.slice(0, html);
+				consumeToken({ type: "html", raw, inLink: false, inRawBlock: false, block: false, text: raw });
+				continue;
+			}
+		}
+		const nested = matchLink(rest, lexer, closers) ?? matchEmphasis(rest, output, closers);
+		if (nested) {
+			lex.rest = rest.slice(nested.token.raw.length);
+			return nested;
 		}
 		if (rest.startsWith("~~")) {
 			let del: Tokens.Del | undefined | false;
@@ -631,19 +712,21 @@ function inlineTokens(src: string, lexer: Lexer, output: Token[] = []): Token[] 
 			if (override) del = override.call(lexer.tokenizer, rest, rest);
 			if (del === false || !override) del = lexer.tokenizer.del(rest);
 			if (del) {
-				output.push(del);
-				rest = rest.slice(del.raw.length);
+				consumeToken(del);
 				continue;
 			}
 		}
+		// `rest` is always a suffix of `src`, so its offset follows from the lengths.
+		const pos = src.length - rest.length;
 		let url: Tokens.Link | undefined | false;
 		const urlOverride = lexer.tokenizerOverrides.url;
 		if (urlOverride) url = urlOverride.call(lexer.tokenizer, rest);
 		if (!urlOverride || url === false) {
-			const match =
-				/^(?:(?:https?:\/\/|ftp:\/\/|www\.)[^\s<]+|[A-Za-z0-9._+-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)/i.exec(
-					rest,
-				);
+			const match = stops.bareUrlCanStart(pos)
+				? /^(?:(?:https?:\/\/|ftp:\/\/|www\.)[^\s<]+|[A-Za-z0-9._+-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)/i.exec(
+						rest,
+					)
+				: null;
 			if (match) {
 				const text = trimBareUrl(match[0]);
 				const href =
@@ -656,29 +739,16 @@ function inlineTokens(src: string, lexer: Lexer, output: Token[] = []): Token[] 
 			}
 		}
 		if (url) {
-			output.push(url);
-			rest = rest.slice(url.raw.length);
+			consumeToken(url);
 			continue;
 		}
 
-		let next = rest.length;
-		for (const char of ["\\", "`", "<", "[", "!", "*", "_", "~", "\n"]) {
-			const at = rest.indexOf(char, 1);
-			if (at !== -1 && at < next) next = at;
-		}
-		const urlAt = /(?:https?:\/\/|ftp:\/\/|www\.|[A-Za-z0-9._+-]+@)/i.exec(rest.slice(1));
-		if (urlAt && urlAt.index + 1 < next) next = urlAt.index + 1;
-		const hardBreak = /(?: {2,}|\\)\n/.exec(rest.slice(1));
-		if (hardBreak && hardBreak.index + 1 < next) next = hardBreak.index + 1;
-		for (const extension of lexer.extensions.inline) {
-			const at = extension.start?.call({ lexer }, rest);
-			if (typeof at === "number" && at > 0 && at < next) next = at;
-		}
-		if (next === 0) next = 1;
-		appendText(output, rest.slice(0, next));
+		const next = stops.textLength(rest);
+		textRun.append(output, pos, pos + next);
 		rest = rest.slice(next);
 	}
-	return output;
+	lex.rest = rest;
+	return undefined;
 }
 
 function splitTableRow(line: string): string[] {
@@ -699,7 +769,10 @@ function splitTableRow(line: string): string[] {
 }
 
 function isFence(line: string): RegExpExecArray | null {
-	return /^ {0,3}(`{3,}|~{3,})(.*?)(?:\n|$)$/.exec(line);
+	// Unicode line separators may occur in the info string.
+	const match = /^ {0,3}(`{3,}|~{3,})([^\n]*?)(?:\n|$)$/.exec(line);
+	// Backtick fences cannot contain backticks in their info string.
+	return match && match[1]!.startsWith("`") && match[2]!.includes("`") ? null : match;
 }
 function isHeading(line: string): boolean {
 	return /^ {0,3}#{1,6}(?:\s|$)/.test(line);
@@ -721,32 +794,96 @@ function isHtmlStart(line: string): boolean {
 		line,
 	);
 }
+function leadingSpacesUpTo4(line: string): number {
+	let n = 0;
+	while (n < 4 && line.charCodeAt(n) === 0x20) n++;
+	return n;
+}
+
+/** Equivalent to `/^\s*\n$/.test(line)` without regex overhead on non-blank lines. */
+function isBlankNewline(line: string): boolean {
+	const len = line.length;
+	if (len === 0 || line.charCodeAt(len - 1) !== 0x0a) return false;
+	if (len === 1) return true;
+	for (let i = 0; i < len - 1; i++) {
+		const c = line.charCodeAt(i);
+		if (c === 0x20 || c === 0x09) continue;
+		if (c >= 0x21 && c <= 0x7e) return false;
+		return /^\s*\n$/.test(line);
+	}
+	return true;
+}
+
+/** Equivalent to `line.trim() === ""` without allocating a trimmed string. */
+function isBlankLine(line: string): boolean {
+	for (let i = 0; i < line.length; i++) {
+		const c = line.charCodeAt(i);
+		if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) continue;
+		if (c >= 0x21 && c <= 0x7e) return false;
+		return line.trim() === "";
+	}
+	return true;
+}
+
+function isSetextUnderline(line: string): boolean {
+	const indent = leadingSpacesUpTo4(line);
+	if (indent >= 4) return false;
+	const ch = line.charCodeAt(indent);
+	return (ch === 0x3d || ch === 0x2d) && /^ {0,3}(?:=+|-+)[ \t]*(?:\n|$)$/.test(line);
+}
+
 function isBlockStart(lines: string[], index: number): boolean {
 	const line = lines[index] ?? "";
-	if (/^\n+$/.test(line)) return true;
-	if (
-		isFence(line) ||
-		isHeading(line) ||
-		isHr(line) ||
-		isList(line) ||
-		isBlockquote(line) ||
-		isDefinition(line) ||
-		isHtmlStart(line) ||
-		/^ {4}\S/.test(line)
-	)
-		return true;
-	if (index + 1 < lines.length && /^ {0,3}(?:=+|-+)[ \t]*(?:\n|$)$/.test(lines[index + 1]!)) return true;
-	if (
-		index + 1 < lines.length &&
-		line.includes("|") &&
-		splitTableRow(lines[index + 1]!).every(c => /^:?-{1,}:?$/.test(c))
-	)
-		return true;
+	if (line === "\n" || (line.charCodeAt(0) === 0x0a && /^\n+$/.test(line))) return true;
+	const indent = leadingSpacesUpTo4(line);
+	if (indent === 4) {
+		if (/^ {4}\S/.test(line)) return true;
+	} else {
+		const ch = line.charCodeAt(indent);
+		if (ch === 0x60 || ch === 0x7e) {
+			if (isFence(line)) return true;
+		} else if (ch === 0x23) {
+			if (isHeading(line)) return true;
+		} else if (ch === 0x3e) {
+			if (isBlockquote(line)) return true;
+		} else if (ch === 0x3c) {
+			if (isHtmlStart(line)) return true;
+		} else if (ch === 0x5b) {
+			if (isDefinition(line)) return true;
+		} else if (ch === 0x2a || ch === 0x2d) {
+			if (isHr(line) || isList(line)) return true;
+		} else if (ch === 0x5f) {
+			if (isHr(line)) return true;
+		} else if (ch === 0x2b || (ch >= 0x30 && ch <= 0x39)) {
+			if (isList(line)) return true;
+		}
+	}
+	if (index + 1 < lines.length) {
+		const next = lines[index + 1]!;
+		if (isSetextUnderline(next)) return true;
+		if (line.includes("|") && next.includes("-") && splitTableRow(next).every(c => /^:?-{1,}:?$/.test(c)))
+			return true;
+	}
 	return false;
 }
 
+// `[^\n]`, not `.`: `.` stops at U+2028 and U+2029, which end no Markdown line,
+// and the match then skips the text in front of them.
 function lineArray(src: string): string[] {
-	return src.match(/.*(?:\n|$)/g)?.filter((line, index, all) => line !== "" || index < all.length - 1) ?? [];
+	const len = src.length;
+	if (len === 0) return [];
+	const lines: string[] = [];
+	let start = 0;
+	while (start < len) {
+		const nl = src.indexOf("\n", start);
+		if (nl === -1) {
+			lines.push(src.slice(start));
+			break;
+		}
+		lines.push(src.slice(start, nl + 1));
+		start = nl + 1;
+	}
+	return lines;
 }
 function stripFinalNewline(value: string): string {
 	return value.endsWith("\n") ? value.slice(0, -1) : value;
@@ -754,13 +891,12 @@ function stripFinalNewline(value: string): string {
 
 function makeTable(lines: string[], index: number, lexer: Lexer): { token: Tokens.Table; count: number } | undefined {
 	if (index + 1 >= lines.length) return undefined;
-	const headerValues = splitTableRow(stripFinalNewline(lines[index]!));
-	const delimiterValues = splitTableRow(stripFinalNewline(lines[index + 1]!));
-	if (
-		!lines[index]!.includes("|") ||
-		headerValues.length !== delimiterValues.length ||
-		!delimiterValues.every(c => /^:?-{1,}:?$/.test(c))
-	)
+	const headerLine = lines[index]!;
+	const delimiterLine = lines[index + 1]!;
+	if (!headerLine.includes("|") || !delimiterLine.includes("-")) return undefined;
+	const headerValues = splitTableRow(stripFinalNewline(headerLine));
+	const delimiterValues = splitTableRow(stripFinalNewline(delimiterLine));
+	if (headerValues.length !== delimiterValues.length || !delimiterValues.every(c => /^:?-{1,}:?$/.test(c)))
 		return undefined;
 	const align = delimiterValues.map(cell =>
 		cell.startsWith(":") && cell.endsWith(":")
@@ -773,7 +909,7 @@ function makeTable(lines: string[], index: number, lexer: Lexer): { token: Token
 	);
 	let count = 2;
 	const body: string[][] = [];
-	while (index + count < lines.length && !/^\s*\n?$/.test(lines[index + count]!)) {
+	while (index + count < lines.length && !isBlankLine(lines[index + count]!)) {
 		const cells = splitTableRow(stripFinalNewline(lines[index + count]!));
 		if (cells.length === 1 && !lines[index + count]!.includes("|")) break;
 		while (cells.length < headerValues.length) cells.push("");
@@ -894,13 +1030,30 @@ function parseList(lines: string[], index: number, lexer: Lexer): { token: Token
 
 function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 	const lines = lineArray(src);
+	// `lines` tiles `src` exactly, so the unconsumed source at line `i` is
+	// `src.slice(lineStarts[i])`. Only block extensions and an lheading override
+	// read it; computing offsets once keeps the loop linear.
+	const blockExtensions = lexer.extensions.block;
+	const context: TokenizerThis = { lexer, source: src, end: src.length };
+	const lheadingOverride = lexer.tokenizerOverrides.lheading;
+	let lineStarts: number[] | undefined;
+	if (blockExtensions.length > 0 || lheadingOverride) {
+		lineStarts = [];
+		let offset = 0;
+		for (let index = 0; index < lines.length; index++) {
+			lineStarts.push(offset);
+			offset += lines[index]!.length;
+		}
+	}
 	let i = 0;
 	while (i < lines.length) {
-		const remaining = lines.slice(i).join("");
 		let custom: Tokens.Generic | undefined;
-		for (const extension of lexer.extensions.block) {
-			custom = extension.tokenizer.call({ lexer }, remaining, output);
-			if (custom?.raw) break;
+		if (blockExtensions.length > 0) {
+			const remaining = src.slice(lineStarts![i]);
+			for (const extension of blockExtensions) {
+				custom = extension.tokenizer.call(context, remaining, output);
+				if (custom?.raw) break;
+			}
 		}
 		if (custom?.raw) {
 			output.push(custom);
@@ -912,9 +1065,9 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 			continue;
 		}
 		const line = lines[i]!;
-		if (/^\s*\n$/.test(line)) {
+		if (isBlankNewline(line)) {
 			let raw = "";
-			while (i < lines.length && /^\s*\n$/.test(lines[i]!)) raw += lines[i++]!;
+			while (i < lines.length && isBlankNewline(lines[i]!)) raw += lines[i++]!;
 			if (output.length > 0) {
 				const previous = output.at(-1)!;
 				if (previous.raw.endsWith("\n")) previous.raw = previous.raw.slice(0, -1);
@@ -923,62 +1076,73 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 			if (raw.length > 1) output.push({ type: "space", raw });
 			continue;
 		}
-		const fence = isFence(line);
-		if (fence) {
-			const marker = fence[1]!;
-			let raw = line;
-			let text = "";
-			i++;
-			while (i < lines.length) {
-				const next = lines[i++]!;
-				if (new RegExp(`^ {0,3}${marker[0]}{${marker.length},}[ \\t]*(?:\\n|$)$`).test(next)) {
-					raw += next;
-					break;
-				}
-				raw += next;
-				text += next;
-			}
-			text = stripFinalNewline(text);
-			const rawToken = i < lines.length && /^\s*\n$/.test(lines[i]!) ? stripFinalNewline(raw) : raw;
-			output.push({ type: "code", raw: rawToken, lang: fence[2]!.trim(), text });
-			continue;
-		}
-		if (/^ {4}/.test(line)) {
+		const indent = leadingSpacesUpTo4(line);
+		if (indent === 4) {
 			let raw = "";
 			let text = "";
-			while (i < lines.length && /^ {4}/.test(lines[i]!)) {
+			while (i < lines.length && leadingSpacesUpTo4(lines[i]!) === 4) {
 				raw += lines[i]!;
 				text += lines[i]!.slice(4);
 				i++;
-				if (i < lines.length && /^\s*\n$/.test(lines[i]!) && i + 1 < lines.length && /^ {4}/.test(lines[i + 1]!)) {
+				if (
+					i < lines.length &&
+					isBlankNewline(lines[i]!) &&
+					i + 1 < lines.length &&
+					leadingSpacesUpTo4(lines[i + 1]!) === 4
+				) {
 					raw += lines[i]!;
 					text += lines[i]!;
 					i++;
 				}
 			}
-			if (i < lines.length && /^\s*\n$/.test(lines[i]!)) {
+			if (i < lines.length && isBlankNewline(lines[i]!)) {
 				raw = stripFinalNewline(raw);
 				text = stripFinalNewline(text);
 			}
 			output.push({ type: "code", raw, codeBlockStyle: "indented", text: text.replace(/\n+$/, "\n") });
 			continue;
 		}
-		const heading = /^ {0,3}(#{1,6})(?:[ \t]+|$)(.*?)(?:\n|$)$/.exec(line);
-		if (heading) {
-			const text = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
-			const raw = i + 1 < lines.length && /^\s*\n$/.test(lines[i + 1]!) ? stripFinalNewline(line) : line;
-			const tokens: Token[] = [];
-			lexer.inline(text, tokens);
-			output.push({ type: "heading", raw, depth: heading[1]!.length, text, tokens });
-			i++;
-			continue;
-		}
-		if (isHr(line)) {
-			output.push({ type: "hr", raw: line });
-			i++;
-			continue;
-		}
-		if (isBlockquote(line)) {
+		const ch = line.charCodeAt(indent);
+		if (ch === 0x60 || ch === 0x7e) {
+			const fence = isFence(line);
+			if (fence) {
+				const marker = fence[1]!;
+				let raw = line;
+				let text = "";
+				i++;
+				const closer = new RegExp(`^ {0,3}${marker[0]}{${marker.length},}[ \\t]*(?:\\n|$)$`);
+				while (i < lines.length) {
+					const next = lines[i++]!;
+					if (closer.test(next)) {
+						raw += next;
+						break;
+					}
+					raw += next;
+					text += next;
+				}
+				text = stripFinalNewline(text);
+				const rawToken = i < lines.length && isBlankNewline(lines[i]!) ? stripFinalNewline(raw) : raw;
+				output.push({ type: "code", raw: rawToken, lang: fence[2]!.trim(), text });
+				continue;
+			}
+		} else if (ch === 0x23) {
+			const heading = /^ {0,3}(#{1,6})(?:[ \t]+|$)(.*?)(?:\n|$)$/.exec(line);
+			if (heading) {
+				const text = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
+				const raw = i + 1 < lines.length && isBlankNewline(lines[i + 1]!) ? stripFinalNewline(line) : line;
+				const tokens: Token[] = [];
+				lexer.inline(text, tokens);
+				output.push({ type: "heading", raw, depth: heading[1]!.length, text, tokens });
+				i++;
+				continue;
+			}
+		} else if (ch === 0x2a || ch === 0x2d || ch === 0x5f) {
+			if (isHr(line)) {
+				output.push({ type: "hr", raw: line });
+				i++;
+				continue;
+			}
+		} else if (ch === 0x3e) {
 			let raw = "";
 			let text = "";
 			while (i < lines.length) {
@@ -989,7 +1153,7 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 					i++;
 					continue;
 				}
-				if (!/^\s*\n$/.test(next) && !isBlockStart(lines, i)) {
+				if (!isBlankNewline(next) && !isBlockStart(lines, i)) {
 					raw += next;
 					text += next;
 					i++;
@@ -1000,49 +1164,59 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 			text = stripFinalNewline(text);
 			output.push({ type: "blockquote", raw, tokens: lexer.blockTokens(text, []), text });
 			continue;
-		}
-		const list = parseList(lines, i, lexer);
-		if (list) {
-			output.push(list.token);
-			i += list.count;
-			continue;
-		}
-		if (isHtmlStart(line)) {
-			let raw = line;
-			const tag = /^ {0,3}<([A-Za-z][\w-]*)/.exec(line)?.[1]?.toLowerCase();
-			i++;
-			if (line.trimStart().startsWith("<!--")) {
-				while (!raw.includes("-->") && i < lines.length) raw += lines[i++]!;
-			} else if (tag && !new RegExp(`</${tag}>`, "i").test(raw)) {
-				while (i < lines.length) {
-					raw += lines[i++]!;
-					if (new RegExp(`</${tag}>`, "i").test(raw)) break;
+		} else if (ch === 0x3c) {
+			if (isHtmlStart(line)) {
+				let raw = line;
+				const tag = /^ {0,3}<([A-Za-z][\w-]*)/.exec(line)?.[1]?.toLowerCase();
+				i++;
+				if (line.trimStart().startsWith("<!--")) {
+					while (!raw.includes("-->") && i < lines.length) raw += lines[i++]!;
+				} else if (tag) {
+					// A closing tag never spans lines, so testing each appended line is
+					// equivalent to re-testing the accumulated block.
+					const closeTag = new RegExp(`</${tag}>`, "i");
+					if (!closeTag.test(raw)) {
+						while (i < lines.length) {
+							const next = lines[i++]!;
+							raw += next;
+							if (closeTag.test(next)) break;
+						}
+					}
 				}
+				const value = i < lines.length && isBlankNewline(lines[i]!) ? stripFinalNewline(raw) : raw;
+				output.push({
+					type: "html",
+					block: true,
+					raw: value,
+					pre: tag === "pre" || tag === "script" || tag === "style",
+					text: value,
+				});
+				continue;
 			}
-			const value = i < lines.length && /^\s*\n$/.test(lines[i]!) ? stripFinalNewline(raw) : raw;
-			output.push({
-				type: "html",
-				block: true,
-				raw: value,
-				pre: tag === "pre" || tag === "script" || tag === "style",
-				text: value,
-			});
-			continue;
+		} else if (ch === 0x5b) {
+			const def =
+				/^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?[ \t]*(?:\n|$)$/.exec(
+					line,
+				);
+			if (def) {
+				const tag = def[1]!.replace(/\s+/g, " ").toLowerCase();
+				const href = cleanUrl(def[2] ?? def[3] ?? "");
+				const title = def[4] ?? def[5] ?? def[6];
+				lexer.tokens.links[tag] = { href, title: title ?? null };
+				const token: Tokens.Def = { type: "def", tag, raw: line, href };
+				if (title !== undefined) token.title = title;
+				output.push(token);
+				i++;
+				continue;
+			}
 		}
-		const def =
-			/^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?[ \t]*(?:\n|$)$/.exec(
-				line,
-			);
-		if (def) {
-			const tag = def[1]!.replace(/\s+/g, " ").toLowerCase();
-			const href = cleanUrl(def[2] ?? def[3] ?? "");
-			const title = def[4] ?? def[5] ?? def[6];
-			lexer.tokens.links[tag] = { href, title: title ?? null };
-			const token: Tokens.Def = { type: "def", tag, raw: line, href };
-			if (title !== undefined) token.title = title;
-			output.push(token);
-			i++;
-			continue;
+		if (ch === 0x2a || ch === 0x2b || ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+			const list = parseList(lines, i, lexer);
+			if (list) {
+				output.push(list.token);
+				i += list.count;
+				continue;
+			}
 		}
 		const table = makeTable(lines, i, lexer);
 		if (table) {
@@ -1050,11 +1224,10 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 			i += table.count;
 			continue;
 		}
-		if (i + 1 < lines.length && /^ {0,3}(=+|-+)[ \t]*(?:\n|$)$/.test(lines[i + 1]!)) {
+		if (i + 1 < lines.length && isSetextUnderline(lines[i + 1]!)) {
 			let fallback: Tokens.Heading | undefined | false;
-			const override = lexer.tokenizerOverrides.lheading;
-			if (override) fallback = override.call(lexer.tokenizer, remaining);
-			if (!override || fallback === false) {
+			if (lheadingOverride) fallback = lheadingOverride.call(lexer.tokenizer, src.slice(lineStarts![i]));
+			if (!lheadingOverride || fallback === false) {
 				const raw = line + lines[i + 1]!;
 				const text = stripFinalNewline(line);
 				const tokens: Token[] = [];
@@ -1080,9 +1253,10 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 		let prevBlankish = false;
 		while (i < lines.length) {
 			const next = lines[i]!;
-			const indented = next.trim() !== "" && /^ {4}/.test(next);
+			const blank = isBlankLine(next);
+			const indented = !blank && leadingSpacesUpTo4(next) === 4;
 			if (indented ? prevBlankish : isBlockStart(lines, i)) break;
-			prevBlankish = next.trim() === "";
+			prevBlankish = blank;
 			raw += next;
 			i++;
 		}

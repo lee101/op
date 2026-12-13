@@ -1,11 +1,11 @@
-import { $env } from "@openpaths/utils";
+import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { getEnvApiKey } from "../stream";
+import { getEnvApiKey } from "../env-api-key";
 import type {
 	AssistantMessage,
 	Context,
 	Model,
-	RawSseEvent,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -13,6 +13,7 @@ import type {
 } from "../types";
 import { resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
@@ -23,6 +24,8 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { mapToOpenAIResponsesToolChoice } from "../utils/tool-choice";
+import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	applyOpenAIReasoningEffortFallback,
 	createOpenAIReasoningEffortFallbackKey,
@@ -34,12 +37,14 @@ import {
 	applyCommonResponsesSamplingParams,
 	applyResponsesReasoningParams,
 	buildResponsesInput,
-	createInitialResponsesAssistantMessage,
 	getOpenAIPromptCacheKey,
-	isOpenAIResponsesProgressEvent,
+	hasResponsesVideoItems,
 	parseAzureDeploymentNameMap,
 	processResponsesStream,
+	openAIRawSseObserver,
+	withStainlessTimeout,
 } from "./openai-shared";
+import { assertStreamSucceeded, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 export { parseAzureDeploymentNameMap } from "./openai-shared";
 
@@ -58,7 +63,7 @@ function resolveDeploymentName(model: Model<"azure-openai-responses">, options?:
 // Azure OpenAI Responses-specific options
 export interface AzureOpenAIResponsesOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	azureApiVersion?: string;
 	azureResourceName?: string;
 	azureBaseUrl?: string;
@@ -76,19 +81,12 @@ type AzureOpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
 	repetition_penalty?: number;
 };
 
-/**
- * Generate function for Azure OpenAI Responses API
- */
-export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"> = (
+/** Runs one Azure OpenAI Responses request and decodes its event stream. */
+const streamAzureOpenAIResponsesOnce = (
 	model: Model<"azure-openai-responses">,
 	context: Context,
 	options?: AzureOpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
-	if (options?.promptCache?.mode === "explicit" && resolveCacheRetention(options.cacheRetention) !== "none") {
-		throw new AIError.ConfigurationError(
-			`OpenAI explicit prompt caching is unsupported for ${model.provider}/${model.id}; Azure Responses does not emit explicit cache controls.`,
-		);
-	}
 	const stream = new AssistantMessageEventStream();
 
 	// Start async processing
@@ -97,7 +95,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 		let firstTokenTime: number | undefined;
 		const deploymentName = resolveDeploymentName(model, options);
 
-		const output: AssistantMessage = createInitialResponsesAssistantMessage(
+		const output: AssistantMessage = createInitialAssistantMessage(
 			"azure-openai-responses",
 			model.provider,
 			model.id,
@@ -109,32 +107,13 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 		);
 		const { requestAbortController, requestSignal } = abortTracker;
 		const onSseEvent = options?.onSseEvent;
-		const rawSseObserver = onSseEvent
-			? (event: RawSseEvent) => {
-					if (!event.event && event.data && event.data !== "[DONE]") {
-						try {
-							const parsed = JSON.parse(event.data);
-							const resolvedEvent =
-								typeof parsed.type === "string"
-									? parsed.type
-									: typeof parsed.object === "string"
-										? parsed.object
-										: null;
-							if (resolvedEvent) {
-								event.event = resolvedEvent;
-								event.raw = [`event: ${resolvedEvent}`, ...event.raw];
-							}
-						} catch {}
-					}
-					onSseEvent(event, model);
-				}
-			: undefined;
+		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
 
 		try {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
-			let params = buildParams(requestModel, context, options, deploymentName);
+			let params = buildAzureResponsesParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
@@ -168,16 +147,14 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 					);
 				}
 				try {
-					const headersWithTimeout = { ...headers };
-					if (requestTimeoutMs !== undefined) {
-						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
-					}
+					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const handle = await postOpenAIStream<ResponseStreamEvent>({
 						url,
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
 						fetch: options?.fetch,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the first-event watchdog aborts `requestSignal`, so retries
 						// cannot extend the caller's deadline.
@@ -238,31 +215,34 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 				);
 			}
 
-			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-					provider: model.provider,
-					kind: "output",
-				});
-			}
+			assertStreamSucceeded(output, model.provider, "output");
 
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			const result = await AIError.finalize(error, { api: model.api, abortTracker, rawRequestDump });
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 
 	return stream;
+};
+
+/**
+ * Retries transient Azure stream failures only before assistant output commits
+ * the attempt. The unsupported explicit prompt-cache config is rejected
+ * synchronously here — callers of the direct entrypoint get the immediate
+ * `ConfigurationError` rather than a stream whose `.result()` rejects later.
+ */
+export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"> = (model, context, options) => {
+	if (options?.promptCache?.mode === "explicit" && resolveCacheRetention(options.cacheRetention) !== "none") {
+		throw new AIError.ConfigurationError(
+			`OpenAI explicit prompt caching is unsupported for ${model.provider}/${model.id}; Azure Responses does not emit explicit cache controls.`,
+		);
+	}
+	return withReplaySafeStreamRetry(model, context, options, streamAzureOpenAIResponsesOnce, {
+		retryProviderErrors: true,
+		maxProviderErrorRetries: 1,
+	});
 };
 
 function resolveAzureConfig(
@@ -338,7 +318,7 @@ function buildAzureResponsesRequest(
 		apiKey = envKey;
 	}
 
-	const headers: Record<string, string> = { "api-key": apiKey, ...(model.headers ?? {}) };
+	const headers: Record<string, string> = { "api-key": apiKey, ...model.headers };
 	if (options?.headers) {
 		Object.assign(headers, options.headers);
 	}
@@ -352,7 +332,8 @@ function buildAzureResponsesRequest(
 	};
 }
 
-function buildParams(
+/** Build a normal Azure Responses turn body; remote compaction reuses it to share the turn's cached prefix. */
+export function buildAzureResponsesParams(
 	model: Model<"azure-openai-responses">,
 	context: Context,
 	options: AzureOpenAIResponsesOptions | undefined,
@@ -369,6 +350,7 @@ function buildParams(
 		includeThinkingSignatures: true,
 		developerStringContent: true,
 		preserveAssistantMessageIds: true,
+		repairOrphanOutputs: true,
 	});
 
 	const params: AzureOpenAIResponsesSamplingParams = {
@@ -385,8 +367,17 @@ function buildParams(
 	if (options?.include?.length) params.include = Array.from(new Set(options.include));
 
 	if (context.tools) {
+		const includeVideoRead = model.compat.supportsVideoRead === true && hasResponsesVideoItems(messages);
+		let emittedVideoRead = false;
 		const serializedTools: NonNullable<AzureOpenAIResponsesSamplingParams["tools"]> = [];
 		for (const tool of context.tools) {
+			if (tool.native?.type === "video_read") {
+				if (includeVideoRead && !emittedVideoRead) {
+					emittedVideoRead = true;
+					serializedTools.push({ type: "video_read", execution: tool.native.execution });
+				}
+				continue;
+			}
 			if (tool.native?.type === "computer") {
 				if (model.supportsComputerUse === true) {
 					serializedTools.push({ type: "computer" });

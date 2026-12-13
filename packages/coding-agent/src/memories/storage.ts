@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -37,21 +38,34 @@ const GLOBAL_KIND = "memory_consolidate_global";
 const DEFAULT_RETRY_REMAINING = 3;
 
 /**
+ * Case-fold a project cwd into a stable memory scope key on case-insensitive
+ * filesystems.
+ *
+ * Windows reports the same directory with drifting casing across launches
+ * (`C:\Users\me\Documents\proj` vs `...\documents\proj`). The on-disk memory
+ * root (`getMemoryRoot`) collapses both into one directory because NTFS is
+ * case-insensitive, but the scope keys derived from cwd — `global:${cwd}` job
+ * keys, `threads.cwd`, and the `t.cwd = ?` output filter — compare with
+ * SQLite's default BINARY collation. Without folding, one project's memories
+ * split across two scopes that share a single directory: Phase 2 for one casing
+ * sees zero outputs, wipes the shared `MEMORY.md`/`memory_summary.md`/`skills/`,
+ * and advances its watermark, permanently stranding the other casing's outputs
+ * (#12596). Fold to lower case on win32 so one physical directory maps to one
+ * scope key, matching the filesystem's own case-insensitivity.
+ */
+export function normalizeScopeCwd(cwd: string, platform: NodeJS.Platform = process.platform): string {
+	return platform === "win32" ? cwd.toLowerCase() : cwd;
+}
+
+/**
  * Per-project job key so Phase 2 consolidation is isolated to a single cwd.
  * Previously a single "global" key caused cross-project memory contamination.
  */
 function globalJobKey(cwd: string): string {
-	return `global:${cwd}`;
+	return `global:${normalizeScopeCwd(cwd)}`;
 }
 
-export function openMemoryDb(dbPath: string): Database {
-	const db = new Database(dbPath);
-	// Install the busy handler BEFORE any lock-taking statement. See #2421.
-	db.exec("PRAGMA busy_timeout = 5000");
-	db.exec(`
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-
+const MEMORY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS threads (
 	id TEXT PRIMARY KEY,
 	updated_at INTEGER NOT NULL,
@@ -85,7 +99,19 @@ CREATE TABLE IF NOT EXISTS jobs (
 	last_success_watermark INTEGER,
 	PRIMARY KEY (kind, job_key)
 );
-`);
+`;
+
+export function openMemoryDb(dbPath: string): Database {
+	const db = new Database(dbPath);
+	try {
+		// Install the busy handler BEFORE any lock-taking statement. See #2421.
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		initializeSqliteSchema(db, () => db.exec(MEMORY_SCHEMA));
+	} catch (error) {
+		db.close();
+		throw error;
+	}
 	return db;
 }
 
@@ -93,12 +119,27 @@ export function closeMemoryDb(db: Database): void {
 	db.close();
 }
 
-export function clearMemoryData(db: Database): void {
-	db.exec(`
-DELETE FROM stage1_outputs;
-DELETE FROM threads;
-DELETE FROM jobs WHERE kind IN ('memory_stage1', 'memory_consolidate_global');
-`);
+/**
+ * Clear the persisted memory state of a single project.
+ *
+ * The agent database is shared by every project that uses the same agent
+ * directory, so the deletes are scoped to `cwd`: other projects keep their
+ * thread rows, stage 1 outputs and jobs. `threads.cwd` holds the normalized
+ * project scope, stage 1 outputs and stage 1 jobs are keyed by thread id, and
+ * the consolidation job is keyed by `global:<cwd>`.
+ */
+export function clearMemoryData(db: Database, cwd: string): void {
+	const scope = normalizeScopeCwd(cwd);
+	const clear = db.transaction(() => {
+		db.prepare("DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)").run(scope);
+		db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key IN (SELECT id FROM threads WHERE cwd = ?)").run(
+			STAGE1_KIND,
+			scope,
+		);
+		db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key = ?").run(GLOBAL_KIND, globalJobKey(cwd));
+		db.prepare("DELETE FROM threads WHERE cwd = ?").run(scope);
+	});
+	clear();
 }
 
 export function upsertThreads(db: Database, threads: MemoryThread[]): void {
@@ -114,7 +155,7 @@ ON CONFLICT(id) DO UPDATE SET
 `);
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, row.cwd, row.sourceKind);
+			stmt.run(row.id, row.updatedAt, row.rolloutPath, normalizeScopeCwd(row.cwd), row.sourceKind);
 		}
 	});
 	tx(threads);
@@ -296,6 +337,25 @@ WHERE kind = ? AND job_key = ?
 	);
 }
 
+/**
+ * Marks a running stage-1 job done (success watermark advanced) when `ownershipToken` still owns it.
+ * Returns false, writing nothing, once another worker has taken the lease.
+ */
+function completeOwnedStage1Job(db: Database, threadId: string, ownershipToken: string, nowSec: number): boolean {
+	const matched = db
+		.prepare("SELECT 1 AS ok FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?")
+		.get(STAGE1_KIND, threadId, ownershipToken) as { ok?: number } | undefined;
+	if (!matched?.ok) return false;
+
+	db.prepare(`
+UPDATE jobs
+SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL,
+	last_error = NULL, last_success_watermark = input_watermark
+WHERE kind = ? AND job_key = ? AND ownership_token = ?
+`).run(nowSec, STAGE1_KIND, threadId, ownershipToken);
+	return true;
+}
+
 export function markStage1SucceededWithOutput(
 	db: Database,
 	params: {
@@ -311,19 +371,7 @@ export function markStage1SucceededWithOutput(
 ): boolean {
 	const { threadId, ownershipToken, sourceUpdatedAt, rawMemory, rolloutSummary, rolloutSlug, nowSec, cwd } = params;
 	const tx = db.transaction(() => {
-		const matched = db
-			.prepare(
-				"SELECT 1 AS ok FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?",
-			)
-			.get(STAGE1_KIND, threadId, ownershipToken) as { ok?: number } | undefined;
-		if (!matched?.ok) return false;
-
-		db.prepare(`
-UPDATE jobs
-SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL,
-	last_error = NULL, last_success_watermark = input_watermark
-WHERE kind = ? AND job_key = ? AND ownership_token = ?
-`).run(nowSec, STAGE1_KIND, threadId, ownershipToken);
+		if (!completeOwnedStage1Job(db, threadId, ownershipToken, nowSec)) return false;
 
 		db.prepare(`
 INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at)
@@ -349,19 +397,7 @@ export function markStage1SucceededNoOutput(
 ): boolean {
 	const { threadId, ownershipToken, sourceUpdatedAt, nowSec, cwd } = params;
 	const tx = db.transaction(() => {
-		const matched = db
-			.prepare(
-				"SELECT 1 AS ok FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?",
-			)
-			.get(STAGE1_KIND, threadId, ownershipToken) as { ok?: number } | undefined;
-		if (!matched?.ok) return false;
-
-		db.prepare(`
-UPDATE jobs
-SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL,
-	last_error = NULL, last_success_watermark = input_watermark
-WHERE kind = ? AND job_key = ? AND ownership_token = ?
-`).run(nowSec, STAGE1_KIND, threadId, ownershipToken);
+		if (!completeOwnedStage1Job(db, threadId, ownershipToken, nowSec)) return false;
 
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id = ?").run(threadId);
 		enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
@@ -387,6 +423,24 @@ WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?
 	return Number(result.changes ?? 0) > 0;
 }
 
+interface GlobalJobState {
+	status: string;
+	lease_until: number | null;
+	input_watermark: number | null;
+	last_success_watermark: number | null;
+	retry_at: number | null;
+	retry_remaining: number;
+}
+
+/** The lease, watermark and retry columns of the global phase-2 job row, read to explain a failed claim. */
+function readGlobalJobState(db: Database, jobKey: string): GlobalJobState | undefined {
+	return db
+		.prepare(
+			"SELECT status, lease_until, input_watermark, last_success_watermark, retry_at, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
+		)
+		.get(GLOBAL_KIND, jobKey) as GlobalJobState | undefined;
+}
+
 export function tryClaimGlobalPhase2Job(
 	db: Database,
 	params: { workerId: string; leaseSeconds: number; nowSec: number; cwd: string },
@@ -394,20 +448,7 @@ export function tryClaimGlobalPhase2Job(
 	const { workerId, leaseSeconds, nowSec, cwd } = params;
 	const jobKey = globalJobKey(cwd);
 	ensureGlobalJob(db, cwd);
-	const pre = db
-		.prepare(
-			"SELECT status, lease_until, input_watermark, last_success_watermark, retry_at, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
-		)
-		.get(GLOBAL_KIND, jobKey) as
-		| {
-				status: string;
-				lease_until: number | null;
-				input_watermark: number | null;
-				last_success_watermark: number | null;
-				retry_at: number | null;
-				retry_remaining: number;
-		  }
-		| undefined;
+	const pre = readGlobalJobState(db, jobKey);
 	if (!pre) return { kind: "skipped_not_dirty" };
 	const ownershipToken = crypto.randomUUID();
 	const claimed = db
@@ -450,20 +491,7 @@ WHERE kind = ? AND job_key = ?
 		return { kind: "skipped_not_dirty" };
 	}
 
-	const post = db
-		.prepare(
-			"SELECT status, lease_until, input_watermark, last_success_watermark, retry_at, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
-		)
-		.get(GLOBAL_KIND, jobKey) as
-		| {
-				status: string;
-				lease_until: number | null;
-				input_watermark: number | null;
-				last_success_watermark: number | null;
-				retry_at: number | null;
-				retry_remaining: number;
-		  }
-		| undefined;
+	const post = readGlobalJobState(db, jobKey);
 	if (!post) return { kind: "skipped_not_dirty" };
 	if (post.status === "running" && post.lease_until !== null && post.lease_until > nowSec) {
 		return { kind: "skipped_running" };
@@ -501,7 +529,7 @@ WHERE (TRIM(COALESCE(o.raw_memory, '')) != '' OR TRIM(COALESCE(o.rollout_summary
 ORDER BY o.source_updated_at DESC
 LIMIT ?
 `)
-		.all(cwd, limit) as Array<{
+		.all(normalizeScopeCwd(cwd), limit) as Array<{
 		thread_id: string;
 		source_updated_at: number;
 		raw_memory: string;

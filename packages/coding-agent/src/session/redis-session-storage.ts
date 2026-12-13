@@ -1,9 +1,10 @@
-import { logger, toError } from "@openpaths/utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
+import { SessionWriteConflictError } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
 /**
@@ -31,9 +32,10 @@ export interface RedisSessionStorageOptions {
 	/** A connected `bun:redis` RedisClient (or any compatible adapter). */
 	client: RedisSessionStorageClient;
 	/**
-	 * Key prefix applied to every Redis key this storage owns. Default `op:sessions:`.
+	 * Key prefix applied to every Redis key this storage owns. Default `omp:sessions:`.
 	 * Trailing colon is preserved verbatim — set to a project-scoped prefix to share
-	 * one Redis instance between multiple agents.
+	 * one Redis instance between multiple agents. Redis glob characters in the prefix
+	 * (`*`, `?`, `[`, `]`, `\`) are literal, so `project[qa]:` owns only `project[qa]:` keys.
 	 */
 	prefix?: string;
 	/**
@@ -43,10 +45,20 @@ export interface RedisSessionStorageOptions {
 	scanCount?: number;
 }
 
-const DEFAULT_PREFIX = "op:sessions:";
+const DEFAULT_PREFIX = "omp:sessions:";
 const DEFAULT_SCAN_COUNT = 500;
 
-const WRITE_FULL_SCRIPT = `-- OP_WRITE_FULL
+const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
+local expected = ARGV[6]
+if expected ~= "" then
+	local actual = -1
+	if redis.call("EXISTS", KEYS[1]) == 1 then
+		actual = redis.call("STRLEN", KEYS[1])
+	end
+	if actual ~= tonumber(expected) then
+		return {0, actual}
+	end
+end
 redis.call("SET", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 if ARGV[4] == "1" then
@@ -54,17 +66,22 @@ if ARGV[4] == "1" then
 else
 	redis.call("HDEL", KEYS[3], ARGV[2])
 end
-return 1`;
+return {1, string.len(ARGV[1])}`;
 
-const APPEND_SCRIPT = `-- OP_APPEND
+const APPEND_SCRIPT = `-- OMP_APPEND
 local size = redis.call("APPEND", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 return size`;
 
-const UPDATE_TITLE_SCRIPT = `-- OP_UPDATE_TITLE
+const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
+
+/** Escape Redis glob syntax so a SCAN pattern matches `text` literally. */
+function literalGlob(text: string): string {
+	return text.replace(/[\\*?[\]]/g, "\\$&");
+}
 
 function encodeTitleMeta(title: SessionTitleUpdate): string {
 	return JSON.stringify(title);
@@ -126,6 +143,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
+		const pattern = `${literalGlob(filePrefix)}*`;
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
@@ -133,13 +151,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		const seen = new Set<string>();
 		let cursor = "0";
 		do {
-			const [next, batch] = await this.#client.scan(
-				cursor,
-				"MATCH",
-				`${filePrefix}*`,
-				"COUNT",
-				String(this.#scanCount),
-			);
+			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
 			cursor = next;
 			for (const key of batch) seen.add(key);
 		} while (cursor !== "0");
@@ -175,8 +187,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		return Promise.all([head, tail]);
 	}
 
-	async writeFull(path: string, content: string, mtimeMs: number, title?: SessionTitleUpdate): Promise<void> {
-		await this.#client.send("EVAL", [
+	async writeFull(
+		path: string,
+		content: string,
+		mtimeMs: number,
+		title?: SessionTitleUpdate,
+		expectedSize?: number | null,
+	): Promise<void> {
+		const result = await this.#client.send("EVAL", [
 			WRITE_FULL_SCRIPT,
 			"3",
 			this.#fileKey(path),
@@ -187,7 +205,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			String(mtimeMs),
 			title ? "1" : "0",
 			title ? encodeTitleMeta(title) : "",
+			expectedSize === undefined ? "" : String(expectedSize ?? -1),
 		]);
+		if (expectedSize === undefined) return;
+		const written = Array.isArray(result) && Number(result[0]) === 1;
+		if (written) return;
+		const encodedActual = Array.isArray(result) ? Number(result[1]) : Number.NaN;
+		const actualSize = encodedActual === -1 ? null : Number.isFinite(encodedActual) ? encodedActual : null;
+		throw new SessionWriteConflictError(path, expectedSize, actualSize);
 	}
 
 	async append(path: string, line: string, mtimeMs: number): Promise<void> {

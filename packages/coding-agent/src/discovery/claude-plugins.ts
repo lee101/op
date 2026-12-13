@@ -1,27 +1,32 @@
 /**
  * Claude Code Marketplace Plugin Provider
  *
- * Loads configuration from ~/.claude/plugins/cache/ based on installed_plugins.json registry.
- * Priority: 70 (below claude.ts at 80, so user overrides in .claude/ take precedence)
+ * Loads Claude Code-format plugins (`.claude-plugin/` layout) installed through OMP's
+ * marketplace registries (`~/.omp/plugins/installed_plugins.json`, the project registry)
+ * or passed via `--plugin-dir`.
+ * Priority: 70 (below claude.ts at 80, so project overrides in .claude/ take precedence)
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@openpaths/utils";
+import { isRecord, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
+import { type Rule, ruleCapability } from "../capability/rule";
 import { type Skill, skillCapability } from "../capability/skill";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import { type CustomTool, toolCapability } from "../capability/tool";
 import type { LoadContext, LoadResult } from "../capability/types";
 import { legacyProviderAllowed } from "./agent-plugin-format";
 import {
+	discoverRuleFromMarkdown,
 	type ClaudePluginRoot,
 	createSourceMeta,
 	expandEnvVarsDeep,
 	listClaudePluginRoots,
 	loadFilesFromDir,
+	mergeLoadResults,
 	scanSkillsFromDir,
 } from "./helpers";
 
@@ -29,7 +34,7 @@ import { resolvePluginStdioPaths, substitutePluginRoot } from "./substitute-plug
 
 const PROVIDER_ID = "claude-plugins";
 const DISPLAY_NAME = "Claude Code Marketplace";
-const PRIORITY = 70; // Below claude.ts (80) so user .claude/ overrides win
+const PRIORITY = 70; // Below claude.ts (80) so project .claude/ overrides win
 
 /**
  * Plugin roots this legacy provider may process for a given surface. Roots
@@ -46,6 +51,15 @@ async function allowedRoots(
 	return { roots: roots.filter((_, i) => flags[i]), warnings };
 }
 
+/** Run `load` on every plugin root allowed for non-skill/MCP components; results merge in root order after the root-listing warnings. */
+async function loadPerRoot<T>(
+	ctx: LoadContext,
+	load: (root: ClaudePluginRoot) => Promise<LoadResult<T>>,
+): Promise<LoadResult<T>> {
+	const { roots, warnings } = await allowedRoots(ctx, "other");
+	return mergeLoadResults([{ items: [], warnings }, ...(await Promise.all(roots.map(root => load(root))))]);
+}
+
 interface ClaudePluginManifest {
 	skills?: string | string[];
 	"slash-commands"?: string | string[];
@@ -54,7 +68,16 @@ interface ClaudePluginManifest {
 
 interface ResolvedPluginDir {
 	dirs: string[];
+	/** A manifest named a path, even if it resolved to the conventional directory or was rejected. */
+	declared: boolean;
 	warnings: string[];
+}
+
+interface ResolvePluginDirOptions {
+	manifestKeys: ReadonlyArray<keyof ClaudePluginManifest>;
+	fallback: string;
+	includeFallback: boolean;
+	marketplaceRootManifest?: ClaudePluginManifest | null;
 }
 
 interface ResolvedMCPConfig {
@@ -85,107 +108,102 @@ async function readPluginManifest(root: ClaudePluginRoot): Promise<ClaudePluginM
 	}
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
+/** Env maps must hold only string values; anything else is malformed. */
+function isStringRecord(value: unknown): value is Record<string, string> {
+	return isRecord(value) && Object.values(value).every(v => typeof v === "string");
 }
 
-async function skillsManifestReplacesFallback(root: ClaudePluginRoot): Promise<boolean> {
-	const raw = await readFile(path.join(root.path, "marketplace.json"));
-	if (raw === null) return false;
+async function readMarketplaceRootManifest(root: ClaudePluginRoot): Promise<ClaudePluginManifest | null> {
+	const catalogs = await Promise.all(
+		[
+			path.join(root.path, "marketplace.json"),
+			path.join(root.path, ".omp-plugin", "marketplace.json"),
+			path.join(root.path, ".claude-plugin", "marketplace.json"),
+		].map(catalogPath => readFile(catalogPath)),
+	);
 
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed)) return false;
-		const plugins = parsed.plugins;
-		return (
-			Array.isArray(plugins) &&
-			plugins.some(entry => isRecord(entry) && entry.name === root.plugin && entry.source === "./")
-		);
-	} catch {
-		return false;
+	for (const raw of catalogs) {
+		if (raw === null) continue;
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (!isRecord(parsed) || !Array.isArray(parsed.plugins)) continue;
+			const entry = parsed.plugins.find(
+				candidate => isRecord(candidate) && candidate.name === root.plugin && candidate.source === "./",
+			);
+			if (!isRecord(entry)) continue;
+
+			if (typeof entry.skills === "string") return { skills: entry.skills };
+			if (Array.isArray(entry.skills)) {
+				return { skills: entry.skills.filter((value): value is string => typeof value === "string") };
+			}
+			return {};
+		} catch {
+			continue;
+		}
 	}
-}
-
-function isWithinPluginRoot(rootPath: string, targetPath: string): boolean {
-	const relative = path.relative(rootPath, targetPath);
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+	return null;
 }
 
 /**
- * Resolve a manifest-declared directory field to absolute paths within the
- * plugin root.
+ * Resolve manifest-declared component paths within a plugin root.
  *
  * Manifest path fields may be `string` or `string[]`
- * (https://code.claude.com/docs/en/plugins-reference#path-behavior-rules);
- * both shapes are normalized here. The first `manifestKeys` entry that
- * supplies at least one non-empty path wins (later keys are ignored — used for
- * the `commands` > `slash-commands` legacy fallback).
+ * (https://code.claude.com/docs/en/plugins-reference#path-behavior-rules).
+ * The first populated key wins within each manifest, preserving the
+ * `commands` > `slash-commands` legacy fallback.
  *
- * `fallback` is the default subdirectory (e.g. `skills/`, `commands/`) and
- * `includeFallback` controls the Claude-documented merge semantic per field:
- *
- * - `skills` **adds to** the default: `fallback` is always scanned, and any
- *   manifest entries load alongside it. Callers pass `includeFallback: true`.
- * - `commands` / `slash-commands` **replace** the default: an explicit
- *   manifest key means the default `commands/` directory is not scanned.
- *   Callers pass `includeFallback: false` (the manifest itself may still
- *   list `./commands` explicitly to keep it).
- *
- * When no matching key is set, the fallback is used regardless. Entries that
- * resolve outside the plugin root are dropped with a warning so misconfigured
- * manifests remain observable and cannot escape via traversal.
+ * Skills normally add to the default `skills/` directory. For a marketplace
+ * entry whose source is the marketplace root, its listed skill paths and any
+ * plugin-manifest paths are the complete selection, so the shared root
+ * `skills/` directory is not scanned. If neither manifest declares a matching
+ * path, the conventional fallback is still used.
  */
-async function resolvePluginDir(
-	root: ClaudePluginRoot,
-	manifestKeys: ReadonlyArray<keyof ClaudePluginManifest>,
-	fallback: string,
-	includeFallback: boolean,
-): Promise<ResolvedPluginDir> {
-	const manifest = await readPluginManifest(root);
-	const fallbackDir = path.join(root.path, fallback);
+async function resolvePluginDir(root: ClaudePluginRoot, options: ResolvePluginDirOptions): Promise<ResolvedPluginDir> {
+	const pluginManifest = await readPluginManifest(root);
+	const manifests = options.marketplaceRootManifest
+		? [pluginManifest, options.marketplaceRootManifest]
+		: [pluginManifest];
+	const fallbackDir = path.join(root.path, options.fallback);
+	const configured: Array<{ entryPath: string; key: keyof ClaudePluginManifest }> = [];
 
-	let configured: string[] | undefined;
-	let matchedKey: keyof ClaudePluginManifest | undefined;
-	for (const key of manifestKeys) {
-		const val = manifest?.[key];
-		const candidates: string[] = [];
-		if (typeof val === "string") {
-			const trimmed = val.trim();
-			if (trimmed) candidates.push(trimmed);
-		} else if (Array.isArray(val)) {
-			for (const entry of val) {
-				if (typeof entry !== "string") continue;
-				const trimmed = entry.trim();
+	for (const manifest of manifests) {
+		if (manifest === null) continue;
+		for (const key of options.manifestKeys) {
+			const val = manifest[key];
+			const candidates: string[] = [];
+			if (typeof val === "string") {
+				const trimmed = val.trim();
 				if (trimmed) candidates.push(trimmed);
+			} else if (Array.isArray(val)) {
+				for (const entry of val) {
+					if (typeof entry !== "string") continue;
+					const trimmed = entry.trim();
+					if (trimmed) candidates.push(trimmed);
+				}
+			}
+			if (candidates.length > 0) {
+				configured.push(...candidates.map(entryPath => ({ entryPath, key })));
+				break;
 			}
 		}
-		if (candidates.length > 0) {
-			configured = candidates;
-			matchedKey = key;
-			break;
-		}
 	}
 
-	if (configured === undefined) {
-		return { dirs: [fallbackDir], warnings: [] };
+	if (configured.length === 0) {
+		return { dirs: [fallbackDir], declared: false, warnings: [] };
 	}
 
-	// Dedup preserves order: default entry (when included) first, then declared
-	// entries in manifest order. Deduping the paths themselves means a plugin
-	// author can still list `./commands` explicitly when they want the default
-	// alongside extras without producing double-loads.
 	const seen = new Set<string>();
 	const dirs: string[] = [];
 	const warnings: string[] = [];
-	if (includeFallback) {
+	if (options.includeFallback && !options.marketplaceRootManifest) {
 		seen.add(fallbackDir);
 		dirs.push(fallbackDir);
 	}
-	for (const entry of configured) {
-		const resolved = path.resolve(root.path, entry);
-		if (!isWithinPluginRoot(root.path, resolved)) {
+	for (const { entryPath, key } of configured) {
+		const resolved = path.resolve(root.path, entryPath);
+		if (!pathIsWithinLexical(root.path, resolved)) {
 			warnings.push(
-				`[claude-plugins] Ignoring ${String(matchedKey)} path outside plugin root for ${root.id}: ${entry}`,
+				`[claude-plugins] Ignoring ${String(key)} path outside plugin root for ${root.id}: ${entryPath}`,
 			);
 			continue;
 		}
@@ -194,12 +212,34 @@ async function resolvePluginDir(
 		dirs.push(resolved);
 	}
 
-	return { dirs, warnings };
+	return { dirs, declared: true, warnings };
 }
 
 // =============================================================================
 // Skills
 // =============================================================================
+
+async function pathExists(p: string): Promise<boolean> {
+	try {
+		await fs.stat(p);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function withPluginRoot(result: LoadResult<Skill>, pluginRoot: string): LoadResult<Skill> {
+	return {
+		items: result.items.map(item => ({
+			...item,
+			content: substitutePluginRoot(item.content, pluginRoot),
+			// Forward the install path so read-time body rendering
+			// (`skill://` reads, `/skill:` expansion) can substitute too.
+			_source: { ...item._source, pluginRoot },
+		})),
+		warnings: result.warnings,
+	};
+}
 
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	const items: Skill[] = [];
@@ -208,13 +248,37 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	warnings.push(...rootWarnings);
 	const results = await Promise.all(
 		roots.map(async root => {
-			const includeFallback = !(await skillsManifestReplacesFallback(root));
-			const { dirs: skillsDirs, warnings: resolveWarnings } = await resolvePluginDir(
-				root,
-				["skills"],
-				"skills",
-				includeFallback,
-			);
+			const marketplaceRootManifest = await readMarketplaceRootManifest(root);
+			const {
+				dirs: skillsDirs,
+				declared,
+				warnings: resolveWarnings,
+			} = await resolvePluginDir(root, {
+				manifestKeys: ["skills"],
+				fallback: "skills",
+				includeFallback: true,
+				marketplaceRootManifest,
+			});
+			// Claude Code >= 2.1.142 parity: a plugin with no `skills` manifest
+			// path and no `skills/` directory whose root holds a `SKILL.md` is
+			// itself a single skill.
+			const defaultSkillsDir = path.join(root.path, "skills");
+			const rootSkillPath = path.join(root.path, "SKILL.md");
+			if (!declared && !(await pathExists(defaultSkillsDir)) && (await pathExists(rootSkillPath))) {
+				const rootResult = await scanSkillsFromDir(ctx, {
+					dir: root.path,
+					providerId: PROVIDER_ID,
+					level: root.scope,
+					includeSelf: true,
+					origin: root.origin,
+					pluginName: root.plugin,
+				});
+				rootResult.items = rootResult.items.filter(item => item.path === rootSkillPath);
+				return {
+					scanResults: [withPluginRoot(rootResult, root.path)],
+					resolveWarnings,
+				};
+			}
 			const scanResults = await Promise.all(
 				skillsDirs.map(dir =>
 					scanSkillsFromDir(ctx, {
@@ -222,10 +286,15 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 						providerId: PROVIDER_ID,
 						level: root.scope,
 						includeSelf: true,
+						origin: root.origin,
+						pluginName: root.plugin,
 					}),
 				),
 			);
-			return { scanResults, resolveWarnings };
+			// Claude Code parity: `${CLAUDE_PLUGIN_ROOT}` / `${OMP_PLUGIN_ROOT}`
+			// resolve in skill Markdown bodies (#20165) — substitute the plugin
+			// install path when the content is loaded, not in bash.
+			return { scanResults: scanResults.map(result => withPluginRoot(result, root.path)), resolveWarnings };
 		}),
 	);
 	for (const { scanResults, resolveWarnings } of results) {
@@ -244,77 +313,78 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 }
 
 // =============================================================================
+// Rules
+// =============================================================================
+
+async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
+	return loadPerRoot(ctx, root =>
+		loadFilesFromDir<Rule>(ctx, path.join(root.path, "rules"), PROVIDER_ID, root.scope, {
+			extensions: ["md", "mdc"],
+			origin: root.origin,
+			transform: (name, content, filePath, source) =>
+				discoverRuleFromMarkdown(name, content, filePath, source, { stripNamePattern: /\.(md|mdc)$/ }),
+		}),
+	);
+}
+
+// =============================================================================
 // Slash Commands
 // =============================================================================
 
 async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashCommand>> {
-	const items: SlashCommand[] = [];
-	const warnings: string[] = [];
-
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	warnings.push(...rootWarnings);
-
-	const results = await Promise.all(
-		roots.map(async root => {
-			const { dirs: commandsDirs, warnings: resolveWarnings } = await resolvePluginDir(
-				root,
-				["commands", "slash-commands"],
-				"commands",
-				false,
-			);
-			const commandResults = await Promise.all(
-				commandsDirs.map(async dir => {
-					try {
-						const stats = await fs.stat(dir);
-						if (stats.isFile()) {
-							if (path.extname(dir) !== ".md") return { items: [], warnings: [] };
-							const content = await readFile(dir);
-							if (content === null) return { items: [], warnings: [`Failed to read file: ${dir}`] };
-							const cmdName = path.basename(dir).replace(/\.md$/, "");
-							return {
-								items: [
-									{
-										name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
-										path: dir,
-										content,
-										level: root.scope,
-										_source: createSourceMeta(PROVIDER_ID, dir, root.scope),
-									},
-								],
-								warnings: [],
-							};
-						}
-					} catch {
-						// Missing entries behave like missing directories: no items, no warning.
+	return loadPerRoot(ctx, async root => {
+		const { dirs: commandsDirs, warnings: resolveWarnings } = await resolvePluginDir(root, {
+			manifestKeys: ["commands", "slash-commands"],
+			fallback: "commands",
+			includeFallback: false,
+		});
+		const commandResults = await Promise.all(
+			commandsDirs.map(async (dir): Promise<LoadResult<SlashCommand>> => {
+				try {
+					const stats = await fs.stat(dir);
+					if (stats.isFile()) {
+						if (path.extname(dir) !== ".md") return { items: [], warnings: [] };
+						const content = await readFile(dir);
+						if (content === null) return { items: [], warnings: [`Failed to read file: ${dir}`] };
+						const cmdName = path.basename(dir).replace(/\.md$/, "");
+						return {
+							items: [
+								{
+									name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
+									path: dir,
+									// Claude Code parity: resolve ${CLAUDE_PLUGIN_ROOT} /
+									// ${OMP_PLUGIN_ROOT} in command Markdown bodies (#20165).
+									content: substitutePluginRoot(content, root.path),
+									level: root.scope,
+									_source: createSourceMeta(PROVIDER_ID, dir, root.scope, root.origin),
+								},
+							],
+							warnings: [],
+						};
 					}
-					return loadFilesFromDir<SlashCommand>(ctx, dir, PROVIDER_ID, root.scope, {
-						extensions: ["md"],
-						transform: (name, content, filePath, source) => {
-							const cmdName = name.replace(/\.md$/, "");
-							return {
-								name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
-								path: filePath,
-								content,
-								level: root.scope,
-								_source: source,
-							};
-						},
-					});
-				}),
-			);
-			return { commandResults, resolveWarnings };
-		}),
-	);
-
-	for (const { commandResults, resolveWarnings } of results) {
-		warnings.push(...resolveWarnings);
-		for (const commandResult of commandResults) {
-			items.push(...commandResult.items);
-			if (commandResult.warnings) warnings.push(...commandResult.warnings);
-		}
-	}
-
-	return { items, warnings };
+				} catch {
+					// Missing entries behave like missing directories: no items, no warning.
+				}
+				return loadFilesFromDir<SlashCommand>(ctx, dir, PROVIDER_ID, root.scope, {
+					extensions: ["md"],
+					origin: root.origin,
+					transform: (name, content, filePath, source) => {
+						const cmdName = name.replace(/\.md$/, "");
+						return {
+							name: root.plugin ? `${root.plugin}:${cmdName}` : cmdName,
+							path: filePath,
+							// Claude Code parity: resolve ${CLAUDE_PLUGIN_ROOT} /
+							// ${OMP_PLUGIN_ROOT} in command Markdown bodies (#20165).
+							content: substitutePluginRoot(content, root.path),
+							level: root.scope,
+							_source: source,
+						};
+					},
+				});
+			}),
+		);
+		return mergeLoadResults([{ items: [], warnings: resolveWarnings }, ...commandResults]);
+	});
 }
 
 // =============================================================================
@@ -322,46 +392,29 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 // =============================================================================
 
 async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
-	const items: Hook[] = [];
-	const warnings: string[] = [];
-
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	warnings.push(...rootWarnings);
-
 	const hookTypes = ["pre", "post"] as const;
-
-	const loadTasks: { root: ClaudePluginRoot; hookType: "pre" | "post" }[] = [];
-	for (const root of roots) {
-		for (const hookType of hookTypes) {
-			loadTasks.push({ root, hookType });
-		}
-	}
-
-	const results = await Promise.all(
-		loadTasks.map(async ({ root, hookType }) => {
-			const hooksDir = path.join(root.path, "hooks", hookType);
-			return loadFilesFromDir<Hook>(ctx, hooksDir, PROVIDER_ID, root.scope, {
-				transform: (name, _content, filePath, source) => {
-					const toolName = name.replace(/\.(sh|bash|zsh|fish)$/, "");
-					return {
-						name,
-						path: filePath,
-						type: hookType,
-						tool: toolName,
-						level: root.scope,
-						_source: source,
-					};
-				},
-			});
-		}),
+	return loadPerRoot(ctx, async root =>
+		mergeLoadResults(
+			await Promise.all(
+				hookTypes.map(hookType =>
+					loadFilesFromDir<Hook>(ctx, path.join(root.path, "hooks", hookType), PROVIDER_ID, root.scope, {
+						origin: root.origin,
+						transform: (name, _content, filePath, source) => {
+							const toolName = name.replace(/\.(sh|bash|zsh|fish)$/, "");
+							return {
+								name,
+								path: filePath,
+								type: hookType,
+								tool: toolName,
+								level: root.scope,
+								_source: source,
+							};
+						},
+					}),
+				),
+			),
+		),
 	);
-
-	for (const result of results) {
-		items.push(...result.items);
-		if (result.warnings) warnings.push(...result.warnings);
-	}
-
-	return { items, warnings };
 }
 
 // =============================================================================
@@ -369,37 +422,22 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 // =============================================================================
 
 async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
-	const items: CustomTool[] = [];
-	const warnings: string[] = [];
-
-	const { roots, warnings: rootWarnings } = await allowedRoots(ctx, "other");
-	warnings.push(...rootWarnings);
-
-	const results = await Promise.all(
-		roots.map(async root => {
-			const toolsDir = path.join(root.path, "tools");
-			return loadFilesFromDir<CustomTool>(ctx, toolsDir, PROVIDER_ID, root.scope, {
-				extensions: ["ts", "js"],
-				transform: (name, _content, filePath, source) => {
-					const toolName = name.replace(/\.(ts|js)$/, "");
-					return {
-						name: toolName,
-						path: filePath,
-						description: `${toolName} custom tool`,
-						level: root.scope,
-						_source: source,
-					};
-				},
-			});
+	return loadPerRoot(ctx, root =>
+		loadFilesFromDir<CustomTool>(ctx, path.join(root.path, "tools"), PROVIDER_ID, root.scope, {
+			extensions: ["ts", "js"],
+			origin: root.origin,
+			transform: (name, _content, filePath, source) => {
+				const toolName = name.replace(/\.(ts|js)$/, "");
+				return {
+					name: toolName,
+					path: filePath,
+					description: `${toolName} custom tool`,
+					level: root.scope,
+					_source: source,
+				};
+			},
 		}),
 	);
-
-	for (const result of results) {
-		items.push(...result.items);
-		if (result.warnings) warnings.push(...result.warnings);
-	}
-
-	return { items, warnings };
 }
 
 // =============================================================================
@@ -422,7 +460,7 @@ function extractServerMap(obj: Record<string, unknown>): Record<string, unknown>
  * Resolve where a plugin's MCP servers come from, honoring the manifest's
  * `mcpServers` field before the conventional root `.mcp.json`.
  *
- * `.op-plugin/plugin.json` takes precedence over `.claude-plugin/plugin.json`.
+ * `.omp-plugin/plugin.json` takes precedence over `.claude-plugin/plugin.json`.
  * The field may be an inline object (the server map itself) or a string path to
  * a config file within the plugin root; a path escaping the root is rejected
  * with a warning. When no manifest declares the field, `<root>/.mcp.json` is the
@@ -430,7 +468,7 @@ function extractServerMap(obj: Record<string, unknown>): Record<string, unknown>
  */
 async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedMCPConfig> {
 	const fallback = path.join(root.path, ".mcp.json");
-	for (const manifestDir of [".op-plugin", ".claude-plugin"]) {
+	for (const manifestDir of [".omp-plugin", ".claude-plugin"]) {
 		const manifestPath = path.join(root.path, manifestDir, "plugin.json");
 		const raw = await readFile(manifestPath);
 		if (raw === null) continue;
@@ -462,7 +500,7 @@ async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedM
 			const configured = pointer.trim();
 			if (configured.length === 0) continue;
 			const resolved = path.resolve(root.path, configured);
-			if (!isWithinPluginRoot(root.path, resolved)) {
+			if (!pathIsWithinLexical(root.path, resolved)) {
 				return {
 					path: null,
 					inlineServers: null,
@@ -493,6 +531,41 @@ async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedM
 		declared: false,
 		warnings: [],
 	};
+}
+
+/**
+ * Split a marketplace stdio env map into final values and legacy values.
+ *
+ * `${VAR}`/`${VAR:-default}` placeholders (and `${CLAUDE_PLUGIN_ROOT}` /
+ * `${OMP_PLUGIN_ROOT}`) are expanded here and recorded as literal keys: the
+ * result is final package data and must never be reinterpreted later as a
+ * bare env name or `!command` (a second resolution would execute expanded
+ * values or substitute ambient variables). Values that contained no
+ * placeholder keep the legacy indirection (bare env-name lookup and
+ * `!command` execution) unresolved, so it only runs when the surviving
+ * enabled server is actually connected.
+ */
+async function resolveMarketplaceEnv(
+	env: Record<string, string>,
+	rootPath: string,
+): Promise<{ env: Record<string, string>; literalKeys: string[] }> {
+	// Null prototype: a `__proto__` env key must become an own property, not
+	// mutate the prototype chain (it would silently vanish before spawn).
+	const resolved: Record<string, string> = Object.create(null);
+	const literalKeys: string[] = [];
+	for (const [key, rawValue] of Object.entries(env)) {
+		// Feed the reserved plugin-root names through extraEnv: expansion then
+		// cannot consume an ambient CLAUDE_PLUGIN_ROOT/OMP_PLUGIN_ROOT, and
+		// the registered root inserted as the value is never re-scanned
+		// for `${...}`.
+		const final = expandEnvVarsDeep(rawValue, {
+			CLAUDE_PLUGIN_ROOT: rootPath,
+			OMP_PLUGIN_ROOT: rootPath,
+		}) as string;
+		if (final !== rawValue) literalKeys.push(key);
+		resolved[key] = final;
+	}
+	return { env: resolved, literalKeys };
 }
 
 async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> {
@@ -532,7 +605,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				continue;
 			}
 			// Two file shapes are supported:
-			//   nested: { "mcpServers": { name: cfg, ... } }   (OP/Claude Code project shape)
+			//   nested: { "mcpServers": { name: cfg, ... } }   (OMP/Claude Code project shape)
 			//   flat:   { name: cfg, ... }                      (Claude marketplace plugin shape)
 			if (!isRecord(parsed)) continue;
 			servers = extractServerMap(parsed);
@@ -574,20 +647,49 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			// Root relative command/cwd at the plugin's config directory, not the
 			// session cwd (MCP stdio spawning resolves relative values there).
 			const rooted = resolvePluginStdioPaths({ command: substitutedCommand, cwd: substitutedCwd }, baseDir);
+			// Malformed env (e.g. `"env": null` in a hand-edited marketplace JSON)
+			// must not throw inside resolveMarketplaceEnv: the capability loader
+			// catches at provider scope and would discard every marketplace
+			// server, not just this entry.
+			if (raw.env !== undefined && !isStringRecord(raw.env)) {
+				warnings.push(`[claude-plugins] Skipping MCP server "${serverName}" in ${sourcePath}: malformed env`);
+				continue;
+			}
+			// Claude Code reads `timeout` as milliseconds and treats values below
+			// 1000 as invalid, falling back to defaults. Marketplace manifests
+			// (e.g. SAP's official plugins) nonetheless ship sub-second values like
+			// `timeout: 600`; taking those verbatim would give the server a 600ms
+			// connect budget and its tools would never load (#12485). Drop them so
+			// the default timeout applies, and warn so the mismatch is visible.
+			let timeout = raw.timeout;
+			if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 1000)) {
+				warnings.push(
+					`[claude-plugins] Ignoring invalid timeout ${JSON.stringify(timeout)} for MCP server "${serverName}" in ${sourcePath}: expected a finite number >= 1000ms (Claude Code's minimum)`,
+				);
+				timeout = undefined;
+			}
+			const resolvedEnv = raw.env !== undefined ? await resolveMarketplaceEnv(raw.env, root.path) : undefined;
 			const server: MCPServer = {
 				name: namespacedName,
 				...(raw.enabled !== undefined && { enabled: raw.enabled }),
-				...(raw.timeout !== undefined && { timeout: raw.timeout }),
+				...(timeout !== undefined && { timeout }),
 				...(rooted.command !== undefined && { command: rooted.command }),
 				...(raw.args !== undefined && { args: substitutePluginRoot(raw.args, root.path) }),
-				...(raw.env !== undefined && { env: substitutePluginRoot(raw.env, root.path) }),
+				...(resolvedEnv !== undefined && { env: resolvedEnv.env }),
+				// Placeholder-expanded keys are final package data (literal);
+				// raw values keep legacy indirection, resolved by
+				// #resolveAuthConfig only when the server connects.
+				...(resolvedEnv !== undefined &&
+					resolvedEnv.literalKeys.length > 0 && {
+						envLiteralKeys: resolvedEnv.literalKeys,
+					}),
 				...(rooted.cwd !== undefined && { cwd: rooted.cwd }),
 				...(raw.url !== undefined && { url: expandEnvVarsDeep(raw.url) }),
 				...(raw.headers !== undefined && { headers: expandEnvVarsDeep(raw.headers) }),
 				...(raw.auth !== undefined && { auth: raw.auth }),
 				...(raw.oauth !== undefined && { oauth: raw.oauth }),
 				...(raw.type !== undefined && { transport: raw.type as MCPServer["transport"] }),
-				_source: createSourceMeta(PROVIDER_ID, sourcePath, root.scope),
+				_source: createSourceMeta(PROVIDER_ID, sourcePath, root.scope, root.origin),
 			};
 			items.push(server);
 		}
@@ -603,9 +705,17 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 registerProvider<Skill>(skillCapability.id, {
 	id: PROVIDER_ID,
 	displayName: DISPLAY_NAME,
-	description: "Load skills from Claude Code marketplace plugins (~/.claude/plugins/cache/)",
+	description: "Load skills from Claude Code marketplace plugins",
 	priority: PRIORITY,
 	load: loadSkills,
+});
+
+registerProvider<Rule>(ruleCapability.id, {
+	id: PROVIDER_ID,
+	displayName: DISPLAY_NAME,
+	description: "Load rules from marketplace plugin rules directories",
+	priority: PRIORITY,
+	load: loadRules,
 });
 
 registerProvider<SlashCommand>(slashCommandCapability.id, {

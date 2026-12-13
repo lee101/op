@@ -6,7 +6,6 @@
  */
 // Import capability definitions (ensures capabilities are defined before providers register)
 import "../capability/context-file";
-import "../capability/extension";
 import "../capability/extension-module";
 import "../capability/hook";
 import "../capability/instruction";
@@ -22,22 +21,20 @@ import "../capability/tool";
 // Import providers (each registers itself on import)
 import "./agent-plugins";
 import "./agents-md";
+import "./claude-md";
+import "./custom-context-files";
 import "./builtin";
 import "./builtin-defaults";
 import "./claude";
 import "./claude-plugins";
-import "./cline";
 import "./agents";
 import "./codex";
-import "./cursor";
-import "./gemini";
 import "./opencode";
-import "./github";
 import "./mcp-json";
-import "./op-plugins";
+import "./omp-plugins";
+import "./skillshare";
 import "./ssh";
-import "./vscode";
-import "./windsurf";
+import "./ssh-config";
 
 // Re-export the main API from capability registry
 export {
@@ -61,10 +58,10 @@ export {
 	loadCapability,
 	// Cache management
 	reset,
+	resetCapabilityForTests,
 	setDisabledProviders,
 } from "../capability";
 export type { ContextFile } from "../capability/context-file";
-export type { Extension, ExtensionManifest } from "../capability/extension";
 export type { ExtensionModule } from "../capability/extension-module";
 export type { Hook } from "../capability/hook";
 export type { Instruction } from "../capability/instruction";

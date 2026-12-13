@@ -1,63 +1,50 @@
+import { type DebugToolDetails, formatLocation, formatSessionSnapshot } from "./details/debug";
 import * as fs from "node:fs/promises";
-import { type } from "@openpaths/optype";
+import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
-	RenderResultOptions,
 	ToolApprovalDecision,
-} from "@openpaths/agent-core";
-import type { ToolExample } from "@openpaths/ai";
-import { type Component, Text } from "@openpaths/tui";
-import { isEnoent, prompt } from "@openpaths/utils";
-import {
-	type DapBreakpointRecord,
-	type DapCapabilities,
-	type DapContinueOutcome,
-	type DapDataBreakpointInfoResponse,
-	type DapDataBreakpointRecord,
-	type DapDisassembledInstruction,
-	type DapEvaluateArguments,
-	type DapEvaluateResponse,
-	type DapFunctionBreakpointRecord,
-	type DapInstructionBreakpointRecord,
-	type DapModule,
-	type DapResolvedAdapter,
-	type DapScope,
-	type DapSessionSummary,
-	type DapSource,
-	type DapStackFrame,
-	type DapThread,
-	type DapVariable,
-	dapSessionManager,
-	getAdapterConfigs,
-	getAvailableAdapters,
-	type LaunchProgramKind,
-	resolveLaunchOverrides,
-	selectAttachAdapter,
-	selectLaunchAdapter,
+} from "@oh-my-pi/pi-agent-core";
+import type { ToolExample } from "@oh-my-pi/pi-ai";
+import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
+import type {
+	DapBreakpointRecord,
+	DapCapabilities,
+	DapContinueOutcome,
+	DapDataBreakpointInfoResponse,
+	DapDataBreakpointRecord,
+	DapDisassembledInstruction,
+	DapEvaluateArguments,
+	DapEvaluateResponse,
+	DapFunctionBreakpointRecord,
+	DapInstructionBreakpointRecord,
+	DapModule,
+	DapResolvedAdapter,
+	DapScope,
+	DapSessionManager,
+	DapSessionSummary,
+	DapSource,
+	DapStackFrame,
+	DapThread,
+	DapVariable,
+	LaunchProgramKind,
 } from "../dap";
-import type { Theme } from "../modes/theme/theme";
 import debugDescription from "../prompts/tools/debug.md" with { type: "text" };
-import { renderStatusLine } from "../tui";
-import { CachedOutputBlock, markFramedBlockComponent } from "../tui/output-block";
 import type { ToolSession } from ".";
+import { earlierCalls, everyCall } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
-import type { OutputMeta } from "./output-meta";
+import type { OutputMeta } from "./output-meta-format";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
-import {
-	formatExpandHint,
-	formatStatusIcon,
-	PREVIEW_LIMITS,
-	replaceTabs,
-	shortenPath,
-	TRUNCATE_LENGTHS,
-	truncateToWidth,
-} from "./render-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
+
+import { cfgDebugEnabled, cfgToolsMaxTimeout } from "./settings";
 
 /**
  * DAP debug actions that only read program state (no mutation, no execution).
@@ -150,7 +137,7 @@ const debugSchema = type({
 export type DebugParams = typeof debugSchema.infer;
 export type DebugAction = DebugParams["action"];
 
-interface DebugToolDetails {
+interface DebugExecutionDetails extends DebugToolDetails {
 	action: DebugAction;
 	success: boolean;
 	snapshot?: DapSessionSummary;
@@ -178,35 +165,6 @@ interface DebugToolDetails {
 	state?: DapContinueOutcome["state"];
 	timedOut?: boolean;
 	meta?: OutputMeta;
-}
-
-function formatLocation(snapshot: DapSessionSummary | undefined): string | null {
-	if (!snapshot?.source?.path || snapshot.line === undefined) {
-		return null;
-	}
-	return `${snapshot.source.path}:${snapshot.line}${snapshot.column !== undefined ? `:${snapshot.column}` : ""}`;
-}
-
-function formatSessionSnapshot(snapshot: DapSessionSummary): string[] {
-	const lines = [
-		`Session ${snapshot.id}`,
-		`Adapter: ${snapshot.adapter}`,
-		`Status: ${snapshot.status}`,
-		`CWD: ${snapshot.cwd}`,
-	];
-	if (snapshot.program) lines.push(`Program: ${snapshot.program}`);
-	if (snapshot.stopReason) lines.push(`Stop reason: ${snapshot.stopReason}`);
-	if (snapshot.frameName) lines.push(`Frame: ${snapshot.frameName}`);
-	if (snapshot.instructionPointerReference) {
-		lines.push(`Instruction pointer: ${snapshot.instructionPointerReference}`);
-	}
-	const location = formatLocation(snapshot);
-	if (location) lines.push(`Location: ${location}`);
-	if (snapshot.needsConfigurationDone) {
-		lines.push("Configuration: pending configurationDone; set breakpoints, then continue.");
-	}
-	if (snapshot.exitCode !== undefined) lines.push(`Exit code: ${snapshot.exitCode}`);
-	return lines;
 }
 
 function formatBreakpoints(filePath: string, breakpoints: DapBreakpointRecord[]): string {
@@ -494,8 +452,8 @@ function buildOutcomeText(outcome: DapContinueOutcome, timeoutSec: number, verb:
 	return lines.join("\n");
 }
 
-function getConfiguredAdapters(cwd: string): string {
-	const adapters = getAvailableAdapters(cwd).map(adapter => adapter.name);
+function getConfiguredAdapters(available: readonly DapResolvedAdapter[]): string {
+	const adapters = available.map(adapter => adapter.name);
 	const names = adapters.length > 0 ? adapters.join(", ") : "none";
 	return truncateToWidth(replaceTabs(names), TRUNCATE_LENGTHS.LONG);
 }
@@ -515,7 +473,12 @@ const ADAPTER_CANONICAL_COMMANDS: Readonly<Record<string, string>> = {
 	"js-debug-adapter": "js-debug-adapter",
 };
 
-function formatAdapterUnavailable(adapterName: string, command: string, cwd: string): string {
+function formatAdapterUnavailable(
+	adapterName: string,
+	command: string,
+	cwd: string,
+	getAvailableAdapters: (cwd: string) => DapResolvedAdapter[],
+): string {
 	const displayName = truncateToWidth(replaceTabs(adapterName), TRUNCATE_LENGTHS.SHORT);
 	const canonicalCommand = ADAPTER_CANONICAL_COMMANDS[adapterName] ?? adapterName;
 	if (command !== canonicalCommand) {
@@ -524,7 +487,7 @@ function formatAdapterUnavailable(adapterName: string, command: string, cwd: str
 	}
 	return (
 		ADAPTER_UNAVAILABLE_MESSAGES[adapterName] ??
-		`adapter '${displayName}' is not available. Installed adapters: ${getConfiguredAdapters(cwd)}`
+		`adapter '${displayName}' is not available. Installed adapters: ${getConfiguredAdapters(getAvailableAdapters(cwd))}`
 	);
 }
 
@@ -550,9 +513,7 @@ function validateLaunchProgram(
 	);
 }
 
-interface DebugRenderArgs extends Partial<DebugParams> {}
-
-function getActiveSessionSnapshot(): DapSessionSummary {
+function getActiveSessionSnapshot(dapSessionManager: DapSessionManager): DapSessionSummary {
 	const snapshot = dapSessionManager.getActiveSession();
 	if (!snapshot) {
 		throw new ToolError("No active debug session. Launch or attach first.");
@@ -560,19 +521,25 @@ function getActiveSessionSnapshot(): DapSessionSummary {
 	return snapshot;
 }
 
-function requireCapability(capability: keyof DapCapabilities, description: string): DapSessionSummary {
-	const snapshot = getActiveSessionSnapshot();
+function requireCapability(
+	dapSessionManager: DapSessionManager,
+	capability: keyof DapCapabilities,
+	description: string,
+): void {
+	getActiveSessionSnapshot(dapSessionManager);
 	if (dapSessionManager.getCapabilities()?.[capability] !== true) {
 		throw new ToolError(`Current adapter does not support ${description}`);
 	}
-	return snapshot;
 }
 
-function resolveDisassemblyReference(memoryReference: string | undefined): string {
+function resolveDisassemblyReference(
+	dapSessionManager: DapSessionManager,
+	memoryReference: string | undefined,
+): string {
 	if (memoryReference) {
 		return memoryReference;
 	}
-	const snapshot = getActiveSessionSnapshot();
+	const snapshot = getActiveSessionSnapshot(dapSessionManager);
 	if (snapshot.instructionPointerReference) {
 		return snapshot.instructionPointerReference;
 	}
@@ -581,101 +548,7 @@ function resolveDisassemblyReference(memoryReference: string | undefined): strin
 	);
 }
 
-function summarizeDebugCall(args: DebugRenderArgs): string {
-	const action = args.action ? args.action.replaceAll("_", " ") : "request";
-	if (args.program) {
-		return `${action} ${truncateToWidth(args.program, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.file && args.line !== undefined) {
-		return `${action} ${truncateToWidth(`${args.file}:${args.line}`, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.function) {
-		return `${action} ${truncateToWidth(args.function, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.expression) {
-		return `${action} ${truncateToWidth(args.expression, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.command) {
-		return `${action} ${truncateToWidth(args.command, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.memory_reference) {
-		return `${action} ${truncateToWidth(args.memory_reference, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.instruction_reference) {
-		return `${action} ${truncateToWidth(args.instruction_reference, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.data_id) {
-		return `${action} ${truncateToWidth(args.data_id, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	if (args.name) {
-		return `${action} ${truncateToWidth(args.name, TRUNCATE_LENGTHS.TITLE)}`;
-	}
-	return action;
-}
-
-export const debugToolRenderer = {
-	animatedPartialResult: true,
-	renderCall(args: DebugRenderArgs, _options: RenderResultOptions, theme: Theme): Component {
-		const text = renderStatusLine({ icon: "pending", title: "Debug", description: summarizeDebugCall(args) }, theme);
-		return new Text(text, 0, 0);
-	},
-
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: DebugToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-		theme: Theme,
-		args?: DebugRenderArgs,
-	): Component {
-		const outputBlock = new CachedOutputBlock();
-		return markFramedBlockComponent({
-			render(width: number): readonly string[] {
-				const action = (args?.action ?? result.details?.action ?? "debug").replaceAll("_", " ");
-				const success = !options.isPartial && !result.isError;
-				const statusIcon = success
-					? theme.styledSymbol("tool.debug", "accent")
-					: formatStatusIcon(options.isPartial ? "running" : "error", theme, options.spinnerFrame);
-				const header = `${statusIcon} Debug ${action}`;
-				const summaryLines = result.details?.snapshot
-					? formatSessionSnapshot(result.details.snapshot).map(line => replaceTabs(line))
-					: [];
-				const text = result.content.find(block => block.type === "text")?.text ?? "No output";
-				const rawLines = replaceTabs(text).split("\n");
-				const previewLimit = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_LINES;
-				const displayedLines = rawLines
-					.slice(0, previewLimit)
-					.map(line => truncateToWidth(line, TRUNCATE_LENGTHS.LINE));
-				const remaining = rawLines.length - displayedLines.length;
-				if (remaining > 0) {
-					displayedLines.push(
-						theme.fg("muted", `… ${remaining} more lines ${formatExpandHint(theme, options.expanded, true)}`),
-					);
-				}
-				return outputBlock.render(
-					{
-						header,
-						state: result.isError ? "error" : "success",
-						sections: [
-							...(summaryLines.length > 0
-								? [{ label: theme.fg("toolTitle", "Session"), lines: summaryLines }]
-								: []),
-							{ label: theme.fg("toolTitle", "Output"), lines: displayedLines },
-						],
-						width,
-						applyBg: false,
-					},
-					theme,
-				);
-			},
-			invalidate() {
-				outputBlock.invalidate();
-			},
-		});
-	},
-	mergeCallAndResult: true,
-	inline: true,
-};
-
-export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails> {
+export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDetails> {
 	readonly name = "debug";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawAction = (args as Partial<DebugParams>).action;
@@ -711,7 +584,6 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 		},
 	];
 
-	readonly concurrency = "exclusive";
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {
@@ -719,20 +591,33 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 	}
 
 	static createIf(session: ToolSession): DebugTool | null {
-		return session.settings.get("debug.enabled") ? new DebugTool(session) : null;
+		return cfgDebugEnabled.get(session.settings) ? new DebugTool(session) : null;
 	}
 
 	async execute(
 		_toolCallId: string,
 		params: DebugParams,
 		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<DebugToolDetails>,
-		_context?: AgentToolContext,
-	): Promise<AgentToolResult<DebugToolDetails>> {
-		const timeoutSec = clampTimeout("debug", params.timeout, this.session.settings.get("tools.maxTimeout"));
+		_onUpdate?: AgentToolUpdateCallback<DebugExecutionDetails>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<DebugExecutionDetails>> {
+		// One debugger session drives a live program the batch's earlier calls may have rebuilt or changed.
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
+		// Keep adapter config and transport off the startup graph while leaving
+		// the wrapper, schema, and approval available to the tool registry.
+		const {
+			dapSessionManager,
+			getAdapterConfigs,
+			getAvailableAdapters,
+			resolveLaunchOverrides,
+			selectAttachAdapter,
+			selectLaunchAdapter,
+		} = await import("../dap");
+		const timeoutSec = clampTimeout("debug", params.timeout, cfgToolsMaxTimeout.get(this.session.settings));
 		const timeoutSignal = AbortSignal.timeout(timeoutSec * 1000);
 		const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-		const details: DebugToolDetails = { action: params.action, success: true };
+		const details: DebugExecutionDetails = { action: params.action, success: true };
 		const result = toolResult(details);
 		switch (params.action) {
 			case "launch": {
@@ -744,11 +629,13 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				const programKind = await classifyLaunchProgram(program);
 				const selection = selectLaunchAdapter(program, commandCwd, params.adapter, programKind);
 				if (selection.kind === "unavailable") {
-					throw new ToolError(formatAdapterUnavailable(selection.adapterName, selection.command, commandCwd));
+					throw new ToolError(
+						formatAdapterUnavailable(selection.adapterName, selection.command, commandCwd, getAvailableAdapters),
+					);
 				}
 				if (selection.kind === "none") {
 					throw new ToolError(
-						`No debugger adapter available. Installed adapters: ${getConfiguredAdapters(commandCwd)}`,
+						`No debugger adapter available. Installed adapters: ${getConfiguredAdapters(getAvailableAdapters(commandCwd))}`,
 					);
 				}
 				const { adapter } = selection;
@@ -764,18 +651,24 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatSessionSnapshot(snapshot).join("\n")).done();
 			}
 			case "attach": {
-				if (params.pid === undefined && params.port === undefined) {
+				if (params.pid === undefined && params.port === undefined && !params.adapter) {
 					throw new ToolError("attach requires pid or port");
 				}
 				const commandCwd = params.cwd ? resolveToCwd(params.cwd, this.session.cwd) : this.session.cwd;
-				const adapter = selectAttachAdapter(commandCwd, params.adapter, params.port);
+				const adapter = await selectAttachAdapter(commandCwd, params.adapter, {
+					pid: params.pid,
+					port: params.port,
+					host: params.host,
+				});
 				if (!adapter) {
 					if (params.adapter) {
 						const command = getAdapterConfigs(commandCwd)[params.adapter]?.command ?? params.adapter;
-						throw new ToolError(formatAdapterUnavailable(params.adapter, command, commandCwd));
+						throw new ToolError(
+							formatAdapterUnavailable(params.adapter, command, commandCwd, getAvailableAdapters),
+						);
 					}
 					throw new ToolError(
-						`No debugger adapter available. Installed adapters: ${getConfiguredAdapters(commandCwd)}`,
+						`No debugger adapter available. Installed adapters: ${getConfiguredAdapters(getAvailableAdapters(commandCwd))}`,
 					);
 				}
 				const snapshot = await dapSessionManager.attach(
@@ -840,7 +733,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatBreakpoints(response.sourcePath, response.breakpoints)).done();
 			}
 			case "set_instruction_breakpoint": {
-				requireCapability("supportsInstructionBreakpoints", "instruction breakpoints");
+				requireCapability(dapSessionManager, "supportsInstructionBreakpoints", "instruction breakpoints");
 				if (!params.instruction_reference) {
 					throw new ToolError("instruction_reference is required for set_instruction_breakpoint");
 				}
@@ -857,7 +750,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatInstructionBreakpoints(response.breakpoints)).done();
 			}
 			case "remove_instruction_breakpoint": {
-				requireCapability("supportsInstructionBreakpoints", "instruction breakpoints");
+				requireCapability(dapSessionManager, "supportsInstructionBreakpoints", "instruction breakpoints");
 				if (!params.instruction_reference) {
 					throw new ToolError("instruction_reference is required for remove_instruction_breakpoint");
 				}
@@ -872,7 +765,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatInstructionBreakpoints(response.breakpoints)).done();
 			}
 			case "data_breakpoint_info": {
-				requireCapability("supportsDataBreakpoints", "data breakpoints");
+				requireCapability(dapSessionManager, "supportsDataBreakpoints", "data breakpoints");
 				if (!params.name) {
 					throw new ToolError("name is required for data_breakpoint_info");
 				}
@@ -888,7 +781,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatDataBreakpointInfo(response.info)).done();
 			}
 			case "set_data_breakpoint": {
-				requireCapability("supportsDataBreakpoints", "data breakpoints");
+				requireCapability(dapSessionManager, "supportsDataBreakpoints", "data breakpoints");
 				if (!params.data_id) {
 					throw new ToolError("data_id is required for set_data_breakpoint");
 				}
@@ -905,7 +798,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatDataBreakpoints(response.breakpoints)).done();
 			}
 			case "remove_data_breakpoint": {
-				requireCapability("supportsDataBreakpoints", "data breakpoints");
+				requireCapability(dapSessionManager, "supportsDataBreakpoints", "data breakpoints");
 				if (!params.data_id) {
 					throw new ToolError("data_id is required for remove_data_breakpoint");
 				}
@@ -996,12 +889,12 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatVariables(response.variables)).done();
 			}
 			case "disassemble": {
-				requireCapability("supportsDisassembleRequest", "disassembly");
+				requireCapability(dapSessionManager, "supportsDisassembleRequest", "disassembly");
 				if (params.instruction_count === undefined) {
 					throw new ToolError("instruction_count is required for disassemble");
 				}
 				const response = await dapSessionManager.disassemble(
-					resolveDisassemblyReference(params.memory_reference),
+					resolveDisassemblyReference(dapSessionManager, params.memory_reference),
 					params.instruction_count,
 					params.offset,
 					params.instruction_offset,
@@ -1014,7 +907,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatDisassembly(response.instructions)).done();
 			}
 			case "read_memory": {
-				requireCapability("supportsReadMemoryRequest", "memory reads");
+				requireCapability(dapSessionManager, "supportsReadMemoryRequest", "memory reads");
 				if (!params.memory_reference) {
 					throw new ToolError("memory_reference is required for read_memory");
 				}
@@ -1035,7 +928,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatMemoryRead(response.address, response.data, response.unreadableBytes)).done();
 			}
 			case "write_memory": {
-				requireCapability("supportsWriteMemoryRequest", "memory writes");
+				requireCapability(dapSessionManager, "supportsWriteMemoryRequest", "memory writes");
 				if (!params.memory_reference) {
 					throw new ToolError("memory_reference is required for write_memory");
 				}
@@ -1063,7 +956,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 					.done();
 			}
 			case "modules": {
-				requireCapability("supportsModulesRequest", "module introspection");
+				requireCapability(dapSessionManager, "supportsModulesRequest", "module introspection");
 				const response = await dapSessionManager.modules(
 					params.start_module,
 					params.module_count,
@@ -1075,7 +968,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugToolDetails
 				return result.text(formatModules(response.modules)).done();
 			}
 			case "loaded_sources": {
-				requireCapability("supportsLoadedSourcesRequest", "loaded sources");
+				requireCapability(dapSessionManager, "supportsLoadedSourcesRequest", "loaded sources");
 				const response = await dapSessionManager.loadedSources(combinedSignal, timeoutSec * 1000);
 				details.snapshot = response.snapshot;
 				details.sources = response.sources;

@@ -1,21 +1,23 @@
-import type { AgentToolResult } from "@openpaths/agent-core";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Settings } from "../config/settings";
-import * as git from "../utils/git";
+import { type GhCommandOptions, github } from "../utils/github";
 import type { ToolSession } from ".";
-import type { GhToolDetails } from "./gh";
+import type { GhToolDetails } from "./details/github";
 import {
 	appendRepoFlag,
 	buildTextResult,
 	formatAuthor,
 	formatLabels,
+	ghApiHostArgs,
 	normalizeOptionalString,
 	normalizeText,
 	parseIssueUrl,
 	parsePositiveDecimalInt,
-	pushLine,
+	parseRepoRef,
 	requireNonEmpty,
 	resolveDefaultRepoMemoized,
 } from "./gh-common";
+import { pushLine } from "./gh-format";
 import { formatShortSha } from "./gh-format";
 import { FILE_PREVIEW_LIMIT } from "./gh-search";
 import type {
@@ -99,15 +101,15 @@ export async function githubIssueJsonWithStateReasonFallback<T>(
 	cwd: string,
 	args: readonly string[],
 	signal: AbortSignal | undefined,
-	options?: git.GhCommandOptions,
+	options?: GhCommandOptions,
 ): Promise<T> {
 	try {
-		return await git.github.json<T>(cwd, [...args], signal, options);
+		return await github.json<T>(cwd, [...args], signal, options);
 	} catch (err) {
 		if (!ghJsonErrorNamesField(err, GH_ISSUE_STATE_REASON_FIELD)) throw err;
 		const retryArgs = dropJsonField(args, GH_ISSUE_STATE_REASON_FIELD);
 		if (!retryArgs) throw err;
-		return await git.github.json<T>(cwd, retryArgs, signal, options);
+		return await github.json<T>(cwd, retryArgs, signal, options);
 	}
 }
 
@@ -148,7 +150,6 @@ export const GH_PR_FIELDS_NO_COMMENTS = [
 	"updatedAt",
 	"url",
 ];
-export const GH_REPO_CLONE_FIELDS = ["nameWithOwner", "sshUrl", "url"];
 
 export const REVIEW_COMMENTS_PAGE_SIZE = 100;
 
@@ -177,17 +178,19 @@ export async function fetchPrReviewComments(
 	prNumber: number,
 	signal?: AbortSignal,
 ): Promise<GhPrReviewComment[]> {
+	const ref = parseRepoRef(repo);
 	const reviewComments: GhPrReviewComment[] = [];
 	let page = 1;
 
 	while (true) {
-		const response = await git.github.json<GhPrReviewCommentApi[]>(
+		const response = await github.json<GhPrReviewCommentApi[]>(
 			cwd,
 			[
 				"api",
+				...ghApiHostArgs(ref),
 				"--method",
 				"GET",
-				`/repos/${repo}/pulls/${prNumber}/comments`,
+				`/repos/${ref.slug}/pulls/${prNumber}/comments`,
 				"-F",
 				`per_page=${REVIEW_COMMENTS_PAGE_SIZE}`,
 				"-F",
@@ -343,6 +346,15 @@ export function formatIssueView(
 	pushLine(lines, "State", data.state);
 	pushLine(lines, "State reason", data.stateReason ?? undefined);
 	pushLine(lines, "Author", formatAuthor(data.author));
+	pushDatesAndBody(lines, data);
+
+	if ((input.comments ?? true) && data.comments) pushSection(lines, formatCommentsSection(data.comments));
+
+	return lines.join("\n").trim();
+}
+
+/** Created/Updated/Labels/URL fields, then the `## Body` section; shared by the issue and PR views. */
+function pushDatesAndBody(lines: string[], data: GhIssueViewData): void {
 	pushLine(lines, "Created", data.createdAt);
 	pushLine(lines, "Updated", data.updatedAt);
 	pushLine(lines, "Labels", formatLabels(data.labels));
@@ -351,16 +363,13 @@ export function formatIssueView(
 	lines.push("## Body");
 	lines.push("");
 	lines.push(normalizeText(data.body) || "No description provided.");
+}
 
-	if ((input.comments ?? true) && data.comments) {
-		const commentSection = formatCommentsSection(data.comments);
-		if (commentSection.length > 0) {
-			lines.push("");
-			lines.push(...commentSection);
-		}
-	}
-
-	return lines.join("\n").trim();
+/** Appends `section` after a blank line, unless it is empty. */
+function pushSection(lines: string[], section: readonly string[]): void {
+	if (section.length === 0) return;
+	lines.push("");
+	lines.push(...section);
 }
 
 export function formatPrFiles(files: GhPrFile[] | undefined): string[] {
@@ -393,44 +402,13 @@ export function formatPrView(data: GhPrViewData, input: { pr?: string; repo?: st
 	pushLine(lines, "Head", data.headRefName);
 	pushLine(lines, "Review decision", data.reviewDecision ?? undefined);
 	pushLine(lines, "Merge state", data.mergeStateStatus);
-	pushLine(lines, "Created", data.createdAt);
-	pushLine(lines, "Updated", data.updatedAt);
-	pushLine(lines, "Labels", formatLabels(data.labels));
-	pushLine(lines, "URL", data.url);
-	lines.push("");
-	lines.push("## Body");
-	lines.push("");
-	lines.push(normalizeText(data.body) || "No description provided.");
+	pushDatesAndBody(lines, data);
 
-	const fileSection = formatPrFiles(data.files);
-	if (fileSection.length > 0) {
-		lines.push("");
-		lines.push(...fileSection);
-	}
-
-	if ((input.comments ?? true) && data.reviews) {
-		const reviewSection = formatReviewsSection(data.reviews);
-		if (reviewSection.length > 0) {
-			lines.push("");
-			lines.push(...reviewSection);
-		}
-	}
-
-	if ((input.comments ?? true) && data.reviewComments) {
-		const reviewCommentsSection = formatReviewCommentsSection(data.reviewComments);
-		if (reviewCommentsSection.length > 0) {
-			lines.push("");
-			lines.push(...reviewCommentsSection);
-		}
-	}
-
-	if ((input.comments ?? true) && data.comments) {
-		const commentSection = formatCommentsSection(data.comments);
-		if (commentSection.length > 0) {
-			lines.push("");
-			lines.push(...commentSection);
-		}
-	}
+	pushSection(lines, formatPrFiles(data.files));
+	const withComments = input.comments ?? true;
+	if (withComments && data.reviews) pushSection(lines, formatReviewsSection(data.reviews));
+	if (withComments && data.reviewComments) pushSection(lines, formatReviewCommentsSection(data.reviewComments));
+	if (withComments && data.comments) pushSection(lines, formatCommentsSection(data.comments));
 
 	return lines.join("\n").trim();
 }
@@ -451,7 +429,7 @@ export async function executeRepoView(
 	}
 	args.push("--json", GH_REPO_FIELDS.join(","));
 
-	const data = await git.github.json<GhRepoViewData>(session.cwd, args, signal, {
+	const data = await github.json<GhRepoViewData>(session.cwd, args, signal, {
 		repoProvided: Boolean(repo),
 	});
 	return buildTextResult(formatRepoView(data, { repo, branch }), data.url);
@@ -521,7 +499,7 @@ export async function fetchPrViewFresh(
 	const args = ["pr", "view", String(number)];
 	appendRepoFlag(args, repo, String(number));
 	args.push("--json", (includeComments ? GH_PR_FIELDS : GH_PR_FIELDS_NO_COMMENTS).join(","));
-	const data = await git.github.json<GhPrViewData>(cwd, args, signal, { repoProvided: true });
+	const data = await github.json<GhPrViewData>(cwd, args, signal, { repoProvided: true });
 	if (includeComments && typeof data.number === "number") {
 		data.reviewComments = await fetchPrReviewComments(cwd, repo, data.number, signal);
 	}

@@ -1,17 +1,23 @@
-import type { type as ArkType } from "@openpaths/optype";
-import type * as TypeBox from "@openpaths/optype/typebox";
-import type * as zod from "@openpaths/optype/zod";
-import type { ImageContent, Message, Model, TextContent } from "@openpaths/ai";
-import type { Component, TUI } from "@openpaths/tui";
-import type { logger as PiLogger } from "@openpaths/utils";
+import type { ExtensionRender, ExtensionTheme, ExtensionUiHost, HookMessageRenderer } from "../extensions/render-types";
+export type {
+	ExtensionRender,
+	ExtensionRows,
+	ExtensionTheme,
+	ExtensionUiHost,
+	HookMessageRenderer,
+	HookMessageRenderOptions,
+} from "../extensions/render-types";
+import type { type as ArkType } from "@oh-my-pi/omptype";
+import type * as TypeBox from "@oh-my-pi/omptype/typebox";
+import type * as zod from "@oh-my-pi/omptype/zod";
+import type { ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
+import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
+import type { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type { ModelRegistry } from "../../config/model-registry";
-import type { EditToolDetails } from "../../edit";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
-import type { Theme } from "../../modes/theme/theme";
-import type { CustomMessagePayload, HookMessage } from "../../session/messages";
-import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
-import type { BashToolDetails, GlobToolDetails, GrepToolDetails, ReadToolDetails } from "../../tools";
+import type { CustomMessagePayload } from "../../session/messages";
+import type { ReadonlySessionManager } from "../../session/session-manager";
 import type {
 	AgentEndEvent,
 	AgentStartEvent,
@@ -29,6 +35,7 @@ import type {
 	SessionBeforeTreeEvent,
 	SessionBeforeTreeResult,
 	SessionBranchEvent,
+	SessionClearEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionCompactingResult,
@@ -44,6 +51,8 @@ import type {
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../shared-events";
+import type { SessionControlContext } from "../session-handler-types";
+import type * as Shared from "../shared-events";
 
 // Re-export for backward compatibility
 export type { ExecOptions, ExecResult } from "../../exec/exec";
@@ -86,8 +95,8 @@ export interface HookUIContext {
 	/**
 	 * Set status text in the footer/status bar.
 	 * Pass undefined as text to clear the status for this key.
-	 * Text can include ANSI escape codes for styling.
-	 * Note: Newlines, tabs, and carriage returns are replaced with spaces.
+	 * ANSI/VT escape sequences and most control characters are stripped; tabs and newlines become spaces.
+	 * Repeated spaces are collapsed and surrounding whitespace is trimmed.
 	 * The combined status line is truncated to terminal width.
 	 * @param key - Unique key to identify this status (e.g., hook name)
 	 * @param text - Status text to display, or undefined to clear
@@ -95,8 +104,10 @@ export interface HookUIContext {
 	setStatus(key: string, text: string | undefined): void;
 
 	/**
-	 * Show a custom component with keyboard focus.
-	 * The factory receives TUI, theme, and a done() callback to close the component.
+	 * Show a custom view with keyboard focus: pi-tui nodes (one root node, which takes focus) or a
+	 * rows object (`{ render(width), handleInput?(data) }`).
+	 * The factory receives the UI host, theme, keybindings, and a done() callback to close the view.
+	 * Matches the interactive controller call shape (same arity as ExtensionUIContext.custom).
 	 * Can be async for fire-and-forget work (don't await the work, just start it).
 	 *
 	 * @param factory - Function that creates the component. Call done() when finished.
@@ -104,26 +115,25 @@ export interface HookUIContext {
 	 *
 	 * @example
 	 * // Sync factory
-	 * const result = await ctx.ui.custom((tui, theme, done) => {
-	 *   const component = new MyComponent(tui, theme);
-	 *   component.onFinish = (value) => done(value);
-	 *   return component;
-	 * });
+	 * const result = await ctx.ui.custom((ui, theme, keybindings, done) => (
+	 *   <col onKey={key => (key.id === "escape" ? (done(undefined), true) : false)}>
+	 *     <text spans={[{ t: "Press Esc to close", s: "muted" }]} />
+	 *   </col>
+	 * ));
 	 *
 	 * // Async factory with fire-and-forget work
-	 * const result = await ctx.ui.custom(async (tui, theme, done) => {
-	 *   const loader = new CancellableLoader(tui, theme.fg("accent"), theme.fg("muted"), "Working...");
-	 *   loader.onAbort = () => done(null);
-	 *   doWork(loader.signal).then(done);  // Don't await - fire and forget
-	 *   return loader;
+	 * const result = await ctx.ui.custom(async (ui, theme, keybindings, done) => {
+	 *   doWork().then(done); // Don't await - fire and forget
+	 *   return { render: width => [theme.fg("muted", "Working...")] };
 	 * });
 	 */
 	custom<T>(
 		factory: (
-			tui: TUI,
-			theme: Theme,
+			ui: ExtensionUiHost,
+			theme: ExtensionTheme,
+			keybindings: KeybindingsManager,
 			done: (result: T) => void,
-		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
+		) => ExtensionRender | Promise<ExtensionRender>,
 	): Promise<T>;
 
 	/**
@@ -156,14 +166,9 @@ export interface HookUIContext {
 	): Promise<string | undefined>;
 
 	/**
-	 * Get the current theme for styling text with ANSI codes.
-	 * Use theme.fg() and theme.bg() to style status text.
-	 *
-	 * @example
-	 * const theme = ctx.ui.theme;
-	 * ctx.ui.setStatus("my-hook", theme.fg("success", theme.status.success) + " Ready");
+	 * Get the current theme for styling custom components.
 	 */
-	readonly theme: Theme;
+	readonly theme: ExtensionTheme;
 }
 
 /**
@@ -203,54 +208,10 @@ export interface HookContext {
  * These methods are not available in event handlers because they can cause
  * deadlocks when called from within the agent loop (e.g., tool_call, context events).
  */
-// fallow-ignore-next-line code-duplication
-// Parallel to ExtensionCommandContext: hooks intentionally omit
-// `switchSession`, `reload`, `compact`, and `getContextUsage` — those are
-// safe only from extension command handlers, not from the hook execution
-// context.
-export interface HookCommandContext extends HookContext {
-	/** Wait for the agent to finish streaming */
-	waitForIdle(): Promise<void>;
-
-	/**
-	 * Start a new session, optionally with a setup callback to initialize it.
-	 * The setup callback receives a writable SessionManager for the new session.
-	 *
-	 * @param options.parentSession - Path to parent session for lineage tracking
-	 * @param options.setup - Async callback to initialize the new session (e.g., append messages)
-	 * @returns Object with `cancelled: true` if a hook cancelled the new session
-	 *
-	 * @example
-	 * // Handoff: summarize current session and start fresh with context
-	 * await ctx.newSession({
-	 *   parentSession: ctx.sessionManager.getSessionFile(),
-	 *   setup: async (sm) => {
-	 *     sm.appendMessage({ role: "user", content: [{ type: "text", text: summary }] });
-	 *   }
-	 * });
-	 */
-	newSession(options?: {
-		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
-	}): Promise<{ cancelled: boolean }>;
-
-	/**
-	 * Branch from a specific entry, creating a new session file.
-	 *
-	 * @param entryId - ID of the entry to branch from
-	 * @returns Object with `cancelled: true` if a hook cancelled the branch
-	 */
-	branch(entryId: string): Promise<{ cancelled: boolean }>;
-
-	/**
-	 * Navigate to a different point in the session tree (in-place).
-	 *
-	 * @param targetId - ID of the entry to navigate to
-	 * @param options.summarize - Whether to summarize the abandoned branch
-	 * @returns Object with `cancelled: true` if a hook cancelled the navigation
-	 */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
-}
+// Hooks intentionally omit ExtensionCommandContext's `switchSession`,
+// `reload`, `compact`, and `getContextUsage` — those are safe only from
+// extension command handlers, not from the hook execution context.
+export interface HookCommandContext extends HookContext, SessionControlContext {}
 
 // ============================================================================
 // Session Events (shared with extensions subsystem)
@@ -263,6 +224,8 @@ export type {
 	SessionBeforeSwitchEvent,
 	SessionBeforeTreeEvent,
 	SessionBranchEvent,
+	SessionBranchReason,
+	SessionClearEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionEvent,
@@ -313,76 +276,19 @@ export interface ToolCallEvent {
 	input: Record<string, unknown>;
 }
 
-/**
- * Base interface for tool_result events.
- */
-interface ToolResultEventBase {
-	type: "tool_result";
-	/** Tool call ID */
-	toolCallId: string;
-	/** Tool input parameters */
-	input: Record<string, unknown>;
-	/** Full content array (text and images) */
-	content: (TextContent | ImageContent)[];
-	/** Whether the tool execution was an error */
-	isError?: boolean;
-}
+/** Legacy hooks may omit the success flag; extensions always receive it. */
+type HookToolResult<T extends Shared.ToolResultEvent> = T extends Shared.ToolResultEvent
+	? Omit<T, "isError"> & { isError?: boolean }
+	: never;
 
-/** Tool result event for bash tool */
-export interface BashToolResultEvent extends ToolResultEventBase {
-	toolName: "bash";
-	details: BashToolDetails | undefined;
-}
-
-/** Tool result event for read tool */
-export interface ReadToolResultEvent extends ToolResultEventBase {
-	toolName: "read";
-	details: ReadToolDetails | undefined;
-}
-
-/** Tool result event for edit tool */
-export interface EditToolResultEvent extends ToolResultEventBase {
-	toolName: "edit";
-	details: EditToolDetails | undefined;
-}
-
-/** Tool result event for write tool */
-export interface WriteToolResultEvent extends ToolResultEventBase {
-	toolName: "write";
-	details: undefined;
-}
-
-/** Tool result event for grep tool */
-export interface GrepToolResultEvent extends ToolResultEventBase {
-	toolName: "grep";
-	details: GrepToolDetails | undefined;
-}
-
-/** Tool result event for glob tool */
-export interface GlobToolResultEvent extends ToolResultEventBase {
-	toolName: "glob";
-	details: GlobToolDetails | undefined;
-}
-
-/** Tool result event for custom/unknown tools */
-export interface CustomToolResultEvent extends ToolResultEventBase {
-	toolName: string;
-	details: unknown;
-}
-
-/**
- * Event data for tool_result event.
- * Fired after a tool is executed. Hooks can modify the result.
- * Use toolName to discriminate and get typed details.
- */
-export type ToolResultEvent =
-	| BashToolResultEvent
-	| ReadToolResultEvent
-	| EditToolResultEvent
-	| WriteToolResultEvent
-	| GrepToolResultEvent
-	| GlobToolResultEvent
-	| CustomToolResultEvent;
+export type BashToolResultEvent = HookToolResult<Shared.BashToolResultEvent>;
+export type CustomToolResultEvent = HookToolResult<Shared.CustomToolResultEvent>;
+export type EditToolResultEvent = HookToolResult<Shared.EditToolResultEvent>;
+export type GlobToolResultEvent = HookToolResult<Shared.GlobToolResultEvent>;
+export type GrepToolResultEvent = HookToolResult<Shared.GrepToolResultEvent>;
+export type ReadToolResultEvent = HookToolResult<Shared.ReadToolResultEvent>;
+export type WriteToolResultEvent = HookToolResult<Shared.WriteToolResultEvent>;
+export type ToolResultEvent = HookToolResult<Shared.ToolResultEvent>;
 
 /**
  * Union of all hook event types.
@@ -446,21 +352,6 @@ export type {
  */
 export type HookHandler<E, R = undefined> = (event: E, ctx: HookContext) => Promise<R | void> | R | void;
 
-export interface HookMessageRenderOptions {
-	/** Whether the view is expanded */
-	expanded: boolean;
-}
-
-/**
- * Renderer for hook messages.
- * Hooks register these to provide custom TUI rendering for their message types.
- */
-export type HookMessageRenderer<T = unknown> = (
-	message: HookMessage<T>,
-	options: HookMessageRenderOptions,
-	theme: Theme,
-) => Component | undefined;
-
 /**
  * Command registration options.
  */
@@ -483,6 +374,7 @@ export interface HookAPI {
 	on(event: "session_start", handler: HookHandler<SessionStartEvent>): void;
 	on(event: "session_before_switch", handler: HookHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>): void;
 	on(event: "session_switch", handler: HookHandler<SessionSwitchEvent>): void;
+	on(event: "session_clear", handler: HookHandler<SessionClearEvent>): void;
 	on(event: "session_before_branch", handler: HookHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>): void;
 	on(event: "session_branch", handler: HookHandler<SessionBranchEvent>): void;
 	on(
@@ -584,9 +476,9 @@ export interface HookAPI {
 	logger: typeof PiLogger;
 	/** Injected TypeBox shim (legacy/compat — prefer `arktype`). */
 	typebox: typeof TypeBox;
-	/** Injected optype schema builder for hooks. */
+	/** Injected omptype schema builder for hooks. */
 	arktype: typeof ArkType;
-	/** Injected Zod-compatible optype builder for hooks. */
+	/** Injected Zod-compatible omptype builder for hooks. */
 	zod: typeof zod;
 	/** Injected pi-coding-agent exports */
 	pi: typeof PiCodingAgent;

@@ -3,7 +3,7 @@
 These tests stay at the public-ish surface of `WorkerPool` — they exercise the
 hook registration contextvar that workers use and verify the dispatcher marks
 cancelled events as failed with the documented marker. They do NOT spin up a
-real op subprocess; that's covered by the integration smoke test.
+real omp subprocess; that's covered by the integration smoke test.
 """
 
 from __future__ import annotations
@@ -33,6 +33,13 @@ class _StubSandbox:
     """Sentinel; queue tests don't touch the workspace pool."""
 
     natives_cache = None
+
+    def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
+        del repo, number
+        return False
+
+    def reclaim_all_caches(self) -> int:
+        return 0
 
 
 class _StubGitTransport:
@@ -146,7 +153,7 @@ async def test_dispatch_marks_cancelled_event_failed_with_marker(
     row = _row("d3")
 
     async def fake_dispatch(self: WorkerPool, r: EventRow, *, slot_uid: int | None = None) -> None:
-        # Simulate cancellation hitting mid-task and the op subprocess raising.
+        # Simulate cancellation hitting mid-task and the omp subprocess raising.
         await pool.cancel_event(r.delivery_id)
         raise RuntimeError("subprocess died")
 

@@ -1,19 +1,30 @@
-import type { AgentMessage } from "@openpaths/agent-core";
-import { estimateTokens } from "@openpaths/agent-core/compaction";
-import type { AssistantMessage, ImageContent, TextContent } from "@openpaths/ai";
-import * as AIError from "@openpaths/ai/error";
-import { raceWithSignal } from "@openpaths/ai/utils/abort";
-import { type CursorExecResolvedCarrier, kCursorExecResolved } from "@openpaths/ai/utils/block-symbols";
-import { logger } from "@openpaths/utils";
-import { obfuscateToolArguments } from "../secrets/message-transform";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
+import { isEvalStateContext } from "../eval/state";
+import {
+	collectNativeReplayRegexSecretValues,
+	obfuscateNativeReplay,
+	obfuscateTextBlocks,
+	obfuscateToolArguments,
+} from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { SecretValueSet } from "../secrets/placeholder";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
-	formatToolResultErrorPreview,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
 import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
+import { fingerprintMessage } from "./message-fingerprint";
+
+/** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
+const ADVISOR_RETRY_MAX_DELAY_MS = 30_000;
+const ADVISOR_RETRY_JITTER_RATIO = 0.25;
 
 /**
  * Minimal slice of `Agent` the runtime drives — satisfied by pi-agent-core
@@ -31,16 +42,27 @@ export interface AdvisorAgent {
 	 * turn `Agent.#runLoop` records on its internal state.
 	 */
 	rollbackTo?(count: number): void;
+	/**
+	 * Index in `state.messages` where the latest `prompt()`'s messages begin,
+	 * when maintenance inside the prompt can rewrite the history before it.
+	 * Defaults to the message count taken before the prompt.
+	 */
+	reviewStart?(): number;
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
-	/** Surface one advice note to the primary (enqueues into the session YieldQueue). */
-	enqueueAdvice(note: string, severity?: "nit" | "concern" | "blocker"): void;
 	/** Redact primary transcript bytes before they reach the advisor model. */
 	obfuscator?: SecretObfuscator;
+	/**
+	 * Describe the images of `messages` when the advisor model cannot see them, for
+	 * {@link withImageDescriptions}. Best effort: never rejects.
+	 */
+	prepareImageDescriptions?(messages: AgentMessage[], signal: AbortSignal): Promise<void>;
+	/** `message` with each image the advisor model cannot see replaced by its description. */
+	withImageDescriptions?(message: AgentMessage): AgentMessage;
 	/**
 	 * Pre-prompt context maintenance for the advisor's own append-only context.
 	 * Promotes the advisor model to a larger sibling when its context nears the
@@ -48,9 +70,12 @@ export interface AdvisorRuntimeHost {
 	 * when the advisor must clear its own context before sending the current
 	 * incremental update. The cursor stays at the current primary position: this
 	 * recovery path must never replay the full primary transcript.
+	 *
+	 * Takes the pending update as a message rather than a token count: sizing it
+	 * needs the advisor model's tokenizer, which the host owns.
 	 * Optional: hosts that omit it get no proactive maintenance.
 	 */
-	maintainContext?(incomingTokens: number, signal: AbortSignal): Promise<boolean>;
+	maintainContext?(incoming: AgentMessage, signal: AbortSignal): Promise<boolean>;
 	/**
 	 * Called immediately before each `agent.prompt(batch)` cycle. Lets the host
 	 * clear per-update advisor state and apply the in-progress delivery policy.
@@ -74,14 +99,27 @@ export interface AdvisorRuntimeHost {
 	): Promise<boolean | undefined> | boolean | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
+	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
+	onTurnAbandoned?(): void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
 	notifyFailure?(error: unknown): void;
-	/** Signal that the advisor paused on a quota/rate-limit after host-level
-	 *  recovery (credential switch, fallback chain) declined. Cleared only by
-	 *  an explicit reset (`/new`, config rebuild, session restart). */
+	/** Signal that the advisor paused on a quota/rate-limit after host-level recovery declined. */
 	notifyQuotaExhausted?(): void;
+	/** Watch for an available credential while quota-paused. Return the watcher cleanup. */
+	watchQuotaRecovery?(resume: () => void): () => void;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
 	getModelIdentity?(): string;
+	/** Called once the runtime finishes draining its review backlog (or
+	 *  hard-stops), so the host can repaint UI that reflects whether the
+	 *  advisor is still going to comment on the current yield. */
+	notifyIdle?(): void;
+	/**
+	 * Whether primary assistant thinking blocks (`_thinking:_`) are included in
+	 * deltas rendered for this advisor. Defaults to `true`. Setting `false`
+	 * runs the advisor in evidence-only mode (actions, tool I/O, and outputs
+	 * without the primary model's chain-of-thought).
+	 */
+	includeReasoning?: boolean;
 }
 
 /**
@@ -125,55 +163,42 @@ const ADVISOR_OUTPUT_ONLY_HAZARDS: readonly AdvisorOutputHazard[] = [
 ];
 
 /**
- * Replaces an advisor assistant turn that requested unavailable tools or generated
- * output-only destructive directives with a sanitized error before dispatch.
+ * Replaces an advisor assistant turn that generated output-only destructive
+ * directives with a sanitized error before dispatch.
  *
  * The agent loop records assistant turns before dispatching tools. Without this
- * pre-dispatch rewrite, an advisor hallucination can leave unrelated text in the
- * advisor transcript even though the action itself never executes.
+ * pre-dispatch rewrite, a hazardous advisor turn would stay in the advisor
+ * transcript as model-visible context. Calls to tools the advisor was not
+ * granted are not a quarantine matter: the loop answers them with a
+ * self-correcting `Tool <name> not found` result.
+ *
+ * `sourceText` may be a thunk; it is resolved at most once, synchronously, and
+ * only when generated text matches a hazard, so the common clean turn never
+ * builds the provenance string.
  */
 export function quarantineAdvisorUnsafeOutput(
 	message: AssistantMessage,
-	availableToolNames: ReadonlySet<string>,
-	sourceText = "",
+	sourceText: string | (() => string) = "",
 ): string | undefined {
 	const reasons: string[] = [];
-	const unavailableToolNames = new Set<string>();
 	const generatedParts: string[] = [];
 	for (const block of message.content) {
-		// Cursor exec-channel native blocks (bash/read/grep/...) are stamped
-		// kCursorExecResolved: they already ran server-side through the
-		// advisor-scoped CursorExecHandlers bridge, which rejects ungranted
-		// tools in-band ("Tool not available") and lets the model self-correct.
-		// Quarantining them would discard the legitimate advise emitted in the
-		// same turn (issue #5900). The scoped bridge is the grant gate here, not
-		// this pre-dispatch check.
-		if (
-			block.type === "toolCall" &&
-			!availableToolNames.has(block.name) &&
-			(block as CursorExecResolvedCarrier)[kCursorExecResolved] !== true
-		) {
-			unavailableToolNames.add(block.name);
-		}
 		if (block.type === "toolCall" && block.name === "advise" && typeof block.arguments.note === "string") {
 			generatedParts.push(block.arguments.note);
 		}
 		if (block.type === "text") generatedParts.push(block.text);
-	}
-	if (unavailableToolNames.size > 0) {
-		const names = [...unavailableToolNames].sort();
-		const toolLabel = names.length === 1 ? "tool" : "tools";
-		reasons.push(`requested unavailable ${toolLabel} ${names.join(", ")}`);
 	}
 
 	const generatedText = generatedParts.join("\n");
 	if (generatedText) {
 		const labels: string[] = [];
 		const matchedLabels: string[] = [];
+		let resolvedSource: string | undefined;
 		for (const hazard of ADVISOR_OUTPUT_ONLY_HAZARDS) {
 			if (!hazard.pattern.test(generatedText)) continue;
 			matchedLabels.push(hazard.label);
-			if (!hazard.pattern.test(sourceText)) labels.push(hazard.label);
+			resolvedSource ??= typeof sourceText === "string" ? sourceText : sourceText();
+			if (!hazard.pattern.test(resolvedSource)) labels.push(hazard.label);
 		}
 		// A transcript can quote a destructive command while the advisor turns it
 		// into a new instruction. The output-only override remains sufficient
@@ -243,8 +268,16 @@ interface PendingDelta {
 	overflowRecovery?: boolean;
 }
 
+/** Updates a review cadence captured but has not sent, and the primary cursor they end at. */
+export interface AdvisorHeldUpdates {
+	readonly cursor: number;
+	readonly deltas: readonly PendingDelta[];
+}
+
 interface CatchupWaiter {
 	threshold: number;
+	/** Stay parked while a failed turn is retried or recovered via the host's fallback chain. */
+	waitThroughRecovery: boolean;
 	finish: (caughtUp: boolean) => void;
 	timer?: NodeJS.Timeout;
 }
@@ -252,45 +285,6 @@ interface CatchupWaiter {
 interface DeliveredMessage {
 	message: AgentMessage;
 	fingerprint: bigint | undefined;
-}
-
-function fingerprintMessage(message: AgentMessage): bigint | undefined {
-	try {
-		// Field-selective fingerprint: hash every top-level field the advisor
-		// renderer actually reads (mirrors AppendOnlyContextManager.#messageDigest,
-		// issue #3406). Unrendered metadata (timestamp, usage, provider internals)
-		// churns on provider round-trips and would otherwise trigger a full
-		// transcript replay for a no-op change. Rendered fields (from
-		// session-history-format.ts): role, content, customType, display, isError,
-		// toolResult: cancelled/exitCode/output, custom: details, plus the
-		// execution/branch/compaction/file-mention fields the formatter reads:
-		// excludeFromContext, command (bashExecution), code (pythonExecution),
-		// summary + fromId (branch/compaction), files (fileMention).
-		const m = message as unknown as Record<string, unknown>;
-		const payload = JSON.stringify({
-			r: m.role ?? null,
-			c: m.content ?? null,
-			toolCallId: m.toolCallId ?? null,
-			toolName: m.toolName ?? null,
-			err: m.isError ?? null,
-			ct: m.customType ?? null,
-			disp: m.display ?? null,
-			cancel: m.cancelled ?? null,
-			exit: m.exitCode ?? null,
-			out: m.output ?? null,
-			det: m.details ?? null,
-			xfc: m.excludeFromContext ?? null,
-			cmd: m.command ?? null,
-			code: m.code ?? null,
-			sum: m.summary ?? null,
-			from: m.fromId ?? null,
-			files: m.files ?? null,
-		});
-		if (payload === undefined) return undefined;
-		return Bun.hash.wyhash(payload);
-	} catch {
-		return undefined;
-	}
 }
 
 export class AdvisorRuntime {
@@ -318,11 +312,21 @@ export class AdvisorRuntime {
 	/** Incremented whenever the advisor loses context so queued raw deltas are re-rendered against fresh dedupe state. */
 	#renderRevision = 0;
 	/** Regex secret values observed in primary deltas and retained until advisor context resets. */
-	#advisorRegexSecretValues = new Set<string>();
+	#advisorRegexSecretValues = new SecretValueSet();
 	#pending: PendingDelta[] = [];
+	/**
+	 * Deltas captured at boundaries the review cadence skipped. Their cursor
+	 * span already counts as delivered (so in-place prunes realign instead of
+	 * resetting); the next dispatch sends them ahead of its own delta.
+	 */
+	#held: PendingDelta[] = [];
 	#busy = false;
 	#sessionTransitionPaused = false;
 	#promptInFlight: Promise<void> | undefined;
+	/** True while the drain awaits batch collection (context maintenance). */
+	#collecting = false;
+	/** Set by {@link supersede} for the batch collecting or in flight: it is held, not reviewed. */
+	#superseded = false;
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
 	#consecutiveFailures = 0;
@@ -337,8 +341,9 @@ export class AdvisorRuntime {
 	 * terminal turn ends the cascade, or on reset, so a later refusal starts fresh.
 	 */
 	readonly #refusalModelsTried = new Set<string>();
+	readonly #configuredIncludeThinking: boolean;
 	/** Whether primary reasoning is included in advisor deltas for the current model. */
-	#includeThinking = true;
+	#includeThinking: boolean;
 	#modelIdentity: string | undefined;
 	/** Completed 3-failure backlog-drop cycles since the last success/reset. */
 	#droppedBacklogs = 0;
@@ -350,6 +355,13 @@ export class AdvisorRuntime {
 	 * explicit {@link reset} (config rebuild, /new, session restart).
 	 */
 	#halted = false;
+	/**
+	 * Whether the runtime has completed at least one review (a drain batch that
+	 * ended in a successful advisor turn). Gates {@link yielded} so the
+	 * status-line eye stays open until a review actually completes — a fresh
+	 * runtime with an empty backlog has not "finished" anything yet.
+	 */
+	#hasReviewed = false;
 	/** True from the moment an advisor turn fails until one succeeds (or an
 	 *  explicit reset/seed). While set, {@link waitForCatchup} resolves
 	 *  immediately: the primary agent NEVER parks on a failing advisor. */
@@ -362,19 +374,32 @@ export class AdvisorRuntime {
 	 *  being retried/requeued into the post-reset conversation. */
 	#epoch = 0;
 	disposed = false;
-	/** Quota/rate-limit pause state. When `true`, the advisor stops processing
-	 *  turns and drops new deltas until an explicit {@link reset} clears it
-	 *  (triggered by `/new`, config rebuild, or session restart). There is no
-	 *  timer-based auto-resume: provider quota windows (5h/7d) are far longer
-	 *  than any reasonable timer, and premature retries waste calls and
-	 *  re-trigger the same error. */
+	/** Keep the failed batch queued until credential recovery or an explicit reset. */
 	#quotaExhausted = false;
+	#stopWatchingQuotaRecovery: (() => void) | undefined;
 
 	constructor(
 		private readonly agent: AdvisorAgent,
 		private readonly host: AdvisorRuntimeHost,
 		private readonly retryDelayMs = 1000,
-	) {}
+	) {
+		this.#configuredIncludeThinking = host.includeReasoning !== false;
+		this.#includeThinking = this.#configuredIncludeThinking;
+	}
+
+	/**
+	 * Sleep before re-prompting after consecutive failure `attempt` (1-based): `retryDelayMs`
+	 * doubled per failure with downward jitter, raised to a provider retry hint
+	 * (`Retry-After`, `retry-after-ms=…`) carried in the error text. A fixed 1 s retry kept a
+	 * rate-limited router saturated while several sessions retried in lockstep.
+	 */
+	#retryDelayFor(attempt: number, failureText: string): number {
+		if (this.retryDelayMs <= 0) return 0;
+		const backoff = Math.min(this.retryDelayMs * 2 ** (attempt - 1), ADVISOR_RETRY_MAX_DELAY_MS);
+		const jittered = backoff * (1 - Math.random() * ADVISOR_RETRY_JITTER_RATIO);
+		const hint = extractRetryHint(undefined, failureText);
+		return hint === undefined ? jittered : Math.max(jittered, Math.min(hint, ADVISOR_RETRY_MAX_DELAY_MS));
+	}
 
 	get backlog(): number {
 		return this.#backlog;
@@ -389,6 +414,22 @@ export class AdvisorRuntime {
 	get halted(): boolean {
 		return this.#halted;
 	}
+	/**
+	 * True once the runtime has completed at least one review and has no queued
+	 * or in-flight review work left, or has hard-stopped (halted/quota-paused/
+	 * disposed): the advisor is not going to add any more comments until a new
+	 * primary turn (or an explicit reset). A fresh runtime that has never
+	 * reviewed anything is NOT yielded — the eye stays open until the first
+	 * review completes. Drives the status-line closed-eye state.
+	 */
+	get yielded(): boolean {
+		return (
+			this.disposed ||
+			this.#quotaExhausted ||
+			this.#halted ||
+			(this.#hasReviewed && !this.#busy && this.#backlog === 0 && this.#pending.length === 0)
+		);
+	}
 
 	/**
 	 * Called after each primary turn ends. Renders the incremental delta and
@@ -399,8 +440,11 @@ export class AdvisorRuntime {
 	 *   steps will follow). The rendered heading is tagged `[in progress]` so the
 	 *   advisor knows to withhold critique on partial work. The flag is carried on
 	 *   the delta and forwarded to the reprime path so it is never silently dropped.
+	 * @param opts.dispatch - `false` when review cadence skips this boundary: the
+	 *   delta is still captured now, as the primary saw it, and held until the
+	 *   next dispatching boundary sends every held delta as one review.
 	 */
-	onTurnEnd(messages?: AgentMessage[], opts?: { willContinue?: boolean }): void {
+	onTurnEnd(messages?: AgentMessage[], opts?: { willContinue?: boolean; dispatch?: boolean }): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
 		const all = messages ?? this.host.snapshotMessages();
 		this.#latestMessages = all;
@@ -409,10 +453,13 @@ export class AdvisorRuntime {
 		// #renderDelta advances the cursor/prefix/dedup state before formatting
 		// can throw; snapshot them so a formatter bug loses NOTHING — the next
 		// turn re-renders this delta (a prefix change mid-render self-heals via
-		// the fingerprint scan, at worst costing one full replay).
+		// the fingerprint scan, at worst costing one full replay). Snapshots are
+		// by reference: #renderDelta only appends to the live prefix (or swaps in
+		// a fresh array on reset), and reset swaps in a fresh #seenContext map.
 		const cursorBefore = this.#lastCount;
-		const prefixBefore = this.#deliveredPrefix.slice();
-		const seenBefore = [...this.#seenContext];
+		const prefixBefore = this.#deliveredPrefix;
+		const prefixLengthBefore = prefixBefore.length;
+		const seenBefore = this.#seenContext;
 		try {
 			rendered = this.#renderDelta(all, wip);
 		} catch (err) {
@@ -420,55 +467,157 @@ export class AdvisorRuntime {
 			// turn-end callback: the advisor skips this delta and stops gating
 			// the catch-up wait until a turn succeeds.
 			this.#lastCount = cursorBefore;
+			prefixBefore.length = prefixLengthBefore;
 			this.#deliveredPrefix = prefixBefore;
-			this.#seenContext.clear();
-			for (const [key, value] of seenBefore) this.#seenContext.set(key, value);
+			this.#seenContext = seenBefore;
 			this.#failing = true;
-			this.#wakeAllWaiters();
+			this.#releaseFailureWaiters();
 			logger.warn("advisor delta render failed", { err: String(err) });
 		}
-		if (rendered) {
-			this.#pending.push({ ...rendered, turns: 1 });
-			this.#backlog++;
-			this.#notifyWaiters();
-			void this.#drain();
+		if (opts?.dispatch === false) {
+			if (!rendered) return;
+			// The batch renders from `rawMessages` only when a later boundary
+			// dispatches it, after the primary's per-turn prune may have elided
+			// these tool results in place. Detach the held copies so the review
+			// sees what the primary saw at this boundary.
+			this.#held.push({ ...rendered, rawMessages: rendered.rawMessages.map(message => ({ ...message })), turns: 1 });
+			return;
 		}
+		this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
+	}
+
+	/**
+	 * Send every held delta as one review without capturing a new boundary.
+	 * Headless callers flush before draining, so a final yield the review
+	 * cadence skipped is still reviewed before disposal.
+	 */
+	flushHeld(): void {
+		if (this.disposed || this.#quotaExhausted || this.#halted) return;
+		this.#dispatch(undefined);
+	}
+
+	/**
+	 * Cancel every review of the work captured so far that has not judged it:
+	 * queued, collecting, or in flight (its advisor turn is aborted and rolled
+	 * back, so it emits nothing). `keepInFlight` spares the review in flight —
+	 * the one whose verdict is being delivered. Cancelled deltas return to held,
+	 * so the next dispatching boundary reviews them together with newer work.
+	 * Returns whether a review was cancelled.
+	 */
+	supersede(keepInFlight = false): boolean {
+		const inFlight = !keepInFlight && (this.#collecting || this.#promptInFlight !== undefined);
+		if (!inFlight && this.#pending.length === 0) return false;
+		this.#backlog = Math.max(0, this.#backlog - this.#pending.reduce((sum, delta) => sum + delta.turns, 0));
+		this.#held = [
+			...this.#pending.map(delta => ({ ...delta, turns: 1, overflowRecovery: undefined })),
+			...this.#held,
+		];
+		this.#pending = [];
+		if (inFlight) {
+			this.#superseded = true;
+			try {
+				this.agent.abort("advisor review superseded");
+			} catch {}
+		}
+		this.#notifyWaiters();
+		return true;
+	}
+
+	/** Hold a superseded batch ahead of everything captured after it. */
+	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
+		this.#superseded = false;
+		this.#backlog = Math.max(0, this.#backlog - turns);
+		this.#held.unshift({
+			text,
+			rawMessages: rawMessages.map(message => ({ ...message })),
+			renderRevision: this.#renderRevision,
+			turns: 1,
+			wip,
+		});
+		this.#notifyWaiters();
+	}
+
+	/**
+	 * Detach captured-but-unsent updates so a replacement runtime reviews them
+	 * ({@link adoptHeld}); `undefined` when the cadence holds nothing.
+	 */
+	releaseHeld(): AdvisorHeldUpdates | undefined {
+		if (this.#held.length === 0) return undefined;
+		const held: AdvisorHeldUpdates = { cursor: this.#lastCount, deltas: this.#held };
+		this.#held = [];
+		return held;
+	}
+
+	/**
+	 * Resume at a replaced runtime's cursor with its held updates queued ahead
+	 * of this runtime's next dispatch, instead of seeding past them.
+	 */
+	adoptHeld(held: AdvisorHeldUpdates): void {
+		this.seedTo(held.cursor);
+		this.#held = [...held.deltas];
+	}
+
+	/** Queue held deltas plus `latest` as ONE review: one backlog unit, however many updates it carries. */
+	#dispatch(latest: PendingDelta | undefined): void {
+		const parts = latest ? [...this.#held, latest] : this.#held;
+		this.#held = [];
+		if (parts.length === 0) return;
+		const last = parts[parts.length - 1]!;
+		this.#pending.push(
+			parts.length === 1
+				? last
+				: {
+						text: parts.map(part => part.text).join("\n\n"),
+						rawMessages: parts.flatMap(part => part.rawMessages),
+						// Revisions only grow; the oldest part decides whether the drain re-renders.
+						renderRevision: Math.min(...parts.map(part => part.renderRevision)),
+						turns: 1,
+						wip: last.wip,
+					},
+		);
+		this.#backlog++;
+		this.#notifyWaiters();
+		void this.#drain();
 	}
 
 	/**
 	 * Wait until the advisor backlog falls below `threshold`.
 	 *
 	 * Returns `false` when the deadline, abort signal, or a runtime failure releases
-	 * the waiter before the requested backlog was drained.
+	 * the waiter before the requested backlog was drained. An omitted `maxMs` waits
+	 * without a wall-clock deadline; abort, failure, and disposal still release it.
+	 *
+	 * By default a failing advisor turn releases the waiter at once, so the primary
+	 * agent never parks on a broken advisor. `waitThroughRecovery` is for callers
+	 * that must observe the outcome of that failure — a headless shutdown drain
+	 * about to dispose the session: the waiter stays parked while the runtime
+	 * retries or the host switches to a fallback model, and is released only by
+	 * catch-up, the deadline, the signal, or a terminal stop (halt, quota pause,
+	 * reset, session transition, dispose).
 	 */
-	waitForCatchup(maxMs: number, threshold: number, signal?: AbortSignal): Promise<boolean> {
-		if (
-			this.disposed ||
-			signal?.aborted ||
-			this.#backlog < threshold ||
-			this.#quotaExhausted ||
-			this.#halted ||
-			// An advisor mid-failure/retry must NEVER gate the primary agent:
-			// its backlog cannot drain until the retry cycle resolves, and the
-			// primary would otherwise park for the full catch-up budget.
-			this.#failing
-		)
+	waitForCatchup(
+		maxMs: number | undefined,
+		threshold: number,
+		signal?: AbortSignal,
+		options?: { waitThroughRecovery?: boolean },
+	): Promise<boolean> {
+		const waitThroughRecovery = options?.waitThroughRecovery === true;
+		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery))
 			return Promise.resolve(this.#backlog < threshold);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
-		let waiter!: CatchupWaiter;
 		const finish = (caughtUp: boolean): void => {
 			const idx = this.#waiters.indexOf(waiter);
 			if (idx >= 0) this.#waiters.splice(idx, 1);
-			clearTimeout(waiter.timer);
+			if (waiter.timer !== undefined) {
+				clearTimeout(waiter.timer);
+				waiter.timer = undefined;
+			}
 			signal?.removeEventListener("abort", abort);
 			resolve(caughtUp);
 		};
 		const abort = (): void => finish(false);
-		waiter = {
-			threshold,
-			finish,
-			timer: setTimeout(abort, maxMs),
-		};
+		const waiter: CatchupWaiter = { threshold, waitThroughRecovery, finish };
+		if (maxMs !== undefined) waiter.timer = setTimeout(abort, maxMs);
 		this.#waiters.push(waiter);
 		signal?.addEventListener("abort", abort, { once: true });
 		if (signal?.aborted) {
@@ -477,11 +626,35 @@ export class AdvisorRuntime {
 		return promise;
 	}
 
+	/** Whether {@link waitForCatchup} with these arguments would park its caller instead of returning at once. */
+	parksCatchup(threshold: number, signal?: AbortSignal): boolean {
+		return this.#parksCatchup(threshold, signal, false);
+	}
+
+	#parksCatchup(threshold: number, signal: AbortSignal | undefined, waitThroughRecovery: boolean): boolean {
+		return !(
+			this.disposed ||
+			signal?.aborted ||
+			this.#backlog < threshold ||
+			this.#quotaExhausted ||
+			this.#halted ||
+			// A paused runtime cannot drain until the transition resumes; release
+			// every waiter, as `pauseForSessionTransition` does for existing ones.
+			this.#sessionTransitionPaused ||
+			// An advisor mid-failure/retry must NEVER gate the primary agent:
+			// its backlog cannot drain until the retry cycle resolves, and the
+			// primary would otherwise park for the full catch-up budget.
+			(this.#failing && !waitThroughRecovery)
+		);
+	}
+
 	dispose(): void {
 		this.#iterationAbort?.abort("advisor disposed");
 		this.disposed = true;
 		this.#epoch++;
+		this.#clearQuotaRecoveryWatcher();
 		this.#pending = [];
+		this.#held = [];
 		this.#backlog = 0;
 		this.#consecutiveFailures = 0;
 		this.#failureNotified = false;
@@ -493,14 +666,15 @@ export class AdvisorRuntime {
 	}
 
 	#clearSeenContext(): void {
-		this.#seenContext.clear();
+		// Swap rather than clear(): onTurnEnd's render-failure rollback holds the
+		// previous map by reference.
+		this.#seenContext = new Map();
 		this.#seenContextInFlight = undefined;
 		this.#advisorRegexSecretValues.clear();
 		this.#renderRevision++;
 	}
 
 	#clearAdvisorContextAtCurrentCursor(): void {
-		this.#consecutiveFailures = 0;
 		this.#clearSeenContext();
 		try {
 			this.agent.reset();
@@ -522,6 +696,8 @@ export class AdvisorRuntime {
 		this.#lastCount = 0;
 		this.#deliveredPrefix = [];
 		this.#pending = [];
+		this.#held = [];
+		this.#consecutiveFailures = 0;
 		this.#clearAdvisorContextAtCurrentCursor();
 		if (clearBacklog) {
 			this.#backlog = 0;
@@ -543,6 +719,7 @@ export class AdvisorRuntime {
 		if (this.#droppedBacklogs < 3 && !isPermanentAdvisorError(error)) return;
 		this.#halted = true;
 		this.#pending = [];
+		this.#held = [];
 		this.#wakeAllWaiters();
 		logger.warn("advisor halted after repeated failures; use /advisor or reload config to re-enable", {
 			droppedBacklogs: this.#droppedBacklogs,
@@ -575,6 +752,25 @@ export class AdvisorRuntime {
 		if (!this.#quotaExhausted && !this.#halted) void this.#drain();
 	}
 
+	#clearQuotaRecoveryWatcher(): void {
+		const stop = this.#stopWatchingQuotaRecovery;
+		this.#stopWatchingQuotaRecovery = undefined;
+		stop?.();
+	}
+
+	#watchQuotaRecovery(epoch: number): void {
+		this.#stopWatchingQuotaRecovery = this.host.watchQuotaRecovery?.(() => {
+			// A host may signal during registration, while the failed drain still owns
+			// the busy flag. Defer until the latch and watcher are fully installed.
+			queueMicrotask(() => {
+				if (this.disposed || this.#epoch !== epoch || !this.#quotaExhausted) return;
+				this.#clearQuotaRecoveryWatcher();
+				this.#quotaExhausted = false;
+				void this.#drain();
+			});
+		});
+	}
+
 	/**
 	 * Re-prime the advisor after a history rewrite (compaction, session
 	 * switch/resume, branch). Clears the advisor's own (non-persisted) context
@@ -589,9 +785,14 @@ export class AdvisorRuntime {
 		// inferring it from payload markers after the fact.
 		this.#iterationAbort?.abort("advisor reset");
 		this.#epoch++;
+		this.#clearQuotaRecoveryWatcher();
 		this.#sessionTransitionPaused = false;
 		this.#quotaExhausted = false;
 		this.#halted = false;
+		// A re-primed advisor has not reviewed the (new) conversation yet — drop
+		// the latch so the eye stays open until the first post-reset review, and
+		// so an aborted prior drain cannot emit a stale advisor_yielded.
+		this.#hasReviewed = false;
 		this.#failing = false;
 		this.#droppedBacklogs = 0;
 		this.#consecutiveQuarantines = 0;
@@ -613,6 +814,7 @@ export class AdvisorRuntime {
 			fingerprint: fingerprintMessage(message),
 		}));
 		this.#pending = [];
+		this.#held = [];
 		this.#backlog = 0;
 		this.#consecutiveFailures = 0;
 		this.#failing = false;
@@ -622,11 +824,53 @@ export class AdvisorRuntime {
 		this.#wakeAllWaiters();
 	}
 
+	/**
+	 * Re-align the delivered prefix with the primary transcript after an
+	 * in-place rewrite the advisor's own context already covers (the primary's
+	 * per-turn prune). Unlike {@link reset} nothing is cleared or replayed: the
+	 * stored identities are refreshed, so the next delta's prefix check compares
+	 * against the rewritten messages instead of stale pre-rewrite fingerprints.
+	 *
+	 * Positional: delivered slot i is re-pointed at current message i when the
+	 * two render the same, or when current i is the same tool result elided in
+	 * place (`prunedAt`). Delivered `eval-state-context` messages are skipped:
+	 * every display-context rebuild re-appends a fresh one at the tail, so the
+	 * old slot moving is not a rewrite (the fresh copy is delivered as new).
+	 * All or nothing: if any slot fails to align, or the current transcript is
+	 * shorter than the delivered prefix, nothing changes and the next delta's
+	 * prefix check resets the advisor exactly as it would have without a rebase.
+	 */
+	rebaseDeliveredPrefix(reason: string): void {
+		if (this.disposed) return;
+		const all = this.host.snapshotMessages();
+		const rebased: DeliveredMessage[] = [];
+		for (const delivered of this.#deliveredPrefix) {
+			const message = delivered.message;
+			if (isEvalStateContext(message)) continue;
+			const current = all[rebased.length];
+			if (current === undefined) return;
+			const fingerprint = fingerprintMessage(current);
+			const prunedInPlace =
+				current.role === "toolResult" &&
+				current.prunedAt !== undefined &&
+				message.role === "toolResult" &&
+				message.toolCallId === current.toolCallId;
+			if (fingerprint === undefined || (fingerprint !== delivered.fingerprint && !prunedInPlace)) return;
+			rebased.push({ message: current, fingerprint });
+		}
+		this.#deliveredPrefix = rebased;
+		this.#lastCount = rebased.length;
+		// A quarantine re-prime replays `#latestMessages`; keep it on the rewritten
+		// transcript so the replay does not resurrect pre-prune tool output.
+		this.#latestMessages = all;
+		logger.debug("advisor delivered prefix rebased", { reason, lastCount: this.#lastCount });
+	}
+
 	#syncModelIdentity(): void {
 		const identity = this.host.getModelIdentity?.();
 		if (identity === undefined || identity === this.#modelIdentity) return;
 		this.#modelIdentity = identity;
-		this.#includeThinking = true;
+		this.#includeThinking = this.#configuredIncludeThinking;
 	}
 
 	// Candidate 4 (multi-message split): render the Session update as MULTIPLE
@@ -642,11 +886,11 @@ export class AdvisorRuntime {
 	 * Shared obfuscation side effects for BOTH render paths (single-block
 	 * {@link #renderPreparedDelta} and multi-message
 	 * {@link #formatRawDeltaMessageChunks}): collect regex secret values from
-	 * primary-context custom messages and the rendered markdown, scrub the
-	 * advisor's own history, and refresh pending placeholder prefixes when new
-	 * secrets appear. Returns whether new secret values were discovered.
-	 * Idempotent across the two calls one drain makes for the same prepared
-	 * list: the second call discovers nothing new and skips the strip.
+	 * primary-context custom messages, rendered markdown and native advisor history
+	 * before scrubbing that history, then refresh pending placeholder prefixes.
+	 * Returns whether new secret values were discovered.
+	 * Idempotent when one drain calls it again for the same prepared list (the
+	 * single-block fallback/requeue render): nothing new is discovered.
 	 */
 	#collectAdvisorSecrets(obfuscator: SecretObfuscator, delta: AgentMessage[], renderedMd: string): boolean {
 		let discoveredNewRegexSecretValue = false;
@@ -657,6 +901,15 @@ export class AdvisorRuntime {
 				discoveredNewRegexSecretValue = true;
 			}
 		};
+		const addTextualContent = (content: TextualContent): void => {
+			if (typeof content === "string") {
+				addRegexValues(content);
+				return;
+			}
+			for (const block of content) {
+				if (block.type === "text") addRegexValues(block.text);
+			}
+		};
 		for (const message of delta) {
 			if (
 				message.role === "custom" &&
@@ -665,16 +918,25 @@ export class AdvisorRuntime {
 			) {
 				addRegexValues(message.content);
 			}
+			if (message.role === "toolResult") addTextualContent(message.content as TextualContent);
 		}
 		addRegexValues(renderedMd);
-		scrubAdvisorHistory(obfuscator, this.agent.state.messages, this.#advisorRegexSecretValues);
+		discoveredNewRegexSecretValue =
+			scrubAdvisorHistory(obfuscator, this.agent.state.messages, this.#advisorRegexSecretValues) ||
+			discoveredNewRegexSecretValue;
 		if (discoveredNewRegexSecretValue) {
-			this.#pending = this.#pending.map(delta => ({
-				...delta,
-				text: obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(delta.text, this.#advisorRegexSecretValues),
-			}));
+			this.#refreshPendingSecretPrefixes(obfuscator);
 		}
 		return discoveredNewRegexSecretValue;
+	}
+
+	#refreshPendingSecretPrefixes(obfuscator: SecretObfuscator): void {
+		const strip = (delta: PendingDelta): PendingDelta => ({
+			...delta,
+			text: obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(delta.text, this.#advisorRegexSecretValues),
+		});
+		this.#pending = this.#pending.map(strip);
+		this.#held = this.#held.map(strip);
 	}
 
 	/**
@@ -698,7 +960,11 @@ export class AdvisorRuntime {
 	// Each chunk is delivered as its own user AgentMessage via a SINGLE
 	// Agent.prompt(AgentMessage[]) call, so the advisor model still runs ONCE
 	// per update (no per-message assistant turns).
-	#formatRawDeltaMessageChunks(preparedMessages: AgentMessage[], wip = false): AgentMessage[] | null {
+	#formatRawDeltaMessageChunks(
+		preparedMessages: AgentMessage[],
+		wip = false,
+		includeThinking = this.#includeThinking,
+	): AgentMessage[] | null {
 		// Consumes the ALREADY-prepared view from #prepareBatch: advisor custom
 		// messages are filtered and primary-context dedup is applied there, so
 		// splitting here never double-folds or leaks hidden messages.
@@ -706,16 +972,15 @@ export class AdvisorRuntime {
 		if (delta.length === 0) return null;
 
 		const obfuscator = this.host.obfuscator;
+		const secrets = obfuscator?.hasSecrets() ? obfuscator : undefined;
 		// Side effects the pure renderer cannot own: collect secrets, scrub the
 		// advisor's own history and refresh pending placeholder prefixes (shared
-		// helper — see #collectAdvisorSecrets; idempotent for this drain's
-		// single-block pass over the same prepared list).
-		const probeMd = formatSessionHistoryMarkdown(delta, {
-			...ADVISOR_RENDER_OPTIONS,
-			includeThinking: this.#includeThinking,
-		});
-		if (obfuscator?.hasSecrets()) {
-			this.#collectAdvisorSecrets(obfuscator, delta, probeMd);
+		// helper — see #collectAdvisorSecrets). This is the dispatch path's
+		// collection site; the single-block text is rendered only on fallback or
+		// requeue, where a repeat collection over the same list is idempotent.
+		if (secrets) {
+			const probeMd = formatSessionHistoryMarkdown(delta, { ...ADVISOR_RENDER_OPTIONS, includeThinking });
+			this.#collectAdvisorSecrets(secrets, delta, probeMd);
 		}
 
 		// Message-level obfuscation mirrors the old #formatRawDelta path EXACTLY:
@@ -723,15 +988,14 @@ export class AdvisorRuntime {
 		// structured fields), because the old path's contract is whole-delta text
 		// obfuscation as the final pass. Expanding to every role would mint
 		// different placeholders and break byte-equivalence with the old render.
-		const renderDelta = obfuscator?.hasSecrets() ? this.#obfuscatePrimaryContextMessages(obfuscator, delta) : delta;
+		const renderDelta = secrets ? this.#obfuscatePrimaryContextMessages(secrets, delta) : delta;
 
-		const chunks = renderAdvisorDeltaChunks(renderDelta, {
+		return renderAdvisorDeltaChunks(renderDelta, {
 			wip,
-			includeThinking: this.#includeThinking,
-			obfuscator: obfuscator?.hasSecrets() ? obfuscator : undefined,
+			includeThinking,
+			obfuscator: secrets,
 			advisorRegexSecretValues: this.#advisorRegexSecretValues,
 		});
-		return chunks;
 	}
 
 	#formatRawDelta(rawMessages: AgentMessage[], wip = false, updateSeenContext = true): string | null {
@@ -739,7 +1003,8 @@ export class AdvisorRuntime {
 			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
 			.map(message =>
 				updateSeenContext ? this.#dedupContextMessage(message) : this.#dedupContextMessageReadOnly(message),
-			);
+			)
+			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 		return this.#renderPreparedDelta(delta, wip);
 	}
 
@@ -766,20 +1031,25 @@ export class AdvisorRuntime {
 	 * via #prepareBatch get byte-identical batch text to what the multi-message
 	 * split consumes.
 	 */
-	#renderPreparedDelta(preparedMessages: AgentMessage[], wip = false): string | null {
+	#renderPreparedDelta(
+		preparedMessages: AgentMessage[],
+		wip = false,
+		includeThinking = this.#includeThinking,
+	): string | null {
 		const delta = preparedMessages;
 		if (delta.length === 0) return null;
 		const obfuscator = this.host.obfuscator;
 		let md = formatSessionHistoryMarkdown(delta, {
 			...ADVISOR_RENDER_OPTIONS,
-			includeThinking: this.#includeThinking,
+			includeThinking,
 		});
 		if (!md.trim()) return null;
 		if (obfuscator?.hasSecrets()) {
 			this.#collectAdvisorSecrets(obfuscator, delta, md);
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
-				includeThinking: this.#includeThinking,
+				includeThinking,
+				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
 		}
@@ -821,7 +1091,7 @@ export class AdvisorRuntime {
 					const newMsg: Record<string, unknown> = current as unknown as Record<string, unknown>;
 					const differingFields: string[] = [];
 					for (const key of new Set([...Object.keys(oldMsg), ...Object.keys(newMsg)])) {
-						if (JSON.stringify(oldMsg[key]) !== JSON.stringify(newMsg[key])) differingFields.push(key);
+						if (!Bun.deepEquals(oldMsg[key], newMsg[key])) differingFields.push(key);
 					}
 					logger.debug("advisor delivered prefix changed", { index: i, role: newMsg.role, differingFields });
 				} catch {}
@@ -879,8 +1149,20 @@ export class AdvisorRuntime {
 	}
 
 	#wakeAllWaiters(): void {
-		for (const w of [...this.#waiters]) {
+		for (const w of Array.from(this.#waiters)) {
 			w.finish(false);
+		}
+	}
+
+	/**
+	 * Release waiters that must not park on a failing advisor. Recovery-aware
+	 * waiters stay parked: the failed batch is retried or recovered, and either
+	 * outcome still reaches them through {@link #notifyWaiters} (drained or
+	 * dropped batch) or {@link #wakeAllWaiters} (terminal stop).
+	 */
+	#releaseFailureWaiters(): void {
+		for (const w of Array.from(this.#waiters)) {
+			if (!w.waitThroughRecovery) w.finish(false);
 		}
 	}
 
@@ -944,7 +1226,8 @@ export class AdvisorRuntime {
 		recoveringOverflow: boolean,
 		signal: AbortSignal,
 	): Promise<{
-		batch: string | null;
+		/** Coalesced preview text; the fallback when the prepared view renders nothing. */
+		batchText: string;
 		rawMessages: AgentMessage[];
 		preparedMessages: AgentMessage[];
 		finalTurns: number;
@@ -962,16 +1245,28 @@ export class AdvisorRuntime {
 		for (let round = 0; round < MAX_COALESCE_ROUNDS; round++) {
 			if (this.#sessionTransitionPaused) break;
 			if (this.host.maintainContext) {
-				const incomingTokens = estimateTokens({ role: "user", content: batchText, timestamp: Date.now() });
 				let shouldResetContext = false;
 				try {
-					shouldResetContext = await this.host.maintainContext(incomingTokens, signal);
+					shouldResetContext = await this.host.maintainContext(
+						{ role: "user", content: batchText, timestamp: Date.now() },
+						signal,
+					);
 				} catch (err) {
 					logger.debug("advisor context maintenance failed", { err: String(err) });
 				}
 				// Epoch guard — a reset/dispose during the maintainContext await
 				// invalidates this batch.
 				if (this.#epoch !== epoch) return null;
+				// Maintenance can commit unseen native plaintext or a snapshot predating
+				// concurrent collisions. Collect before scrubbing and refresh both queues
+				// before another round can send history or the popped batch to compaction.
+				const obfuscator = this.host.obfuscator;
+				if (obfuscator?.hasSecrets()) {
+					if (scrubAdvisorHistory(obfuscator, this.agent.state.messages, this.#advisorRegexSecretValues)) {
+						this.#refreshPendingSecretPrefixes(obfuscator);
+					}
+					batchText = obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(batchText, this.#advisorRegexSecretValues);
+				}
 
 				if (shouldResetContext) {
 					// Once coalescing has begun (round > 0), deltas that arrived during
@@ -999,10 +1294,18 @@ export class AdvisorRuntime {
 						pending: this.#pending.length,
 						backlog: this.#backlog,
 					});
+					// A maintenance re-prime is not a recovery: the batch keeps its strikes, or a batch that
+					// keeps failing and keeps triggering maintenance is retried without end instead of dropped.
 					this.#clearAdvisorContextAtCurrentCursor();
-					const { batch: rerendered, preparedMessages } = this.#prepareBatch(rawMessages, wip, batchText);
+					if (
+						this.host.prepareImageDescriptions &&
+						!(await this.#prepareImageDescriptions(rawMessages, epoch, signal))
+					) {
+						return null;
+					}
+					const preparedMessages = this.#prepareBatch(rawMessages);
 					return {
-						batch: rerendered ?? (batchText || null),
+						batchText,
 						rawMessages,
 						preparedMessages,
 						finalTurns: turns,
@@ -1037,9 +1340,12 @@ export class AdvisorRuntime {
 		// now): filters advisor custom messages and collapses re-injected
 		// primary-context to "(unchanged…)". BOTH the single-block text and the
 		// multi-message split derive from this exact list so they never diverge.
-		const { batch: preparedBatch, preparedMessages } = this.#prepareBatch(rawMessages, wip, batchText);
+		if (this.host.prepareImageDescriptions && !(await this.#prepareImageDescriptions(rawMessages, epoch, signal))) {
+			return null;
+		}
+		const preparedMessages = this.#prepareBatch(rawMessages);
 		return {
-			batch: preparedBatch ?? (batchText || null),
+			batchText,
 			rawMessages,
 			preparedMessages,
 			finalTurns: turns,
@@ -1049,17 +1355,23 @@ export class AdvisorRuntime {
 	}
 
 	/**
-	 * Single dedup+render pass shared by every batch finalization path (normal
-	 * and context-reset). Filters advisor custom messages, collapses re-injected
-	 * primary-context to "(unchanged…)" via #dedupContextMessage, renders the
-	 * single-block batch text from the SAME prepared list the multi-message
-	 * split consumes, so the two views can never diverge.
+	 * The advisor reads history as text: describe the images its model cannot see before the batch is
+	 * rendered. Resolves false when a reset or dispose during the wait invalidated the batch. Without the
+	 * host hook there is nothing to wait for, so the drain keeps its synchronous timing.
 	 */
-	#prepareBatch(
-		rawMessages: AgentMessage[],
-		wip: boolean,
-		fallback: string | null,
-	): { batch: string | null; preparedMessages: AgentMessage[] } {
+	async #prepareImageDescriptions(rawMessages: AgentMessage[], epoch: number, signal: AbortSignal): Promise<boolean> {
+		await this.host.prepareImageDescriptions?.(rawMessages, signal);
+		return this.#epoch === epoch;
+	}
+
+	/**
+	 * Single dedup pass shared by every batch finalization path (normal and
+	 * context-reset). Filters advisor custom messages and collapses re-injected
+	 * primary-context to "(unchanged…)" via #dedupContextMessage. The
+	 * multi-message split and the (lazily rendered) single-block batch text both
+	 * consume this SAME prepared list, so the two views can never diverge.
+	 */
+	#prepareBatch(rawMessages: AgentMessage[]): AgentMessage[] {
 		// Dedup against the LIVE #seenContext (populated by previous turns via
 		// #renderDelta -> #formatRawDelta) so re-injected primary context that
 		// was ALREADY shown collapses to "(unchanged…)", while a FIRST delivery
@@ -1069,11 +1381,10 @@ export class AdvisorRuntime {
 		// turn can restore it (see #rollbackFailedTurn). `??=` keeps the first
 		// snapshot across coalescing re-prepares within one in-flight batch.
 		this.#seenContextInFlight ??= [...this.#seenContext];
-		const preparedMessages = rawMessages
+		return rawMessages
 			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
-			.map(message => this.#dedupContextMessage(message));
-		const batch = this.#renderPreparedDelta(preparedMessages, wip);
-		return { batch: batch ?? fallback, preparedMessages };
+			.map(message => this.#dedupContextMessage(message))
+			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 	}
 
 	#terminalAssistantFailure(snapshot: number): AssistantMessage | undefined {
@@ -1092,6 +1403,13 @@ export class AdvisorRuntime {
 			this.host.notifyFailure?.(error);
 		} catch (notifyErr) {
 			logger.warn("advisor failure notification failed", { err: String(notifyErr) });
+		}
+	}
+	#notifyTurnAbandoned(): void {
+		try {
+			this.host.onTurnAbandoned?.();
+		} catch (err) {
+			logger.debug("advisor onTurnAbandoned hook failed", { err: String(err) });
 		}
 	}
 
@@ -1122,12 +1440,15 @@ export class AdvisorRuntime {
 					delta.renderRevision = this.#renderRevision;
 				}
 				const recoveringOverflow = popped.some(delta => delta.overflowRecovery === true);
+				this.#superseded = false;
+				this.#collecting = true;
 				const result = await this.#collectAndMaintainBatch(
 					epoch,
 					popped,
 					recoveringOverflow,
 					iterationAbort.signal,
 				);
+				this.#collecting = false;
 
 				// Epoch was invalidated during batch collection; restart the loop.
 				if (result === null) continue;
@@ -1137,13 +1458,33 @@ export class AdvisorRuntime {
 					continue;
 				}
 
-				const { batch, rawMessages, preparedMessages, finalTurns, wip, resetContext } = result;
+				const { batchText, rawMessages, preparedMessages, finalTurns, wip, resetContext } = result;
+				if (this.#superseded) {
+					this.#restoreSeenContextInFlight();
+					this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
+					continue;
+				}
+				// The single-block text is only needed when the multi-message split
+				// cannot be used or a failed turn requeues the batch, so render it on
+				// first use (with the thinking policy this batch was prepared under).
+				const batchIncludeThinking = this.#includeThinking;
+				let renderedBatch: string | null | undefined;
+				const renderBatch = (): string | null => {
+					if (renderedBatch === undefined) {
+						renderedBatch =
+							this.#renderPreparedDelta(preparedMessages, wip, batchIncludeThinking) ?? (batchText || null);
+					}
+					return renderedBatch;
+				};
 
-				if (this.disposed || batch === null) {
+				// A non-empty preview is always a usable fallback, so only an empty one
+				// forces the render to learn whether anything is deliverable.
+				if (this.disposed || (!batchText && renderBatch() === null)) {
 					this.#backlog = Math.max(0, this.#backlog - finalTurns);
 					this.#notifyWaiters();
 					continue;
 				}
+				const batch = (): string => renderBatch() ?? batchText;
 
 				let success = false;
 				// Capture the advisor's message count BEFORE the prompt so a failure can
@@ -1153,6 +1494,10 @@ export class AdvisorRuntime {
 				// orphan failures into the next successful run's context.
 				const messageSnapshot = this.agent.state.messages.length;
 				const contextWasFresh = resetContext || recoveringOverflow || messageSnapshot === 0;
+				// Maintenance inside the prompt can rewrite the history before the
+				// review; the agent then reports where the review now begins.
+				let prompted = false;
+				const reviewStart = (): number => (prompted ? this.agent.reviewStart?.() : undefined) ?? messageSnapshot;
 				try {
 					this.host.beginAdvisorUpdate?.(wip);
 					// Candidate 4 (multi-message split): deliver the Session update as
@@ -1163,9 +1508,10 @@ export class AdvisorRuntime {
 					// renderer cannot split (e.g. empty delta). The split is
 					// byte-equivalent to the old single-block render (equivalence
 					// tested), so the advisor sees identical context.
-					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip);
-					const promptInput: string | AgentMessage[] = splitMessages ?? batch;
+					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
+					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
 					const prompt = this.agent.prompt(promptInput);
+					prompted = true;
 					this.#promptInFlight = prompt;
 					try {
 						await prompt;
@@ -1175,6 +1521,7 @@ export class AdvisorRuntime {
 					// Agent.#runLoop catches provider/stream failures internally and
 					// resolves prompt() cleanly with stopReason: "error". Treat that
 					// as a failed turn so endpoint rejections trip the retry path.
+					if (this.#superseded) throw new Error("advisor review superseded");
 					const promptError = this.agent.state.error;
 					if (promptError) throw new Error(promptError);
 					// A content-less stop is a deliberate silent review — the documented
@@ -1182,10 +1529,11 @@ export class AdvisorRuntime {
 					// completes the turn. Sessions can legitimately have nothing to advise
 					// on for any number of consecutive turns, so silence is never warned
 					// about (#5216 did, spamming "Advisor unavailable" at quiet models).
-					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(messageSnapshot));
+					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(reviewStart()));
 					if (turnError) throw turnError;
 					success = true;
 					this.#seenContextInFlight = undefined;
+					this.#hasReviewed = true;
 					this.#failing = false;
 					this.#consecutiveFailures = 0;
 					this.#failureNotified = false;
@@ -1201,8 +1549,13 @@ export class AdvisorRuntime {
 					}
 				} catch (err) {
 					if (this.#sessionTransitionPaused) {
-						this.#rollbackFailedTurn(messageSnapshot);
+						this.#rollbackFailedTurn(reviewStart());
 						this.#pending.unshift(...popped);
+						continue;
+					}
+					if (this.#superseded) {
+						this.#rollbackFailedTurn(reviewStart());
+						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 						continue;
 					}
 					// reset()/dispose() aborts the in-flight prompt; treat it as a
@@ -1211,11 +1564,14 @@ export class AdvisorRuntime {
 					// Release any parked primary-agent waiters IMMEDIATELY — before
 					// the async onTurnError hook or any retry sleep — and refuse new
 					// parks until a turn succeeds. A failing advisor must never hold
-					// the primary on the catch-up gate.
+					// the primary on the catch-up gate. Recovery-aware waiters (the
+					// headless shutdown drain) stay parked so disposal cannot abort
+					// the fallback switch below.
 					this.#failing = true;
-					this.#wakeAllWaiters();
-					const failedMessages = this.agent.state.messages.slice(messageSnapshot);
-					const terminalFailure = this.#terminalAssistantFailure(messageSnapshot);
+					this.#releaseFailureWaiters();
+					const failedStart = reviewStart();
+					const failedMessages = this.agent.state.messages.slice(failedStart);
+					const terminalFailure = this.#terminalAssistantFailure(failedStart);
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
@@ -1234,11 +1590,16 @@ export class AdvisorRuntime {
 						terminalFailureId === undefined ||
 						AIError.retriable(terminalFailureId) ||
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
-					this.#rollbackFailedTurn(messageSnapshot);
+					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
-						if (this.#includeThinking) {
-							this.#includeThinking = false;
+						// Stripping only recovers when it changes what was sent: a batch
+						// without primary reasoning would be resent byte-for-byte and
+						// refused again, so it goes straight to the model fallback.
+						const strippingChangesBatch =
+							this.#includeThinking && this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
+						this.#includeThinking = false;
+						if (strippingChangesBatch) {
 							// Do NOT advance #seenContext here: the requeued batch is
 							// re-deduped by #prepareBatch on the next drain, so a mutation
 							// now would double-fold first-time primary context into
@@ -1288,7 +1649,7 @@ export class AdvisorRuntime {
 							this.#consecutiveFailures = 0;
 							this.#failureNotified = false;
 							this.#pending.unshift({
-								text: batch,
+								text: batch(),
 								rawMessages,
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
@@ -1302,6 +1663,7 @@ export class AdvisorRuntime {
 						// refusal cascade and must be allowed to try the chain again.
 						this.#refusalModelsTried.clear();
 						this.#notifyFailureOnce(err);
+						this.#notifyTurnAbandoned();
 						this.#clearSeenContext();
 						this.#backlog = Math.max(0, this.#backlog - finalTurns);
 						this.#notifyWaiters();
@@ -1332,6 +1694,7 @@ export class AdvisorRuntime {
 						if (this.#consecutiveQuarantines >= MAX_QUARANTINE_RETRIES) {
 							this.#notifyFailureOnce(err);
 							this.#consecutiveQuarantines = 0;
+							this.#notifyTurnAbandoned();
 							this.#resetAdvisorContext(true, true, "quarantine-retry-exhausted");
 							continue;
 						}
@@ -1348,7 +1711,7 @@ export class AdvisorRuntime {
 						this.#consecutiveFailures = 0;
 						this.#failureNotified = false;
 						this.#pending.unshift({
-							text: batch,
+							text: batch(),
 							rawMessages,
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
@@ -1358,17 +1721,16 @@ export class AdvisorRuntime {
 						continue;
 					}
 					if (AIError.isUsageLimit(err)) {
-						// Host recovery (credential switch / fallback chain) declined:
-						// pause on the quota latch instead of burning retries — provider
-						// quota windows (5h/7d) outlast any retry budget. The batch is
-						// requeued and the backlog stays visible so reset() replays it.
+						// Host recovery declined. Keep the failed review queued without
+						// spending more retries until a credential can serve it.
 						logger.warn("advisor quota exhausted", { err: String(err) });
 						this.#quotaExhausted = true;
 						this.#consecutiveFailures = 0;
 						this.#failureNotified = false;
-						this.#clearSeenContext();
+						// Rollback restored the pre-turn dedup state. Preserve it and the
+						// advisor transcript for the retry, just as for immediate recovery.
 						this.#pending.unshift({
-							text: batch,
+							text: batch(),
 							rawMessages,
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
@@ -1376,6 +1738,11 @@ export class AdvisorRuntime {
 							overflowRecovery: recoveringOverflow || undefined,
 						});
 						this.#wakeAllWaiters();
+						try {
+							this.#watchQuotaRecovery(epoch);
+						} catch (watchErr) {
+							logger.warn("advisor quota recovery watcher failed", { err: String(watchErr) });
+						}
 						try {
 							this.host.notifyQuotaExhausted?.();
 						} catch (notifyErr) {
@@ -1386,6 +1753,7 @@ export class AdvisorRuntime {
 					if (!terminalFailureRetriable) {
 						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
 						this.#notifyFailureOnce(err);
+						this.#notifyTurnAbandoned();
 						this.#consecutiveFailures = 0;
 						// The dropped batch may carry primary-context we never delivered; drop
 						// the seen-state too so queued raw deltas re-expand before delivery.
@@ -1393,6 +1761,7 @@ export class AdvisorRuntime {
 						this.#noteDroppedBacklog(err);
 						success = true;
 					} else if (contextOverflow) {
+						this.#consecutiveFailures = 0;
 						this.#clearAdvisorContextAtCurrentCursor();
 						if (contextWasFresh) {
 							// The bounded update cannot fit even with no advisor history. Drop
@@ -1400,6 +1769,7 @@ export class AdvisorRuntime {
 							// deltas remain eligible so one oversized update cannot disable the advisor.
 							logger.warn("advisor update overflowed a fresh context; dropping bounded batch");
 							this.#notifyFailureOnce(err);
+							this.#notifyTurnAbandoned();
 							success = true;
 						} else {
 							// Retry once against the fresh advisor context, using only the same
@@ -1407,7 +1777,7 @@ export class AdvisorRuntime {
 							// Same double-fold guard as the refusal branch: #prepareBatch
 							// re-dedups on retry, so this preview render must not mutate
 							// #seenContext.
-							const recoveryBatch = this.#formatRawDelta(rawMessages, wip, false) ?? batch;
+							const recoveryBatch = this.#formatRawDelta(rawMessages, wip, false) ?? batch();
 							this.#pending.unshift({
 								text: recoveryBatch,
 								rawMessages,
@@ -1423,6 +1793,7 @@ export class AdvisorRuntime {
 						if (this.#consecutiveFailures >= 3) {
 							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
 							this.#notifyFailureOnce(err);
+							this.#notifyTurnAbandoned();
 							this.#consecutiveFailures = 0;
 							// The dropped batch may carry primary-context we never delivered; drop
 							// the seen-state too so queued raw deltas re-expand before delivery.
@@ -1431,18 +1802,22 @@ export class AdvisorRuntime {
 							success = true;
 						} else {
 							this.#pending.unshift({
-								text: batch,
+								text: batch(),
 								rawMessages,
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
-							if (this.retryDelayMs <= 0) {
+							const retryDelayMs = this.#retryDelayFor(
+								this.#consecutiveFailures,
+								`${err instanceof Error ? err.message : String(err)} ${terminalFailure?.errorMessage ?? ""}`,
+							);
+							if (retryDelayMs <= 0) {
 								await Bun.sleep(0);
 							} else {
 								try {
-									await raceWithSignal(Bun.sleep(this.retryDelayMs), iterationAbort.signal);
+									await raceWithSignal(Bun.sleep(retryDelayMs), iterationAbort.signal);
 								} catch (sleepError) {
 									if (!iterationAbort.signal.aborted) throw sleepError;
 								}
@@ -1459,12 +1834,25 @@ export class AdvisorRuntime {
 		} finally {
 			this.#iterationAbort = undefined;
 			this.#busy = false;
+			this.#collecting = false;
+			// Notify on EVERY path that lands the runtime in the yielded state —
+			// not just an empty backlog. The quota branch requeues the failed
+			// batch (backlog/pending stay non-empty) yet `yielded` is true via
+			// the quota latch, and the eye must close without waiting for an
+			// unrelated repaint. Same for halt.
+			if (!this.disposed && this.yielded) {
+				try {
+					this.host.notifyIdle?.();
+				} catch (err) {
+					logger.debug("advisor idle notification failed", { err: String(err) });
+				}
+			}
 		}
 	}
 }
 
 /** Mirrors turn recovery's refusal classification without treating account eligibility as a model refusal. */
-function isClassifierRefusal(message: AssistantMessage): boolean {
+export function isClassifierRefusal(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error") return false;
 	const id = AIError.classifyMessage(message);
 	if (AIError.is(id, AIError.Flag.AccountPolicy)) return false;
@@ -1484,7 +1872,7 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	return new Error("Advisor turn ended without an assistant response");
 }
 
-type TextualContent = string | readonly (TextContent | ImageContent)[];
+type TextualContent = string | readonly UserContentBlock[];
 
 function obfuscateTextualContent(
 	obfuscator: SecretObfuscator,
@@ -1492,38 +1880,7 @@ function obfuscateTextualContent(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): TextualContent {
 	if (typeof content === "string") return obfuscator.obfuscate(content, sharedRegexSecretValues);
-	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
-		if (block.type !== "text") return block;
-		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
-		if (text === block.text) return block;
-		changed = true;
-		return { ...block, text };
-	});
-	return changed ? result : content;
-}
-
-function firstAdvisorToolResultErrorLine(content: TextualContent): string | undefined {
-	if (typeof content === "string") return content.split("\n", 1)[0];
-	const first = content[0];
-	if (first?.type !== "text") return undefined;
-	return first.text.split("\n", 1)[0];
-}
-
-function obfuscateAdvisorToolResultErrorContent(
-	obfuscator: SecretObfuscator,
-	content: TextualContent,
-	sharedRegexSecretValues: ReadonlySet<string>,
-): TextualContent {
-	const firstLine = firstAdvisorToolResultErrorLine(content);
-	if (firstLine === undefined) return content;
-	const preview = formatToolResultErrorPreview(content);
-	const obfuscatedPreview = obfuscator.obfuscate(preview, sharedRegexSecretValues);
-	if (obfuscatedPreview === firstLine) return content;
-	if (typeof content === "string") return obfuscatedPreview + content.slice(firstLine.length);
-	const first = content[0]!;
-	if (first.type !== "text") return content;
-	return [{ ...first, text: obfuscatedPreview + first.text.slice(firstLine.length) }, ...content.slice(1)];
+	return obfuscateTextBlocks(obfuscator, content, sharedRegexSecretValues);
 }
 
 function obfuscateAssistantMessage(
@@ -1532,6 +1889,9 @@ function obfuscateAssistantMessage(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): AssistantMessage {
 	let changed = false;
+	// A rewritten thinking block or argument also voids the turn's chat-completions
+	// `reasoning_details` envelope, which holds the raw text and call signatures.
+	let replayStateChanged = false;
 	const content = message.content.map((block): AssistantMessage["content"][number] => {
 		if (block.type === "text") {
 			const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
@@ -1543,17 +1903,20 @@ function obfuscateAssistantMessage(
 			const thinking = obfuscator.obfuscate(block.thinking, sharedRegexSecretValues);
 			if (thinking === block.thinking) return block;
 			changed = true;
+			replayStateChanged = true;
 			return { ...block, thinking, thinkingSignature: undefined };
 		}
 		if (block.type === "toolCall") {
 			const args = obfuscateToolArguments(obfuscator, block.arguments, sharedRegexSecretValues);
 			if (args === block.arguments) return block;
 			changed = true;
-			return { ...block, arguments: args };
+			replayStateChanged = true;
+			return { ...block, arguments: args, thoughtSignature: undefined };
 		}
 		return block;
 	});
-	return changed ? { ...message, content } : message;
+	if (!changed) return message;
+	return { ...message, content: replayStateChanged ? dropReasoningDetailsEnvelopes(content) : content };
 }
 
 function obfuscateDetails(
@@ -1589,9 +1952,7 @@ function obfuscateAdvisorMessage(
 				details?: Record<string, unknown>;
 				isError?: boolean;
 			};
-			const content = msg.isError
-				? obfuscateAdvisorToolResultErrorContent(obfuscator, msg.content, sharedRegexSecretValues)
-				: msg.content;
+			const content = obfuscateTextualContent(obfuscator, msg.content, sharedRegexSecretValues);
 			let details = msg.details;
 			if (typeof details?.diff === "string") {
 				const diff = obfuscator.obfuscate(details.diff, sharedRegexSecretValues);
@@ -1620,12 +1981,18 @@ function obfuscateAdvisorMessage(
 		}
 		case "bashExecution": {
 			const msg = message as AgentMessage & { command: string };
-			const command = obfuscator.obfuscate(formatExecutionSourcePreview(msg.command), sharedRegexSecretValues);
+			const command = formatExecutionSourcePreview(
+				msg.command,
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
+			);
 			return command === msg.command ? message : ({ ...(message as object), command } as AgentMessage);
 		}
 		case "pythonExecution": {
 			const msg = message as AgentMessage & { code: string };
-			const code = obfuscator.obfuscate(formatExecutionSourcePreview(msg.code), sharedRegexSecretValues);
+			const code = formatExecutionSourcePreview(
+				msg.code,
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
+			);
 			return code === msg.code ? message : ({ ...(message as object), code } as AgentMessage);
 		}
 		case "branchSummary": {
@@ -1659,11 +2026,32 @@ function obfuscateAdvisorMessage(
 function scrubAdvisorHistory(
 	obfuscator: SecretObfuscator,
 	messages: AgentMessage[],
-	sharedRegexSecretValues: ReadonlySet<string>,
-): void {
+	sharedRegexSecretValues: Set<string>,
+): boolean {
+	const previousSize = sharedRegexSecretValues.size;
+	// Collect across the entire history first: redacting a search-only regex
+	// value would otherwise erase the evidence needed to scrub an earlier prefix.
+	for (const message of messages) {
+		if (
+			message.role === "user" ||
+			message.role === "developer" ||
+			message.role === "assistant" ||
+			message.role === "compactionSummary"
+		) {
+			collectNativeReplayRegexSecretValues(obfuscator, message, sharedRegexSecretValues);
+		}
+	}
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index]!;
-		const next = obfuscateAdvisorMessage(obfuscator, message, sharedRegexSecretValues);
+		const replay =
+			message.role === "user" ||
+			message.role === "developer" ||
+			message.role === "assistant" ||
+			message.role === "compactionSummary"
+				? obfuscateNativeReplay(obfuscator, message, sharedRegexSecretValues)
+				: message;
+		const next = obfuscateAdvisorMessage(obfuscator, replay, sharedRegexSecretValues);
 		if (next !== message) messages[index] = next;
 	}
+	return sharedRegexSecretValues.size !== previousSize;
 }

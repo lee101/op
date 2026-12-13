@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from robomp.config import Settings, reset_settings_cache
@@ -16,8 +17,49 @@ from robomp.dashboard import tail_jsonl
 from robomp.db import Database, close_database, get_database, issue_key
 from robomp.github_client import GitHubClient
 from robomp.manual_triage import InvalidIssueRef, ManualTriageTimeout, await_terminal_state, parse_issue_ref
+from robomp.queue import WorkerPool
 from robomp.sandbox import LocalGitTransport
 from robomp.server import create_app
+from tests.paused_pool import PausedPoolFactory
+
+
+def _create_app(settings: Settings | None = None) -> FastAPI:
+    return create_app(settings, pool_factory=PausedPoolFactory())
+
+
+def test_create_app_runs_injected_pool_lifecycle(settings: Settings) -> None:
+    factory = PausedPoolFactory()
+    app = create_app(settings, pool_factory=factory)
+
+    with TestClient(app):
+        assert len(factory.pools) == 1
+        pool = factory.pools[0]
+        assert pool.started is True
+        assert pool.stopped is False
+
+    close_database()
+    assert pool.stopped is True
+
+
+def test_create_app_runs_the_default_worker_pool(settings: Settings) -> None:
+    # Every other app test injects a paused pool; this one keeps create_app's
+    # default factory, so the real WorkerPool starts and stops in the app's
+    # lifespan. No event is seeded, so the pool's dispatch loop has nothing to
+    # claim and cannot race the test.
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        pool = app.state.bag["pool"]
+        assert isinstance(pool, WorkerPool)
+        dispatch = [task for task in pool._workers if task.get_name() == "robomp-dispatch"]
+        assert len(dispatch) == 1, "the lifespan did not start the pool"
+        assert not dispatch[0].done()
+        assert client.get("/api/status").json()["inflight"] == []
+
+    close_database()
+    assert pool._stop.is_set(), "the lifespan did not stop the pool"
+    assert pool._workers == []
+    assert dispatch[0].done()
 
 
 def _seed_db(settings: Settings) -> None:
@@ -57,10 +99,18 @@ def _seed_db(settings: Settings) -> None:
         pr_number=42,
     )
     db.set_issue_classification(issue_key("octo/widget", 3), "bug")
+    release = db.upsert_release(
+        repo="octo/widget",
+        tag="v1.2.3",
+        version="1.2.3",
+        current_sha="a" * 40,
+        session_dir="/tmp/release-session",
+    )
+    db.bump_release_round(release.key, failed_sha=release.current_sha)
 
 
 def test_index_serves_dashboard_html(settings: Settings) -> None:
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = client.get("/")
     assert resp.status_code == 200
@@ -83,7 +133,7 @@ def test_index_substitutes_replay_token(env, monkeypatch: pytest.MonkeyPatch) ->
     reset_settings_cache()
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     try:
         with TestClient(app) as client:
             resp = client.get("/")
@@ -95,7 +145,7 @@ def test_index_substitutes_replay_token(env, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> None:
-    app = create_app(settings)
+    app = create_app(settings, pool_factory=PausedPoolFactory(inflight=[issue_key("octo/widget", 7)]))
     with TestClient(app) as client:
         _seed_db(settings)
         resp = client.get("/api/status")
@@ -122,9 +172,8 @@ def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> N
     assert running, "expected at least one running event after claim"
     assert all(r["started_at"] for r in running)
 
-    # No worker pool was started in TestClient lifespan? It actually is — verify
-    # the inflight snapshot returns a list even when empty.
-    assert isinstance(body["inflight"], list)
+    # The status payload carries the pool's in-flight snapshot.
+    assert body["inflight"] == [issue_key("octo/widget", 7)]
 
     issues = {i["key"]: i for i in body["issues"]}
     fix_key = issue_key("octo/widget", 3)
@@ -133,12 +182,55 @@ def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> N
     assert issues[fix_key]["pr_number"] == 42
     assert issues[fix_key]["branch"] == "farm/abc12345/fix"
 
+    releases = {release["key"]: release for release in body["releases"]}
+    assert releases["octo/widget#v1.2.3"]["state"] == "fixing"
+    assert releases["octo/widget#v1.2.3"]["rounds"] == 1
+    assert releases["octo/widget#v1.2.3"]["current_sha"] == "a" * 40
+
     delivery_ids = {e["delivery_id"] for e in body["recent_events"]}
     assert {"d-queued", "d-skipped", "d-running"}.issubset(delivery_ids)
 
 
+def test_releases_endpoint_returns_recent_release_state(settings: Settings) -> None:
+    app = _create_app(settings)
+    with TestClient(app) as client:
+        db = get_database(settings.sqlite_path)
+        row = db.upsert_release(
+            repo="octo/widget",
+            tag="v2.0.0",
+            version="2.0.0",
+            current_sha="b" * 40,
+            session_dir="/tmp/release-v2",
+        )
+        db.set_release_state(row.key, "failed", error="CI green but GitHub Release missing/draft")
+        updated_row = db.get_release(row.key)
+        assert updated_row is not None
+        resp = client.get("/releases?limit=1")
+    close_database()
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "releases": [
+            {
+                "key": "octo/widget#v2.0.0",
+                "repo": "octo/widget",
+                "tag": "v2.0.0",
+                "version": "2.0.0",
+                "state": "failed",
+                "current_sha": "b" * 40,
+                "last_failed_sha": None,
+                "rounds": 0,
+                "last_error": "CI green but GitHub Release missing/draft",
+                "session_dir": "/tmp/release-v2",
+                "created_at": updated_row.created_at,
+                "updated_at": updated_row.updated_at,
+            }
+        ]
+    }
+
+
 def test_api_status_reports_current_issue_event_state(settings: Settings) -> None:
-    app = create_app(settings)
+    app = _create_app(settings)
     fixed = issue_key("octo/widget", 44)
     failed = issue_key("octo/widget", 69)
     with TestClient(app) as client:
@@ -197,7 +289,7 @@ def test_api_status_reports_current_issue_event_state(settings: Settings) -> Non
 
 
 def test_api_logs_returns_empty_when_file_missing(settings: Settings) -> None:
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = client.get("/api/logs?limit=10")
     close_database()
@@ -223,7 +315,7 @@ def test_api_logs_tails_jsonl_file(settings: Settings) -> None:
     ]
     log_path.write_text("\n".join(json.dumps(p) for p in payloads) + "\n", encoding="utf-8")
 
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = client.get("/api/logs?limit=2")
     close_database()
@@ -239,7 +331,7 @@ def test_api_logs_tails_jsonl_file(settings: Settings) -> None:
 
 
 def test_api_logs_limit_is_clamped(settings: Settings) -> None:
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         too_low = client.get("/api/logs?limit=0").json()
         too_high = client.get("/api/logs?limit=99999").json()
@@ -273,17 +365,17 @@ def test_parse_issue_ref_accepts_owner_repo_hash_number() -> None:
 
 def test_parse_issue_ref_accepts_github_issue_urls() -> None:
     cases = (
-        "https://github.com/lee101/op/issues/1348",
-        "http://github.com/lee101/op/issues/1348",
-        "github.com/lee101/op/issues/1348",
-        "https://www.github.com/lee101/op/issues/1348",
-        "https://github.com/lee101/op/issues/1348/",
-        "https://github.com/lee101/op/issues/1348?foo=bar",
-        "https://github.com/lee101/op/issues/1348#issuecomment-99",
-        "  https://github.com/lee101/op/issues/1348  ",
+        "https://github.com/can1357/oh-my-pi/issues/1348",
+        "http://github.com/can1357/oh-my-pi/issues/1348",
+        "github.com/can1357/oh-my-pi/issues/1348",
+        "https://www.github.com/can1357/oh-my-pi/issues/1348",
+        "https://github.com/can1357/oh-my-pi/issues/1348/",
+        "https://github.com/can1357/oh-my-pi/issues/1348?foo=bar",
+        "https://github.com/can1357/oh-my-pi/issues/1348#issuecomment-99",
+        "  https://github.com/can1357/oh-my-pi/issues/1348  ",
     )
     for case in cases:
-        assert parse_issue_ref(case) == ("lee101/op", 1348), case
+        assert parse_issue_ref(case) == ("can1357/oh-my-pi", 1348), case
 
 
 def test_parse_issue_ref_rejects_garbage() -> None:
@@ -334,7 +426,7 @@ def _install_github_mock(app, transport: httpx.MockTransport) -> None:
 
 
 def test_trigger_returns_404_when_token_disabled(settings: Settings) -> None:
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = client.post("/api/trigger", json={"mode": "triage", "issue": "octo/widget#1"})
     close_database()
@@ -346,7 +438,7 @@ def test_trigger_rejects_missing_token(env, monkeypatch: pytest.MonkeyPatch) -> 
     _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         resp = client.post("/api/trigger", json={"mode": "triage", "issue": "octo/widget#1"})
     close_database()
@@ -386,7 +478,7 @@ def test_trigger_triage_fetches_and_enqueues(env, monkeypatch: pytest.MonkeyPatc
             )
         return httpx.Response(404)
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(handler))
         resp = client.post(
@@ -422,7 +514,7 @@ def test_trigger_triage_conflicts_when_manual_delivery_is_active(
         calls.append(request.url.path)
         return httpx.Response(500, json={"message": "should not fetch active manual event"})
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -481,7 +573,7 @@ def test_trigger_triage_replaces_inactive_manual_delivery(env, monkeypatch: pyte
             )
         return httpx.Response(404)
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -553,7 +645,7 @@ def test_trigger_triage_rejects_pull_request_issue_payload(env, monkeypatch: pyt
             )
         return httpx.Response(404)
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(handler))
         resp = client.post(
@@ -574,7 +666,7 @@ def test_trigger_triage_rejects_repo_not_in_allowlist(env, monkeypatch: pytest.M
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(lambda r: httpx.Response(500)))
         resp = client.post(
@@ -596,7 +688,7 @@ def test_trigger_retry_by_delivery_rejects_active_events(
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -623,7 +715,7 @@ def test_trigger_triage_surfaces_github_failure(env, monkeypatch: pytest.MonkeyP
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
     transport = httpx.MockTransport(lambda r: httpx.Response(404, json={"message": "Not Found"}))
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, transport)
         resp = client.post(
@@ -640,7 +732,7 @@ def test_trigger_retry_by_delivery_id_requeues(env, monkeypatch: pytest.MonkeyPa
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -676,7 +768,7 @@ def test_trigger_retry_by_issue_finds_latest_non_skipped_event(env, monkeypatch:
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         key = issue_key("octo/widget", 9)
@@ -734,7 +826,7 @@ def test_trigger_retry_by_issue_rejects_active_latest_event(env, monkeypatch: py
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         key = issue_key("octo/widget", 10)
@@ -770,7 +862,7 @@ def test_trigger_retry_by_issue_rejects_repo_not_in_allowlist(env, monkeypatch: 
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         db = get_database(cfg.sqlite_path)
         db.record_event(
@@ -796,7 +888,7 @@ def test_trigger_retry_unknown_delivery_404s(env, monkeypatch: pytest.MonkeyPatc
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         resp = client.post(
             "/api/trigger",
@@ -811,7 +903,7 @@ def test_trigger_rejects_bad_mode(env, monkeypatch: pytest.MonkeyPatch) -> None:
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         resp = client.post(
             "/api/trigger",
@@ -903,7 +995,7 @@ def rate_limited_settings(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) 
 
 
 def test_webhook_rate_limits_unknown_submitter_at_default_cap(rate_limited_settings: Settings) -> None:
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         # Default cap is 2 → first two queued, third throttled.
         states = []
@@ -924,7 +1016,7 @@ def test_webhook_rate_limits_unknown_submitter_at_default_cap(rate_limited_setti
 def test_webhook_incoming_pr_comment_without_directive_skips_without_counting_budget(
     rate_limited_settings: Settings,
 ) -> None:
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         skipped = _post_pr_issue_comment(
             client,
@@ -961,7 +1053,7 @@ def test_webhook_incoming_pr_comment_without_directive_skips_without_counting_bu
 def test_webhook_delivery_populates_issue_index(settings: Settings) -> None:
     """Every issue-carrying delivery upserts the local search index — including
     ones the router skips (here: a conversation comment on an incoming PR)."""
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         payload = {
             "action": "opened",
@@ -995,7 +1087,7 @@ def test_webhook_delivery_populates_issue_index(settings: Settings) -> None:
 
 
 def test_webhook_contributor_gets_higher_cap(rate_limited_settings: Settings) -> None:
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         # Default cap (2) would block at i=2; CONTRIBUTOR cap (4) allows it.
         for i in range(4):
@@ -1020,7 +1112,7 @@ def test_webhook_contributor_gets_higher_cap(rate_limited_settings: Settings) ->
 
 
 def test_webhook_owner_association_bypasses_limit(rate_limited_settings: Settings) -> None:
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         for i in range(5):  # well over default cap
             resp = _post_issue_opened(
@@ -1035,7 +1127,7 @@ def test_webhook_owner_association_bypasses_limit(rate_limited_settings: Setting
 
 
 def test_webhook_unlimited_allowlist_bypasses_limit(rate_limited_settings: Settings) -> None:
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         # NONE association would normally cap at 2, but `can1357` is whitelisted.
         for i in range(5):
@@ -1052,7 +1144,7 @@ def test_webhook_unlimited_allowlist_bypasses_limit(rate_limited_settings: Setti
 
 def test_webhook_rate_limit_per_user_is_independent(rate_limited_settings: Settings) -> None:
     """One user's cap doesn't drain another user's budget."""
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         # alice exhausts default cap.
         for i in range(2):
@@ -1094,7 +1186,7 @@ def test_webhook_rate_limit_per_user_is_independent(rate_limited_settings: Setti
 
 def test_webhook_rate_limited_event_records_reason(rate_limited_settings: Settings) -> None:
     """Throttled events must surface a useful reason on the dashboard feed."""
-    app = create_app(rate_limited_settings)
+    app = _create_app(rate_limited_settings)
     with TestClient(app) as client:
         for i in range(3):
             _post_issue_opened(
@@ -1181,7 +1273,7 @@ def _make_issues_handler(
 
 
 def test_browse_returns_404_without_token(settings: Settings) -> None:
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = client.get("/api/github/issues")
     close_database()
@@ -1192,7 +1284,7 @@ def test_browse_returns_401_with_replay_enabled_without_valid_token(env, monkeyp
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
 
     with TestClient(app) as client:
         missing = client.get("/api/github/issues")
@@ -1254,7 +1346,7 @@ def test_browse_fans_out_across_allowlist_and_filters_prs(env, monkeypatch: pyte
         },
         expected_limit=20,
     )
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, transport)
         resp = client.get(
@@ -1292,7 +1384,7 @@ def test_browse_reuses_cache_until_forced_refresh(env, monkeypatch: pytest.Monke
         updated_at = "2026-05-14T10:00:00Z" if calls == 1 else "2026-05-14T11:00:00Z"
         return httpx.Response(200, json=[_issue_payload(1, title, updated_at=updated_at)])
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(handler))
         first = client.get(
@@ -1333,7 +1425,7 @@ def test_browse_cache_updates_from_issue_webhook(env, monkeypatch: pytest.Monkey
         calls += 1
         return httpx.Response(200, json=[_issue_payload(4, "before", comments=1)])
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(handler))
         first = client.get(
@@ -1399,7 +1491,7 @@ def test_browse_per_repo_failure_does_not_take_down_panel(env, monkeypatch: pyte
         failing_repos=("octo/dead",),
     )
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, transport)
         resp = client.get(
@@ -1420,7 +1512,7 @@ def test_browse_rejects_bad_state(env, monkeypatch: pytest.MonkeyPatch) -> None:
     token = _enable_replay(monkeypatch)
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(lambda r: httpx.Response(500)))
         resp = client.get(
@@ -1457,7 +1549,7 @@ def test_browse_marks_processed_issues_present_in_db(env, monkeypatch: pytest.Mo
         },
         expected_limit=20,
     )
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, transport)
         resp = client.get(
@@ -1487,7 +1579,7 @@ def test_browse_processed_flag_is_recomputed_on_cache_hit(env, monkeypatch: pyte
         calls += 1
         return httpx.Response(200, json=[_issue_payload(9, "fresh")])
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         _install_github_mock(app, httpx.MockTransport(handler))
         first = client.get(
@@ -1552,7 +1644,7 @@ def _post_issue_comment(
 def test_webhook_directive_on_unknown_issue_is_queued_with_metadata(env) -> None:
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         resp = _post_issue_comment(
             client,
@@ -1580,7 +1672,7 @@ def test_webhook_directive_authorizes_deployed_app_login_without_author_associat
     reset_settings_cache()
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
-    app = create_app(cfg)
+    app = _create_app(cfg)
     payload = {
         "action": "created",
         "comment": {
@@ -1619,7 +1711,7 @@ def test_webhook_maintainer_bypasses_rate_limit(
     cfg = Settings()  # type: ignore[call-arg]
     cfg.ensure_paths()
 
-    app = create_app(cfg)
+    app = _create_app(cfg)
     with TestClient(app) as client:
         states = []
         # cap=2 from rate_limited_settings — 3rd would normally be skipped.
@@ -1669,6 +1761,9 @@ class _RecordingSandbox:
         default_branch: str,
         existing_branch=None,
         pr_head: int | None = None,
+        pr_head_ref: str | None = None,
+        pr_head_sha: str | None = None,
+        pr_head_same_repo: bool = False,
         author_name: str = "",
         author_email: str = "",
         slot_uid: int | None = None,
@@ -1681,6 +1776,9 @@ class _RecordingSandbox:
                 "default_branch": default_branch,
                 "existing_branch": existing_branch,
                 "pr_head": pr_head,
+                "pr_head_ref": pr_head_ref,
+                "pr_head_sha": pr_head_sha,
+                "pr_head_same_repo": pr_head_same_repo,
                 "slot_uid": slot_uid,
             }
         )
@@ -1998,8 +2096,9 @@ async def test_handle_pr_conversation_skips_review_workspace_rows(
     close_database()
 
 
+@pytest.mark.parametrize("head_repo", ["octo/widget", "alice/widget"])
 async def test_review_pr_retries_when_ranked_but_not_submitted(
-    settings: Settings, tmp_path: Path, stub_run_task, monkeypatch
+    settings: Settings, tmp_path: Path, stub_run_task, monkeypatch, head_repo: str
 ) -> None:
     from robomp import tasks
     from robomp.github_client import GitHubClient, IssueInfo, PullRequestInfo, RepoInfo
@@ -2027,7 +2126,8 @@ async def test_review_pr_retries_when_ranked_but_not_submitted(
         base_ref="main",
         state="open",
         author="alice",
-        head_repo="alice/widget",
+        head_repo=head_repo,
+        head_sha="abc123",
     )
 
     async def _get_repo(self, repo_full: str):
@@ -2061,6 +2161,9 @@ async def test_review_pr_retries_when_ranked_but_not_submitted(
     assert len(stub_run_task) == 1
     assert stub_run_task[0]["task_kind"] == "review_pr"
     assert sandbox.ensure_calls[0]["pr_head"] == 900
+    assert sandbox.ensure_calls[0]["pr_head_ref"] == "alice/fix-parser"
+    assert sandbox.ensure_calls[0]["pr_head_sha"] == "abc123"
+    assert sandbox.ensure_calls[0]["pr_head_same_repo"] is (head_repo == "octo/widget")
     close_database()
 
 
@@ -2749,7 +2852,7 @@ def test_webhook_issue_comment_cancels_pending_closure(settings: Settings) -> No
     db = get_database(settings.sqlite_path)
     key = issue_key("octo/widget", 7)
     _seed_pending_closure(db, key=key, number=7)
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = _post_issue_comment_simple(client, delivery="d-cancel-comment", issue_number=7)
     assert resp.status_code == 202
@@ -2764,7 +2867,7 @@ def test_webhook_issues_closed_cancels_pending_closure(settings: Settings) -> No
     db = get_database(settings.sqlite_path)
     key = issue_key("octo/widget", 8)
     _seed_pending_closure(db, key=key, number=8)
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         resp = _post_issues_closed(client, delivery="d-cancel-closed", issue_number=8)
     assert resp.status_code == 202
@@ -2782,7 +2885,7 @@ def test_webhook_pr_conversation_does_not_cancel_pending_closure(settings: Setti
     db = get_database(settings.sqlite_path)
     key = issue_key("octo/widget", 9)
     _seed_pending_closure(db, key=key, number=9)
-    app = create_app(settings)
+    app = _create_app(settings)
     with TestClient(app) as client:
         # Use the existing PR-issue-comment helper (number 9 here is the PR).
         resp = _post_pr_issue_comment(

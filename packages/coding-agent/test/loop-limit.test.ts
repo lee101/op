@@ -3,94 +3,78 @@ import {
 	consumeLoopLimitIteration,
 	createLoopLimitRuntime,
 	isLoopDurationExpired,
-	parseLoopLimitArgs,
-} from "@openpaths/coding-agent/modes/loop-limit";
-import type { BuiltinSlashCommandRuntime } from "@openpaths/coding-agent/slash-commands/builtin-registry";
-import { executeBuiltinSlashCommand } from "@openpaths/coding-agent/slash-commands/builtin-registry";
+	parseLoopArgs,
+} from "@oh-my-pi/pi-coding-agent/modes/loop-limit";
+import type { BuiltinSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 
-describe("/loop slash command", () => {
-	test("forwards a bare limit argument verbatim", async () => {
-		const handleLoopCommand = vi.fn(async (_args?: string) => undefined);
-		const runtime = {
-			ctx: { handleLoopCommand, editor: { setText: vi.fn() } },
-		} as unknown as BuiltinSlashCommandRuntime;
-		const result = await executeBuiltinSlashCommand("/loop 10min", runtime);
-
-		expect(result).toBe(true);
-		expect(handleLoopCommand).toHaveBeenCalledWith("10min");
-	});
-
-	test("forwards the full residual and propagates the inline prompt for submission", async () => {
-		// The dispatcher must hand the entire `<limit> <prompt>` string to
-		// handleLoopCommand (the parser, not the dispatcher, splits limit vs prompt)
-		// and surface the returned inline prompt so input-controller submits it.
-		const handleLoopCommand = vi.fn(async (_args?: string) => "fix the failing tests");
-		const setText = vi.fn();
-		const runtime = {
-			ctx: { handleLoopCommand, editor: { setText } },
-		} as unknown as BuiltinSlashCommandRuntime;
-		const result = await executeBuiltinSlashCommand("/loop 10m fix the failing tests", runtime);
-
-		expect(handleLoopCommand).toHaveBeenCalledWith("10m fix the failing tests");
-		expect(result).toBe("fix the failing tests");
-		expect(setText).toHaveBeenCalledWith("");
-	});
+test.each([
+	["10min", undefined, true],
+	["10m fix the tests", "fix the tests", "fix the tests"],
+] as const)("forwards the full /loop residual %s", async (residual, prompt, result) => {
+	const handleLoopCommand = vi.fn(async (_args?: string) => prompt);
+	const clearDraft = vi.fn();
+	const runtime = { ctx: { handleLoopCommand, composer: { clearDraft } } } as unknown as BuiltinSlashCommandRuntime;
+	expect(await executeBuiltinSlashCommand(`/loop ${residual}`, runtime)).toBe(result);
+	expect(handleLoopCommand).toHaveBeenCalledWith(residual);
+	if (prompt) expect(clearDraft).toHaveBeenCalledWith({ recall: false });
 });
 
-describe("loop limit parsing", () => {
-	test("empty args produce neither a limit nor a prompt", () => {
-		expect(parseLoopLimitArgs("")).toEqual({});
-		expect(parseLoopLimitArgs("   ")).toEqual({});
+const duration = (durationMs: number) => ({ kind: "duration" as const, durationMs });
+const iterations = (iterations: number) => ({ kind: "iterations" as const, iterations });
+const condition = (command: string, until = true) => ({ command, until });
+
+describe("loop parsing", () => {
+	test.each([
+		["   ", {}],
+		["10", { limit: iterations(10) }],
+		["10min", { limit: duration(600_000) }],
+		["1h30m", { limit: duration(5_400_000) }],
+		["5 fix the bug", { limit: iterations(5), prompt: "fix the bug" }],
+		["keep going --until it works", { prompt: "keep going --until it works" }],
+		[
+			"20 --until 'bun test' fix the tests",
+			{ limit: iterations(20), condition: condition("bun test"), prompt: "fix the tests" },
+		],
+		["--while 'test -f GO'", { condition: condition("test -f GO", false) }],
+		["--until='bun test'", { condition: condition("bun test") }],
+		["--until true keep going", { condition: condition("true"), prompt: "keep going" }],
+		["--until '--foo'", { condition: condition("--foo") }],
+		['10 minutes --until "a  b" go', { limit: duration(600_000), condition: condition("a  b"), prompt: "go" }],
+		['10m --until "a  b" go', { limit: duration(600_000), condition: condition("a  b"), prompt: "go" }],
+		[
+			`--until "node -e \\"process.exit(0)\\"" fix it`,
+			{ condition: condition('node -e "process.exit(0)"'), prompt: "fix it" },
+		],
+		["--until 'bun test'\nfix the tests", { condition: condition("bun test"), prompt: "fix the tests" }],
+	] as const)("parses %s", (args, expected) => {
+		expect(parseLoopArgs(args)).toEqual(expected);
 	});
 
-	test("parses a bare positive integer as an iteration limit", () => {
-		expect(parseLoopLimitArgs("10")).toEqual({ limit: { kind: "iterations", iterations: 10 } });
-	});
-
-	test("parses minute duration aliases", () => {
-		expect(parseLoopLimitArgs("10m")).toEqual({ limit: { kind: "duration", durationMs: 600_000 } });
-		expect(parseLoopLimitArgs("10min")).toEqual({ limit: { kind: "duration", durationMs: 600_000 } });
-		expect(parseLoopLimitArgs("10 minutes")).toEqual({ limit: { kind: "duration", durationMs: 600_000 } });
-	});
-
-	test("parses compound durations like 1h30m", () => {
-		expect(parseLoopLimitArgs("1h30m")).toEqual({ limit: { kind: "duration", durationMs: 5_400_000 } });
-		expect(parseLoopLimitArgs("2h30min")).toEqual({ limit: { kind: "duration", durationMs: 9_000_000 } });
-	});
-
-	test("treats trailing text after a valid limit as an inline prompt", () => {
-		expect(parseLoopLimitArgs("10m keep refactoring")).toEqual({
-			limit: { kind: "duration", durationMs: 600_000 },
-			prompt: "keep refactoring",
-		});
-		expect(parseLoopLimitArgs("5 fix the bug")).toEqual({
-			limit: { kind: "iterations", iterations: 5 },
-			prompt: "fix the bug",
-		});
-		// Space-separated unit must win over treating the count as bare iterations.
-		expect(parseLoopLimitArgs("10 minutes keep going")).toEqual({
-			limit: { kind: "duration", durationMs: 600_000 },
-			prompt: "keep going",
-		});
-	});
-
-	test("treats non-limit prose as an unbounded loop with an inline prompt", () => {
-		expect(parseLoopLimitArgs("keep going")).toEqual({ prompt: "keep going" });
-		expect(parseLoopLimitArgs("fix the failing tests")).toEqual({ prompt: "fix the failing tests" });
-	});
-
-	test("rejects zero, negative, and unknown limit-shaped tokens", () => {
-		expect(parseLoopLimitArgs("0")).toBe("Loop count must be a positive integer.");
-		expect(parseLoopLimitArgs("-1")).toContain("Usage: /loop");
-		expect(parseLoopLimitArgs("10fortnights")).toBe("Loop duration unit must be seconds, minutes, or hours.");
+	test.each([
+		["0", "Loop count must be a positive integer."],
+		["-1", "Usage: /loop"],
+		["10fortnights", "Loop duration unit must be seconds, minutes, or hours."],
+		["--until --while 'bun test'", "needs a shell command"],
+		["--until -f GO", "needs a shell command"],
+		["--until", "needs a shell command"],
+		["--until ''", "needs a shell command"],
+		["--until 'bun test", "--until has an unterminated quote."],
+		["--until 'a' --while 'b'", "Use only one of --while or --until."],
+		["--untl 'bun test'", "Unknown /loop flag --untl"],
+		["--until-ish 'bun test'", "Unknown /loop flag --until-ish"],
+		["--until123 fix", "Unknown /loop flag --until123"],
+		["--until, keep going", "Unknown /loop flag --until,"],
+	] as const)("rejects %s", (args, error) => {
+		expect(parseLoopArgs(args)).toContain(error);
 	});
 });
 
 describe("loop limit runtime", () => {
 	test("allows exactly the configured number of auto-submitted iterations", () => {
-		const parsed = parseLoopLimitArgs("3");
+		const parsed = parseLoopArgs("3");
 		if (typeof parsed === "string" || !parsed.limit) throw new Error("expected parsed limit");
-		expect(parsed.limit).toEqual({ kind: "iterations", iterations: 3 });
+		expect(parsed.limit).toEqual({ kind: "iterations" as const, iterations: 3 });
 
 		const limit = createLoopLimitRuntime(parsed.limit);
 		expect(consumeLoopLimitIteration(limit)).toBe(true);
@@ -101,9 +85,9 @@ describe("loop limit runtime", () => {
 	});
 
 	test("stops duration-limited loops at the configured deadline", () => {
-		const parsed = parseLoopLimitArgs("10m");
+		const parsed = parseLoopArgs("10m");
 		if (typeof parsed === "string" || !parsed.limit) throw new Error("expected parsed limit");
-		expect(parsed.limit).toEqual({ kind: "duration", durationMs: 600_000 });
+		expect(parsed.limit).toEqual({ kind: "duration" as const, durationMs: 600_000 });
 
 		const limit = createLoopLimitRuntime(parsed.limit, 1_000);
 		expect(consumeLoopLimitIteration(limit, 600_999)).toBe(true);

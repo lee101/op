@@ -1,7 +1,7 @@
 import * as net from "node:net";
-import { streamCursor } from "@openpaths/ai/providers/cursor";
-import type { Context, Model } from "@openpaths/ai/types";
-import { buildModel } from "@openpaths/catalog/build";
+import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import type { Context, Model } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const server = net.createServer(socket => socket.resetAndDestroy());
 const listening = Promise.withResolvers<void>();
@@ -29,7 +29,9 @@ const context: Context = {
 };
 
 try {
-	const stream = streamCursor(model, context, { apiKey: "test-token" });
+	// Each reset is retried with real backoff (~15s over five attempts); the
+	// contract here is the surfaced error, not the wait.
+	const stream = streamCursor(model, context, { apiKey: "test-token", providerRetryWait: async () => {} });
 	const eventTypes: string[] = [];
 	for await (const event of stream) eventTypes.push(event.type);
 	const result = await stream.result();

@@ -1,60 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { OAuthCallbackFlow } from "@openpaths/ai/registry/oauth/callback-server";
-import type { OAuthCredentials } from "@openpaths/ai/registry/oauth/types";
+import * as os from "node:os";
+import type { OAuthCallbackFlowOptions } from "@oh-my-pi/pi-ai/registry/oauth/callback-server";
+import {
+	canBindIpv6Loopback,
+	freeLoopbackPort,
+	mockIpv4OnlyInterfaces,
+	occupyPort,
+	startCallbackFlow,
+} from "./helpers/uai2";
 
-/**
- * Callback flow that records what `login()` advertised, so a test can assert on
- * the redirect URI and drive the callback itself.
- */
-class TestCallbackFlow extends OAuthCallbackFlow {
-	lastRedirectUri?: string;
-	lastState?: string;
-
-	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string }> {
-		this.lastRedirectUri = redirectUri;
-		this.lastState = state;
-		return { url: `${redirectUri}?started=1` };
-	}
-
-	async exchangeToken(code: string, _state: string, _redirectUri: string): Promise<OAuthCredentials> {
-		return { access: `access-${code}`, refresh: "refresh", expires: Date.now() + 60_000 };
-	}
+/** The redirect URI a flow advertises, plus its progress messages. */
+async function advertise(options: OAuthCallbackFlowOptions) {
+	const progress: string[] = [];
+	const flow = await startCallbackFlow(options, { onProgress: msg => progress.push(msg) });
+	await flow.stop();
+	return { redirectUri: flow.redirectUri, fellBack: progress.some(msg => msg.includes("unavailable")) };
 }
 
-/** Whether this host can bind the IPv6 loopback at all. */
-const ipv6Loopback = (() => {
-	try {
-		Bun.serve({ hostname: "::1", port: 0, fetch: () => new Response("probe") }).stop(true);
-		return true;
-	} catch {
-		return false;
-	}
-})();
-
-/**
- * Bind a squatter on `hostname` and return the port it took. `::1` reproduces a
- * process holding that exact loopback address. The squatter answers 500 so a
- * response from it is unmistakable in an assertion.
- */
-function occupy(hostname: string): { port: number; release: () => void } {
-	const server = Bun.serve({ hostname, port: 0, fetch: () => new Response("squatter", { status: 500 }) });
-	const port = server.port;
-	if (typeof port !== "number") {
-		server.stop(true);
-		throw new Error("Bun.serve({ port: 0 }) did not assign a numeric port");
-	}
-	return { port, release: () => server.stop(true) };
-}
-
-/** Claim and immediately release a port, so a test can pin a known-free one. */
-function freeLoopbackPort(): number {
-	const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("probe") });
-	const port = probe.port;
-	probe.stop(true);
-	if (typeof port !== "number") {
-		throw new Error("Bun.serve({ port: 0 }) did not assign a numeric port");
-	}
-	return port;
+/** Make `Bun.serve` throw for `::1` binds while binding everything else for real. */
+function failIpv6Bind(error: (port: number | undefined) => Error): void {
+	const realServe = Bun.serve.bind(Bun) as typeof Bun.serve;
+	vi.spyOn(Bun, "serve").mockImplementation(((options: { hostname?: string; port?: number }) => {
+		if (options.hostname === "::1") throw error(options.port);
+		return realServe(options as Parameters<typeof Bun.serve>[0]);
+	}) as typeof Bun.serve);
 }
 
 afterEach(() => {
@@ -62,59 +31,62 @@ afterEach(() => {
 });
 
 describe("OAuthCallbackFlow loopback address families", () => {
-	it.skipIf(!ipv6Loopback)("falls back when the IPv6 loopback address itself is taken", async () => {
-		const squatter = occupy("::1");
-		const progress: string[] = [];
-		// Cancel as soon as the flow publishes its redirect URI: the port it
-		// advertised is the whole assertion, and aborting on that signal keeps this
-		// test off the wall clock.
-		const cancel = new AbortController();
-		const flow = new TestCallbackFlow(
-			{
-				onAuth: () => cancel.abort("advertised"),
-				onProgress: msg => progress.push(msg),
-				signal: cancel.signal,
-			},
-			{ preferredPort: squatter.port },
-		);
-
+	it.skipIf(!canBindIpv6Loopback())("falls back when the IPv6 loopback address itself is taken", async () => {
+		const squatter = occupyPort("::1");
 		try {
-			await expect(flow.login()).rejects.toThrow();
-			// `::1` cannot be shared, so this port cannot serve both families and the
-			// flow must move rather than advertise a half-reachable URI.
-			expect(flow.lastRedirectUri).toMatch(/^http:\/\/localhost:\d+\/callback$/);
-			expect(flow.lastRedirectUri).not.toContain(`:${squatter.port}/`);
-			expect(progress.some(msg => msg.startsWith(`Preferred port ${squatter.port} unavailable`))).toBe(true);
+			// `::1` cannot be shared, so this port cannot serve both families.
+			const { redirectUri, fellBack } = await advertise({ preferredPort: squatter.port });
+			expect(redirectUri).toMatch(/^http:\/\/localhost:\d+\/callback$/);
+			expect(redirectUri).not.toContain(`:${squatter.port}/`);
+			expect(fellBack).toBe(true);
 		} finally {
 			squatter.release();
 		}
 	});
 
-	it("keeps the preferred port when the host cannot bind ::1", async () => {
-		const realServe = Bun.serve.bind(Bun) as typeof Bun.serve;
-		vi.spyOn(Bun, "serve").mockImplementation(((options: { hostname?: string }) => {
-			if (options.hostname === "::1") {
-				throw Object.assign(new Error("address family not supported by protocol"), { code: "EAFNOSUPPORT" });
-			}
-			return realServe(options as Parameters<typeof Bun.serve>[0]);
-		}) as typeof Bun.serve);
-
-		const port = freeLoopbackPort();
-		const progress: string[] = [];
-		const cancel = new AbortController();
-		const flow = new TestCallbackFlow(
-			{
-				onAuth: () => cancel.abort("advertised"),
-				onProgress: msg => progress.push(msg),
-				signal: cancel.signal,
+	it.each([
+		{
+			label: "the host cannot bind ::1",
+			setup: () =>
+				failIpv6Bind(() =>
+					Object.assign(new Error("address family not supported by protocol"), { code: "EAFNOSUPPORT" }),
+				),
+			pinRedirect: false,
+		},
+		{
+			// IPv6 disabled at the kernel (#8814); Bun reports the companion failure with the
+			// generic "Is port X in use?" message of a real collision (oven-sh/bun#7187).
+			// A pinned redirect URI (Codex) would turn a misclassification into a bogus error.
+			label: "IPv6 is disabled and the companion bind reports a misleading in-use error",
+			setup: () => {
+				mockIpv4OnlyInterfaces();
+				failIpv6Bind(port =>
+					Object.assign(new Error(`Failed to start server. Is port ${port} in use?`), { code: "EADDRINUSE" }),
+				);
 			},
-			{ preferredPort: port },
-		);
-
-		await expect(flow.login()).rejects.toThrow();
-		// An unbindable `::1` is not a conflict: the IPv4 listener is the only
-		// reachable endpoint on such a host, so the flow must not fall back.
-		expect(flow.lastRedirectUri).toBe(`http://localhost:${port}/callback`);
-		expect(progress.some(msg => msg.includes("unavailable"))).toBe(false);
+			pinRedirect: true,
+		},
+		{
+			// Android blocks getifaddrs for apps, so networkInterfaces() throws (#16127).
+			label: "interface enumeration is denied",
+			setup: () => {
+				vi.spyOn(os, "networkInterfaces").mockImplementation(() => {
+					throw Object.assign(new Error("A system error occurred: getifaddrs returned an error"), {
+						code: "ERR_SYSTEM_ERROR",
+					});
+				});
+			},
+			pinRedirect: false,
+		},
+	])("keeps the preferred IPv4 port when $label", async ({ setup, pinRedirect }) => {
+		setup();
+		const port = freeLoopbackPort();
+		const pinned = `http://localhost:${port}/callback`;
+		const { redirectUri, fellBack } = await advertise({
+			preferredPort: port,
+			...(pinRedirect ? { redirectUri: pinned } : {}),
+		});
+		expect(redirectUri).toBe(pinned);
+		expect(fellBack).toBe(false);
 	});
 });

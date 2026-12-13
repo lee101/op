@@ -1,17 +1,15 @@
-import type { OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
+import { connectedProviderName } from "../../modes/view-model/chrome/format";
+import type { AgentSession } from "../../session/agent-session";
+import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
-export interface LogoutAccount {
-	credentialId: number;
-	provider: string;
-	label: string;
-	detail: string;
-	type: "api_key" | "oauth";
-	active: boolean;
-}
+import type { LogoutAccount, LogoutAccountAction } from "../../modes/view-model/overlays/logout-account-selector";
 
 interface LogoutAccountOptions {
 	activeIdentity?: OAuthAccountIdentity;
 	activeApiKey?: boolean;
+	loginProvider?: string;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -34,10 +32,12 @@ function oauthLabel(row: StoredAuthCredential): string {
 	return org && org !== base ? `${base} (${org})` : base;
 }
 
-function oauthDetail(row: StoredAuthCredential, label: string): string {
+function oauthDetail(provider: string, row: StoredAuthCredential, label: string): string {
 	const credential = row.credential;
 	if (credential.type === "api_key") return `stored API key #${row.id}`;
 	const parts: string[] = [];
+	// Signed in, but the grant lacks the provider's `required-scope`.
+	if (providerAccessOff(provider, credential.scope)) parts.push(`${connectedProviderName(provider)} off`);
 	const email = nonEmpty(credential.email);
 	const accountId = nonEmpty(credential.accountId);
 	const projectId = nonEmpty(credential.projectId);
@@ -73,9 +73,13 @@ function oauthMatchesActiveIdentity(
 			return true;
 		}
 	}
+	// When both sides carry an email it decides: Codex Team seats share an
+	// account id.
+	if (activeIdentity.email !== undefined && credential.email !== undefined) {
+		return credential.email === activeIdentity.email;
+	}
 	return (
 		(activeIdentity.accountId !== undefined && credential.accountId === activeIdentity.accountId) ||
-		(activeIdentity.email !== undefined && credential.email === activeIdentity.email) ||
 		(activeIdentity.projectId !== undefined && credential.projectId === activeIdentity.projectId)
 	);
 }
@@ -85,24 +89,99 @@ export function toLogoutAccounts(
 	credentials: StoredAuthCredential[],
 	options: LogoutAccountOptions = {},
 ): LogoutAccount[] {
+	const loginProvider = options.loginProvider ?? provider;
+	const policy = authPolicyFor(loginProvider);
+	const disconnectLabel = policy?.signOut?.label;
+	const connection: LogoutAccount["connection"] =
+		disconnectLabel === undefined
+			? undefined
+			: {
+					disconnectLabel,
+					...(policy?.manageUrl
+						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
+						: {}),
+				};
 	return credentials
 		.map(row => {
-			const label = oauthLabel(row);
+			const credential = row.credential;
+			const linked = credential.type === "oauth" && connection !== undefined;
+			const label = linked ? (nonEmpty(credential.email) ?? "Account") : oauthLabel(row);
+			const detail = linked
+				? providerAccessOff(loginProvider, credential.scope)
+					? `Connected · ${connectedProviderName(loginProvider)} off`
+					: "Connected"
+				: oauthDetail(provider, row, label);
 			const active =
-				row.credential.type === "oauth"
+				credential.type === "oauth"
 					? oauthMatchesActiveIdentity(row, options.activeIdentity)
 					: options.activeApiKey === true;
 			return {
 				credentialId: row.id,
 				provider,
 				label,
-				detail: oauthDetail(row, label),
-				type: row.credential.type,
+				detail,
+				type: credential.type,
 				active,
+				...(linked ? { connection } : {}),
 			} satisfies LogoutAccount;
 		})
 		.sort((left, right) => {
 			if (left.active !== right.active) return left.active ? -1 : 1;
 			return left.label.localeCompare(right.label) || left.credentialId - right.credentialId;
 		});
+}
+
+/** Stored accounts `/logout` can remove for `provider`, active first. Reloads the store to see other processes' changes. */
+export async function listLogoutAccounts(
+	authStorage: AuthStorage,
+	loginProvider: string,
+	sessionId: string,
+): Promise<LogoutAccount[]> {
+	const provider = getOAuthCredentialProvider(loginProvider);
+	await authStorage.credentials.reload();
+	return toLogoutAccounts(provider, authStorage.credentials.list(provider), {
+		activeIdentity: authStorage.oauth.identity(provider, sessionId),
+		activeApiKey: authStorage.keys.source(provider)?.kind === "api_key",
+		loginProvider,
+	});
+}
+
+/**
+ * Removes one stored credential and refreshes the provider's models. The
+ * default also revokes the upstream grant where supported; `sign-out-local`
+ * only removes the stored credential. `removed: false` means it was already gone;
+ * `remainingSource` names the auth source that still authenticates the
+ * provider, if any; `signOutError` says why the provider's sign-out failed
+ * (the credential is removed regardless).
+ */
+export async function logoutCredential(
+	session: Pick<AgentSession, "sessionId" | "refreshScopedModels"> & {
+		modelRegistry: Pick<AgentSession["modelRegistry"], "authStorage" | "refreshProvider">;
+	},
+	loginProvider: string,
+	credentialId: number,
+	action: LogoutAccountAction = "disconnect",
+): Promise<{ removed: boolean; remainingSource?: string; signOutError?: string }> {
+	const provider = getOAuthCredentialProvider(loginProvider);
+	const modelRegistry = session.modelRegistry;
+	const authStorage = modelRegistry.authStorage;
+	// Reload so an id stored by another process is found, not reported missing.
+	await authStorage.credentials.reload();
+	const { removed, signOutError } =
+		action === "sign-out-local"
+			? { removed: await authStorage.credentials.removeById(provider, credentialId), signOutError: undefined }
+			: await authStorage.oauth.signOut(provider, credentialId);
+	if (!removed) return { removed: false };
+	// Provider-scoped online refresh so the removed credential's stale
+	// endpoint/deployment models are invalidated deterministically; the
+	// default all-provider `online-if-uncached` would reuse the fresh
+	// authoritative cache row and keep showing models the credential
+	// unlocked (#5780). Other providers are left untouched.
+	await modelRegistry.refreshProvider(provider, "online");
+	await session.refreshScopedModels();
+	return {
+		removed: true,
+		remainingSource: authStorage.keys.describe(provider, session.sessionId),
+		...(signOutError === undefined ? {} : { signOutError }),
+	};
 }

@@ -1,101 +1,149 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { TempDir } from "@openpaths/utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { checkPythonSetup } from "../src/cli/setup-cli";
+import { Settings } from "../src/config/settings";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
-interface CliProcessResult {
-	exitCode: number;
-	output: string;
-	error: string;
-}
+// An activated venv/conda env legitimately outranks the project `.venv`
+// (docs/environment-variables.md: VIRTUAL_ENV, then CONDA_PREFIX, then
+// `<cwd>/.venv`), so probes that assert on the project venv must not see one.
+const ACTIVE_PYTHON_ENV_VARS = ["VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV"] as const;
 
-async function runSetupPython(cwd: string): Promise<CliProcessResult> {
+async function runSetup(cwd: string, setupArgs: string[], overrides?: NodeJS.ProcessEnv) {
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
+		...overrides,
 		NO_COLOR: "1",
 		PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
 	};
-	delete env.VIRTUAL_ENV;
-	delete env.CONDA_DEFAULT_ENV;
-	delete env.CONDA_PREFIX;
-	const proc = Bun.spawn([process.execPath, cliEntry, "setup", "python", "--json"], {
+	for (const name of ACTIVE_PYTHON_ENV_VARS) delete env[name];
+	const proc = Bun.spawn([process.execPath, cliEntry, "setup", ...setupArgs], {
 		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
 		env,
 	});
-	const output = new Response(proc.stdout).text();
-	const error = new Response(proc.stderr).text();
-	const [exitCode, stdout, stderr] = await Promise.all([proc.exited, output, error]);
-	return { exitCode, output: stdout, error: stderr };
+	const [exitCode, output, error] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { exitCode, output, error };
 }
 
-describe("op setup python", () => {
-	let projectDir: TempDir | undefined;
+/** Writes an executable stub interpreter exiting with `code`. */
+async function stubPython(file: string, code: number): Promise<string> {
+	await Bun.write(file, `#!/bin/sh\nexit ${code}\n`);
+	await fs.chmod(file, 0o755);
+	return file;
+}
 
-	afterEach(async () => {
-		await projectDir?.remove();
-		projectDir = undefined;
+/**
+ * Hide any activated Python environment from the in-process probe: both the live env and the cached
+ * shell env (`Settings#getShellConfig().env`). Returns the env restore; `afterEach` undoes the spy.
+ */
+function hideActivePythonEnv(): () => void {
+	const previous = new Map<string, string | undefined>(ACTIVE_PYTHON_ENV_VARS.map(name => [name, process.env[name]]));
+	for (const name of ACTIVE_PYTHON_ENV_VARS) delete process.env[name];
+	vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+		shell: "/bin/sh",
+		args: ["-c"],
+		env: { PATH: Bun.env.PATH ?? "", HOME: Bun.env.HOME ?? "" },
+		prefix: undefined,
+	});
+	return () => {
+		for (const [name, value] of previous) restoreEnvValue(name, value);
+	};
+}
+
+const posixIt = it.skipIf(process.platform === "win32");
+
+describe("omp setup", () => {
+	let projectDir: TempDir;
+	let cwd: string;
+
+	beforeEach(() => {
+		projectDir = TempDir.createSync("omp-setup-python-");
+		cwd = projectDir.path();
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"probes the project-configured interpreter instead of the PATH interpreter",
-		async () => {
-			projectDir = TempDir.createSync("@op-setup-python-");
-			const cwd = projectDir.path();
-			const interpreter = path.join(cwd, "configured-python");
-			await Bun.write(interpreter, "#!/bin/sh\nexit 0\n");
-			await fs.chmod(interpreter, 0o755);
-			await Bun.write(path.join(cwd, ".op", "config.yml"), `python:\n  interpreter: ${interpreter}\n`);
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await projectDir.remove();
+	});
 
-			const result = await runSetupPython(cwd);
-
-			expect(result.error).toBe("");
-			expect(result.exitCode).toBe(0);
-			expect(JSON.parse(result.output)).toMatchObject({
-				available: true,
-				pythonPath: interpreter,
-				usingManagedEnv: false,
-			});
-		},
-	);
-	it.skipIf(process.platform === "win32")("prefers the project venv over the PATH interpreter", async () => {
-		projectDir = TempDir.createSync("@op-setup-python-");
-		const cwd = projectDir.path();
-		const interpreter = path.join(cwd, ".venv", "bin", "python");
-		await Bun.write(interpreter, "#!/bin/sh\nexit 0\n");
-		await fs.chmod(interpreter, 0o755);
-
-		const result = await checkPythonSetup(cwd);
-
-		expect(result).toMatchObject({
+	posixIt("python probes the project-configured interpreter instead of the PATH interpreter", async () => {
+		const interpreter = await stubPython(path.join(cwd, "configured-python"), 0);
+		await Bun.write(path.join(cwd, ".omp", "config.yml"), `python:\n  interpreter: ${interpreter}\n`);
+		const result = await runSetup(cwd, ["python", "--json"]);
+		expect(result.error).toBe("");
+		expect(result.exitCode).toBe(0);
+		expect(JSON.parse(result.output)).toMatchObject({
 			available: true,
 			pythonPath: interpreter,
 			usingManagedEnv: false,
 		});
 	});
-	it.skipIf(process.platform === "win32")("does not let the global probe bypass skip setup validation", async () => {
-		projectDir = TempDir.createSync("@op-setup-python-");
-		const cwd = projectDir.path();
-		const interpreter = path.join(cwd, "configured-python");
-		await Bun.write(interpreter, "#!/bin/sh\nexit 23\n");
-		await fs.chmod(interpreter, 0o755);
 
+	posixIt("discovers a PATH Python shim that needs PROTO_HOME without exposing API keys", async () => {
+		const protoHome = path.join(cwd, "proto");
+		const shims = path.join(protoHome, "shims");
+		const interpreter = path.join(shims, "python3");
+		await Bun.write(
+			interpreter,
+			'#!/bin/sh\n[ -x "$PROTO_HOME/shims/python3" ] && [ -z "$OPENAI_API_KEY" ] || exit 53\n',
+		);
+		await fs.chmod(interpreter, 0o755);
+		const result = await runSetup(cwd, ["python", "--check", "--json"], {
+			HOME: cwd,
+			XDG_DATA_HOME: path.join(cwd, "data"),
+			PATH: shims,
+			PROTO_HOME: protoHome,
+			OPENAI_API_KEY: "test-key",
+		});
+		expect(result.exitCode).toBe(0);
+		expect(JSON.parse(result.output)).toMatchObject({ available: true, pythonPath: interpreter });
+	});
+
+	posixIt("python prefers the project venv over the PATH interpreter", async () => {
+		const interpreter = await stubPython(path.join(cwd, ".venv", "bin", "python"), 0);
+		const restoreEnv = hideActivePythonEnv();
+		try {
+			expect(await checkPythonSetup(cwd)).toMatchObject({
+				available: true,
+				pythonPath: interpreter,
+				usingManagedEnv: false,
+			});
+		} finally {
+			restoreEnv();
+		}
+	});
+
+	posixIt("python does not let the global probe bypass skip setup validation", async () => {
+		const interpreter = await stubPython(path.join(cwd, "configured-python"), 23);
 		const previousSkipCheck = process.env.PI_PYTHON_SKIP_CHECK;
 		process.env.PI_PYTHON_SKIP_CHECK = "1";
 		try {
-			const result = await checkPythonSetup(cwd, interpreter);
-			expect(result).toMatchObject({
+			expect(await checkPythonSetup(cwd, interpreter)).toMatchObject({
 				available: false,
 				pythonPath: interpreter,
 				usingManagedEnv: false,
 			});
 		} finally {
-			if (previousSkipCheck === undefined) delete process.env.PI_PYTHON_SKIP_CHECK;
-			else process.env.PI_PYTHON_SKIP_CHECK = previousSkipCheck;
+			restoreEnvValue("PI_PYTHON_SKIP_CHECK", previousSkipCheck);
 		}
+	});
+
+	// Regression: `setup --check --json` with no COMPONENT printed USAGE to stdout and exited 0,
+	// silently passing scripted health checks. It must fail loudly on stderr.
+	it.each([["--check"], ["--json"]])("fails on stderr with a non-zero exit for setup %s", async flag => {
+		const result = await runSetup(cwd, [flag]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.output).toBe("");
+		expect(result.error).toContain("requires a COMPONENT");
 	});
 });

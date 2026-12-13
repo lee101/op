@@ -1,31 +1,27 @@
 /**
  * Provider-specific JSON Schema normalization used in the request path.
  *
- * Google's Schema proto, Cloud Code Assist's Claude bridge, and MCP/AJV
- * validation all reject different subsets of standard JSON Schema. This module
+ * Google's Schema proto, Moonshot, and MCP/AJV validation all reject
+ * different subsets of standard JSON Schema. This module
  * exposes one option-driven core plus thin dispatchers that pin the option set
  * for each target.
  */
-import { logger } from "@openpaths/utils";
+import { parseLocalRefPointer } from "@oh-my-pi/omptype";
 import * as AIError from "../../error";
 import { dereferenceJsonSchema } from "./dereference";
 import { upgradeJsonSchemaTo202012 } from "./draft";
-import { areJsonValuesEqual, mergeCompatibleEnumSchemas, mergePropertySchemas } from "./equality";
+import { areJsonValuesEqual, mergePropertySchemas } from "./equality";
 import {
-	ALL_CCA_TYPE_SPECIFIC_KEYS,
-	CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS,
-	CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS,
+	ALL_TYPE_SPECIFIC_SCHEMA_KEYS,
 	COMBINATOR_KEYS,
 	LIFTABLE_TO_DESCRIPTION_FIELDS,
 	NON_STRUCTURAL_SCHEMA_KEYS,
+	TYPE_SPECIFIC_SCHEMA_KEYS,
 	UNSUPPORTED_SCHEMA_FIELDS,
 } from "./fields";
-import { isValidJsonSchema } from "./meta-validator";
 import { type DescriptionSpillFormat, spillToDescription } from "./spill";
 import { enter, epochNext, exit, once, stamp } from "./stamps";
 import { isJsonObject, isJsonObjectEmpty, type JsonObject } from "./types";
-
-export type ResidualSchemaIncompatibility = "type-array" | "type-null" | "nullable" | "combiners" | "not";
 
 export interface NormalizeSchemaOptions {
 	/**
@@ -36,7 +32,11 @@ export interface NormalizeSchemaOptions {
 	unsupportedFields: (key: string) => boolean;
 	normalizeFieldNames: boolean;
 	collapseNullFields: boolean;
-	normalizeTypeArrayToNullable: boolean;
+	/**
+	 * Target takes a scalar `type` only: `["T", "null"]` becomes `T` (+ `nullable`)
+	 * and a multi-type array becomes one `anyOf` branch per type.
+	 */
+	scalarizeTypeArrays: boolean;
 	stripNullableKeyword: boolean;
 	autoPropertyOrdering: boolean;
 	ensureObjectProperties: boolean;
@@ -46,17 +46,10 @@ export interface NormalizeSchemaOptions {
 				keys?: (key: string) => boolean;
 				format?: DescriptionSpillFormat;
 		  };
-	mergeObjectCombiners: boolean;
-	collapseSameTypeCombiners: boolean;
-	collapseMixedTypeCombiners: boolean;
-	stripResidualCombinersFixpoint: boolean;
-	extractNullableFromUnions: boolean;
 	inferTypeForBareEnum: boolean;
 	foldOneOfIntoAnyOf: boolean;
 	dropNonScalarEnum: boolean;
 	stringEnumsOnly?: boolean;
-	rejectResidualIncompatibilities?: ReadonlyArray<ResidualSchemaIncompatibility>;
-	validateAndFallback?: { fallback: unknown };
 }
 
 interface NormalizeSchemaWalkOptions extends NormalizeSchemaOptions {
@@ -70,14 +63,6 @@ interface NormalizeSchemaWalkOptions extends NormalizeSchemaOptions {
 	booleanIsSubschema: boolean;
 }
 
-interface ResidualIncompatibilityChecks {
-	typeArray: boolean;
-	typeNull: boolean;
-	nullable: boolean;
-	combiners: boolean;
-	not: boolean;
-}
-
 const SNAKE_TO_CAMEL_RENAMES = new Map<string, string>([
 	["additional_properties", "additionalProperties"],
 	["any_of", "anyOf"],
@@ -86,7 +71,9 @@ const SNAKE_TO_CAMEL_RENAMES = new Map<string, string>([
 ]);
 
 const JSON_SCHEMA_COMBINERS = ["anyOf", "oneOf"] as const;
-const CCA_FORBIDDEN_COMBINERS = new Set(["anyOf", "oneOf", "allOf"]);
+/** The three JSON Schema composition keywords: `anyOf`, `oneOf`, `allOf`. */
+const SCHEMA_COMPOSITION_COMBINERS = ["allOf", "anyOf", "oneOf"] as const;
+type SchemaCombiner = (typeof SCHEMA_COMPOSITION_COMBINERS)[number];
 
 /**
  * Keywords whose value is a single subschema (draft 2020-12). A bare `true` /
@@ -98,7 +85,7 @@ const SUBSCHEMA_VALUE_KEYS: Record<string, true> = {
 	unevaluatedItems: true,
 	not: true,
 	if: true,
-	// biome-ignore lint/suspicious/noThenProperty: JSON Schema keyword
+	// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword
 	then: true,
 	else: true,
 	contains: true,
@@ -187,11 +174,6 @@ function hasUnrepresentableGoogleEnumConstraint(
 	}
 	return false;
 }
-
-const CLOUD_CODE_ASSIST_CLAUDE_FALLBACK_SCHEMA = {
-	type: "object",
-	properties: {},
-} as const;
 
 function isGoogleUnsupportedSchemaField(key: string): boolean {
 	return Object.hasOwn(UNSUPPORTED_SCHEMA_FIELDS, key);
@@ -288,6 +270,51 @@ function preHandleNullFields(obj: JsonObject): JsonObject {
 	return out;
 }
 
+/**
+ * Rewrites a multi-type `type` array (`["string", "array"]`) as one `anyOf`
+ * branch per non-null type, each carrying only the keywords that constrain its
+ * type. Collapsing to the first type instead narrows what the tool accepts and
+ * strands the other types' keywords: Gemini rejects `items` beside
+ * `type: "string"` with HTTP 400. A `null` member becomes `nullable: true`, as
+ * in the scalar collapse. Returns `obj` itself when it has fewer than two
+ * non-null types or already carries `anyOf`.
+ */
+function splitTypeArrayIntoAnyOf(obj: JsonObject): JsonObject {
+	if (!Array.isArray(obj.type) || Array.isArray(obj.anyOf)) return obj;
+	const types: string[] = [];
+	for (const type of obj.type) {
+		if (typeof type === "string" && type !== "null" && !types.includes(type)) types.push(type);
+	}
+	if (types.length < 2) return obj;
+	const branches = types.map(type => {
+		const schema: JsonObject = { type };
+		return { schema, keys: TYPE_SPECIFIC_SCHEMA_KEYS[type] ?? {} };
+	});
+	const out: JsonObject = {};
+	for (const key in obj) {
+		if (!Object.hasOwn(obj, key) || key === "type") continue;
+		const value = obj[key];
+		if (!Object.hasOwn(ALL_TYPE_SPECIFIC_SCHEMA_KEYS, key)) {
+			out[key] = value;
+			continue;
+		}
+		for (const branch of branches) {
+			if (Object.hasOwn(branch.keys, key)) branch.schema[key] = value;
+		}
+	}
+	if (obj.type.includes("null")) out.nullable = true;
+	out.anyOf = branches.map(branch => branch.schema);
+	return out;
+}
+
+/** Deletes keywords that constrain a JSON type other than `type`, e.g. `items` on a string node. */
+function dropForeignTypeKeywords(schema: JsonObject, type: string): void {
+	const allowed = TYPE_SPECIFIC_SCHEMA_KEYS[type] ?? {};
+	for (const key in schema) {
+		if (Object.hasOwn(ALL_TYPE_SPECIFIC_SCHEMA_KEYS, key) && !Object.hasOwn(allowed, key)) delete schema[key];
+	}
+}
+
 function outHasOwn(obj: JsonObject, key: string): boolean {
 	return Object.hasOwn(obj, key);
 }
@@ -340,6 +367,41 @@ function applyDescriptionSpill(
 	spillToDescription(result, spill, lift.format ?? "spill");
 }
 
+/**
+ * Copies one schema keyword into `result`, normalizing subschema-valued children. Keywords the
+ * target rejects go to the description spill (returned); stripped `nullable` and Google's
+ * unrepresentable `not`-enum constraints are dropped.
+ */
+function copySchemaKeyword(
+	result: JsonObject,
+	key: string,
+	entry: unknown,
+	spill: Array<[string, unknown]> | undefined,
+	options: NormalizeSchemaWalkOptions,
+): Array<[string, unknown]> | undefined {
+	if (!options.insideSchemaMap && options.unsupportedFields(key)) {
+		return pushStrippedDescriptionEntry(spill, key, entry, options);
+	}
+	if (options.stripNullableKeyword && key === "nullable") return spill;
+	if (
+		options.stringEnumsOnly &&
+		!options.insideSchemaMap &&
+		key === "not" &&
+		hasUnrepresentableGoogleEnumConstraint(entry)
+	) {
+		return spill;
+	}
+	const childKind = classifySchemaChild(key, entry, options.insideSchemaMap);
+	result[key] = childKind
+		? normalizeSchemaNode(entry, {
+				...options,
+				insideSchemaMap: childKind === "map",
+				booleanIsSubschema: childKind === "schema",
+			})
+		: entry;
+	return spill;
+}
+
 function normalizeSchemaNode(value: unknown, options: NormalizeSchemaWalkOptions): unknown {
 	if (Array.isArray(value)) {
 		if (!enter(value)) return [];
@@ -373,6 +435,9 @@ function normalizeSchemaNode(value: unknown, options: NormalizeSchemaWalkOptions
 
 function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWalkOptions): unknown {
 	let obj = options.normalizeFieldNames && !options.insideSchemaMap ? applySnakeCaseRenames(value) : value;
+	if (options.scalarizeTypeArrays && !options.insideSchemaMap) {
+		obj = splitTypeArrayIntoAnyOf(obj);
+	}
 	if (options.collapseNullFields && !options.insideSchemaMap) {
 		obj = preHandleNullFields(obj);
 	}
@@ -419,28 +484,7 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 
 		for (const key in obj) {
 			if (!Object.hasOwn(obj, key) || key === combiner || outHasOwn(result, key)) continue;
-			const entry = obj[key];
-			if (!options.insideSchemaMap && options.unsupportedFields(key)) {
-				spill = pushStrippedDescriptionEntry(spill, key, entry, options);
-				continue;
-			}
-			if (options.stripNullableKeyword && key === "nullable") continue;
-			if (
-				options.stringEnumsOnly &&
-				!options.insideSchemaMap &&
-				key === "not" &&
-				hasUnrepresentableGoogleEnumConstraint(entry)
-			) {
-				continue;
-			}
-			const childKind = classifySchemaChild(key, entry, options.insideSchemaMap);
-			result[key] = childKind
-				? normalizeSchemaNode(entry, {
-						...options,
-						insideSchemaMap: childKind === "map",
-						booleanIsSubschema: childKind === "schema",
-					})
-				: entry;
+			spill = copySchemaKeyword(result, key, obj[key], spill, options);
 		}
 		applyDescriptionSpill(result, spill, options);
 		return applyNodePostProcessing(result, options);
@@ -449,44 +493,28 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 	let constValue: unknown;
 	for (const key in obj) {
 		if (!Object.hasOwn(obj, key)) continue;
-		const entry = obj[key];
-		if (!options.insideSchemaMap && options.unsupportedFields(key)) {
-			spill = pushStrippedDescriptionEntry(spill, key, entry, options);
-			continue;
-		}
-		if (options.stripNullableKeyword && key === "nullable") continue;
 		if (key === "const") {
-			constValue = entry;
+			if (options.insideSchemaMap || !options.unsupportedFields(key)) constValue = obj[key];
+			else spill = pushStrippedDescriptionEntry(spill, key, obj[key], options);
 			continue;
 		}
-		if (
-			options.stringEnumsOnly &&
-			!options.insideSchemaMap &&
-			key === "not" &&
-			hasUnrepresentableGoogleEnumConstraint(entry)
-		) {
-			continue;
-		}
-		const childKind = classifySchemaChild(key, entry, options.insideSchemaMap);
-		result[key] = childKind
-			? normalizeSchemaNode(entry, {
-					...options,
-					insideSchemaMap: childKind === "map",
-					booleanIsSubschema: childKind === "schema",
-				})
-			: entry;
+		spill = copySchemaKeyword(result, key, obj[key], spill, options);
 	}
 
-	if (options.normalizeTypeArrayToNullable && Array.isArray(result.type)) {
+	if (options.scalarizeTypeArrays && Array.isArray(result.type)) {
 		const types = (result.type as unknown[]).filter((t): t is string => typeof t === "string");
 		const nonNull = types.filter(t => t !== "null");
 		if (types.includes("null") && !options.stripNullableKeyword) {
 			result.nullable = true;
 		}
 		result.type = nonNull[0] ?? types[0];
+		if (typeof result.type === "string") dropForeignTypeKeywords(result, result.type);
 	}
 	if (constValue !== undefined) {
-		const existingEnum = Array.isArray(result.enum) ? result.enum : [];
+		// Copy before pushing: `result.enum` may alias the caller's array (the
+		// keyword copy above reuses the input's value for non-schema keywords),
+		// and pushing into it would mutate the caller's schema in place.
+		const existingEnum = Array.isArray(result.enum) ? [...result.enum] : [];
 		pushEnumValue(existingEnum, constValue);
 		result.enum = existingEnum;
 		if (!result.type) {
@@ -537,11 +565,6 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 
 function applyNodePostProcessing(schema: JsonObject, options: NormalizeSchemaWalkOptions): JsonObject {
 	let current = schema;
-	for (const combiner of JSON_SCHEMA_COMBINERS) {
-		if (options.mergeObjectCombiners) current = mergeObjectCombinerVariants(current, combiner);
-		if (options.collapseMixedTypeCombiners) current = collapseMixedTypeCombinerVariants(current, combiner);
-		if (options.collapseSameTypeCombiners) current = collapseSameTypeCombinerVariants(current, combiner);
-	}
 	if (options.foldOneOfIntoAnyOf) current = foldOneOfIntoAnyOf(current);
 	if (options.dropNonScalarEnum) current = dropNonScalarEnumForMfjs(current);
 	if (options.stringEnumsOnly && options.booleanIsSubschema) current = dropNonStringEnumForGoogle(current);
@@ -578,7 +601,7 @@ export function copySchemaWithout(schema: JsonObject, combiner: string): JsonObj
 	return rest;
 }
 
-function mergeObjectCombinerVariants(schema: JsonObject, combiner: "anyOf" | "oneOf"): JsonObject {
+function mergeObjectCombinerVariants(schema: JsonObject, combiner: SchemaCombiner): JsonObject {
 	const variantsRaw = schema[combiner];
 	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) {
 		return schema;
@@ -630,23 +653,37 @@ function mergeObjectCombinerVariants(schema: JsonObject, combiner: "anyOf" | "on
 	nextSchema.type = "object";
 	nextSchema.properties = mergedProperties;
 
-	let requiredIntersection: string[] | undefined;
-	for (const variant of variants) {
-		const variantRequired = Array.isArray(variant.required)
-			? variant.required.filter((r): r is string => typeof r === "string")
-			: [];
-		if (requiredIntersection === undefined) {
-			requiredIntersection = [...variantRequired];
-		} else {
-			const reqSet = new Set(variantRequired);
-			requiredIntersection = requiredIntersection.filter(r => reqSet.has(r));
+	const branchRequired = variants.map(variant =>
+		Array.isArray(variant.required) ? variant.required.filter((r): r is string => typeof r === "string") : [],
+	);
+	let combinedRequired: string[];
+	if (combiner === "allOf") {
+		// allOf demands every branch, so the canonical `required` is the union of
+		// branch requirements — carrying that union does not narrow acceptance.
+		const union = new Set<string>();
+		for (const required of branchRequired) {
+			for (const name of required) union.add(name);
 		}
+		combinedRequired = [...union];
+	} else {
+		// anyOf/oneOf accept any single branch, so only fields every branch
+		// requires stay required in the widened projection.
+		let intersection: string[] | undefined;
+		for (const required of branchRequired) {
+			if (intersection === undefined) {
+				intersection = [...required];
+			} else {
+				const reqSet = new Set(required);
+				intersection = intersection.filter(r => reqSet.has(r));
+			}
+		}
+		combinedRequired = intersection ?? [];
 	}
 	const parentRequired = Array.isArray(schema.required)
 		? schema.required.filter((r): r is string => typeof r === "string")
 		: [];
 	const safeRequired = new Set<string>();
-	for (const name of requiredIntersection ?? []) {
+	for (const name of combinedRequired) {
 		if (Object.hasOwn(mergedProperties, name)) safeRequired.add(name);
 	}
 	for (const name of parentRequired) {
@@ -667,430 +704,155 @@ function mergeObjectCombinerVariants(schema: JsonObject, combiner: "anyOf" | "on
 	return nextSchema;
 }
 
-function collapseMixedTypeCombinerVariants(schema: JsonObject, combiner: "anyOf" | "oneOf"): JsonObject {
-	const variantsRaw = schema[combiner];
-	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) {
-		return schema;
+/**
+ * True when a JSON Schema subtree carries any composition keyword (`anyOf`,
+ * `oneOf`, `allOf`) in a schema position. Property *names* that happen to equal
+ * a combiner keyword (living under `properties`/`patternProperties`) are not
+ * combiners and do not count.
+ */
+function containsSchemaCombiner(value: unknown, insideSchemaMap: boolean, epoch: number): boolean {
+	if (Array.isArray(value)) {
+		if (!once(value, epoch)) return false;
+		return value.some(entry => containsSchemaCombiner(entry, false, epoch));
 	}
-
-	const seenTypes = new Set<string>();
-	const variantTypes: string[] = [];
-	const mergedVariantFields: JsonObject = {};
-	for (const entry of variantsRaw) {
-		if (!isJsonObject(entry) || typeof entry.type !== "string") {
-			return schema;
-		}
-
-		const variantType = entry.type;
-		if (seenTypes.has(variantType)) {
-			return schema;
-		}
-
-		const allowedKeys = CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS[variantType];
-		if (!allowedKeys) {
-			return schema;
-		}
-
-		for (const key in entry) {
-			if (!Object.hasOwn(entry, key)) continue;
-			const variantValue = entry[key];
-			if (key === "type") continue;
-			if (!Object.hasOwn(allowedKeys, key) && !Object.hasOwn(CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS, key)) {
-				return schema;
-			}
-
-			const existingValue = mergedVariantFields[key];
-			if (existingValue !== undefined && !areJsonValuesEqual(existingValue, variantValue)) {
-				if (key !== "description") return schema;
-				// Descriptions are annotations, so merge branch-local spill text instead of
-				// treating it as a structural incompatibility.
-				mergedVariantFields[key] = mergeSchemaDescriptions(existingValue, variantValue);
-				continue;
-			}
-			mergedVariantFields[key] = variantValue;
-		}
-
-		seenTypes.add(variantType);
-		variantTypes.push(variantType);
-	}
-
-	if (variantTypes.length < 2 || variantTypes.every(type => type === "object")) {
-		return schema;
-	}
-	const nextSchema = copySchemaWithout(schema, combiner);
-	const nonNullTypes = variantTypes.filter(t => t !== "null");
-	const chosenType: string = nonNullTypes[0] ?? variantTypes[0];
-	nextSchema.type = chosenType;
-	const chosenTypeAllowedKeys = CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS[chosenType] ?? {};
-
-	// Strip sibling keys that were copied from the parent and belong to a
-	// different type (e.g. `items` sibling on a now-string-typed schema).
-	for (const key in nextSchema) {
-		if (!Object.hasOwn(nextSchema, key)) continue;
-		if (key === "type") continue;
-		if (
-			Object.hasOwn(ALL_CCA_TYPE_SPECIFIC_KEYS, key) &&
-			!Object.hasOwn(chosenTypeAllowedKeys, key) &&
-			!Object.hasOwn(CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS, key)
-		) {
-			delete nextSchema[key];
+	if (!isJsonObject(value)) return false;
+	if (!once(value, epoch)) return false;
+	if (!insideSchemaMap) {
+		for (const combiner of SCHEMA_COMPOSITION_COMBINERS) {
+			if (Array.isArray(value[combiner])) return true;
 		}
 	}
-
-	for (const key in mergedVariantFields) {
-		if (!Object.hasOwn(mergedVariantFields, key)) continue;
-		// Drop type-specific keys that don't belong to the chosen type
-		if (!Object.hasOwn(chosenTypeAllowedKeys, key) && !Object.hasOwn(CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS, key)) {
-			continue;
-		}
-		const value = mergedVariantFields[key];
-		const existingValue = nextSchema[key];
-		if (existingValue !== undefined && !areJsonValuesEqual(existingValue, value)) {
-			if (key !== "description") return schema;
-			nextSchema[key] = mergeSchemaDescriptions(existingValue, value);
-			continue;
-		}
-		if (existingValue === undefined) {
-			nextSchema[key] = value;
-		}
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		const childKind = classifySchemaChild(key, value[key], insideSchemaMap);
+		if (childKind && containsSchemaCombiner(value[key], childKind === "map", epoch)) return true;
 	}
-	return nextSchema;
-}
-
-function mergeSchemaDescriptions(existing: unknown, incoming: unknown): string {
-	if (typeof existing !== "string") return typeof incoming === "string" ? incoming : "";
-	if (typeof incoming !== "string" || incoming.length === 0 || existing === incoming) return existing;
-	if (existing.length === 0) return incoming;
-	return `${existing}\n\n${incoming}`;
-}
-
-function collapseSameTypeCombinerVariants(schema: JsonObject, combiner: "anyOf" | "oneOf"): JsonObject {
-	const variantsRaw = schema[combiner];
-	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) return schema;
-	let commonType: string | undefined;
-	const variants: JsonObject[] = [];
-	for (const entry of variantsRaw) {
-		if (!isJsonObject(entry) || typeof entry.type !== "string") return schema;
-		if (commonType === undefined) commonType = entry.type;
-		else if (entry.type !== commonType) return schema;
-		variants.push(entry);
-	}
-	const firstEntry = variants[0];
-	if (!firstEntry) return schema;
-
-	// Same-type collapse otherwise keeps only the first variant's keys, silently
-	// dropping the other branches' `enum` members (e.g. an anyOf of two string
-	// enums collapsing to just the first).
-	const enumVariantCount = variants.reduce((n, variant) => n + (Array.isArray(variant.enum) ? 1 : 0), 0);
-
-	let collapsed: JsonObject;
-	if (enumVariantCount === variants.length) {
-		// Every branch is an `enum` schema: fold them with
-		// `mergeCompatibleEnumSchemas`, which unions the members only when the
-		// branches agree on `type` and every non-`enum` field, returning null
-		// otherwise. Bail to the untouched schema on any disagreement so the
-		// residual-combiner fallback handles it instead of mislabeling.
-		let merged: JsonObject | null = firstEntry;
-		for (let i = 1; i < variants.length && merged !== null; i++) {
-			merged = mergeCompatibleEnumSchemas(merged, variants[i]);
-		}
-		if (merged === null) return schema;
-		collapsed = merged;
-	} else if (enumVariantCount > 0) {
-		// Mixed branches: at least one is unconstrained by `enum` and is therefore
-		// broader. Collapse onto the first such branch so the result keeps its
-		// (broader) keys — never narrowing to an enum branch's members or leaking
-		// its metadata (description/default).
-		collapsed = variants.find(variant => !Array.isArray(variant.enum)) ?? firstEntry;
-	} else {
-		// No `enum` branches: keep the original first-wins behavior.
-		collapsed = firstEntry;
-	}
-
-	const nextSchema = copySchemaWithout(schema, combiner);
-	for (const key in collapsed) {
-		if (Object.hasOwn(collapsed, key) && !outHasOwn(nextSchema, key)) nextSchema[key] = collapsed[key];
-	}
-	return nextSchema;
+	return false;
 }
 
 /**
- * Recursively strip any remaining anyOf/oneOf that same-type or mixed-type
- * collapse can handle. This is needed because object-combiner merging can
- * create new anyOf in merged subtrees after child normalization already ran.
+ * Fold every composition keyword out of one already child-projected node while
+ * only ever widening acceptance. Object-shaped `anyOf`/`oneOf`/`allOf` branches
+ * merge into the node's own `properties` via {@link mergeObjectCombinerVariants}
+ * (union properties, combiner-appropriate `required`); any combiner whose
+ * branches are not all object-shaped — scalar unions especially — is dropped so
+ * the node widens to accept-all rather than narrowing to one branch. Merging can
+ * itself synthesize a fresh `anyOf` inside a shared property (see
+ * {@link mergePropertySchemas}), so property values are re-projected until the
+ * node is combiner-free.
  */
-export function stripResidualCombiners(value: unknown, epoch: number = epochNext()): unknown {
-	return stripResidualCombinersNode(value, epoch, false);
-}
-
-function stripResidualCombinersNode(value: unknown, epoch: number, insideSchemaMap: boolean): unknown {
-	if (Array.isArray(value)) {
-		if (!once(value, epoch)) return [];
-		return value.map(entry => stripResidualCombinersNode(entry, epoch, false));
-	}
-	if (!isJsonObject(value)) return value;
-	if (!once(value, epoch)) return {};
-	const result: JsonObject = {};
-	for (const key in value) {
-		if (!Object.hasOwn(value, key)) continue;
-		const entry = value[key];
-		const childKind = classifySchemaChild(key, entry, insideSchemaMap);
-		result[key] = childKind ? stripResidualCombinersNode(entry, epoch, childKind === "map") : entry;
-	}
-	if (insideSchemaMap) return result;
-
-	let current: JsonObject = result;
+function projectNodeCombinersForCursor(node: JsonObject): JsonObject {
+	let current = node;
 	let changed = true;
 	while (changed) {
 		changed = false;
-		for (const combiner of JSON_SCHEMA_COMBINERS) {
-			const sameType = collapseSameTypeCombinerVariants(current, combiner);
-			if (sameType !== current) {
-				current = sameType;
-				changed = true;
+		for (const combiner of SCHEMA_COMPOSITION_COMBINERS) {
+			if (!Array.isArray(current[combiner])) continue;
+			const source = current;
+			const merged = mergeObjectCombinerVariants(current, combiner);
+			if (merged !== current) {
+				current = merged;
+				const properties = current.properties;
+				if (isJsonObject(properties)) {
+					if (combiner !== "allOf") {
+						const sourceProperties = isJsonObject(source.properties) ? source.properties : {};
+						const sourceVariants = source[combiner] as JsonObject[];
+						for (const name in properties) {
+							if (!Object.hasOwn(properties, name)) continue;
+							if (Object.hasOwn(sourceProperties, name)) {
+								properties[name] = sourceProperties[name];
+								continue;
+							}
+							let widenedProperty: unknown;
+							for (const variant of sourceVariants) {
+								const variantProperties = isJsonObject(variant.properties) ? variant.properties : {};
+								let constraint: unknown;
+								if (Object.hasOwn(variantProperties, name)) {
+									constraint = variantProperties[name];
+								} else if (variant.additionalProperties === false) {
+									continue;
+								} else if (isJsonObject(variant.additionalProperties)) {
+									constraint = variant.additionalProperties;
+								} else {
+									constraint = {};
+								}
+								widenedProperty =
+									widenedProperty === undefined
+										? constraint
+										: mergePropertySchemas(widenedProperty, constraint);
+							}
+							properties[name] = widenedProperty ?? {};
+						}
+					}
+					for (const name in properties) {
+						if (Object.hasOwn(properties, name)) {
+							properties[name] = projectSchemaForCursor(properties[name], false);
+						}
+					}
+				}
+			} else {
+				current = copySchemaWithout(current, combiner);
 			}
-			const mixed = collapseMixedTypeCombinerVariants(current, combiner);
-			if (mixed !== current) {
-				current = mixed;
-				changed = true;
-			}
+			changed = true;
 		}
 	}
 	return current;
 }
 
-interface NullableExtractionResult {
-	schema: unknown;
-	nullable: boolean;
-}
-
-function extractNullableUnionSchema(schema: unknown): NullableExtractionResult {
-	if (!isJsonObject(schema)) {
-		return { schema, nullable: false };
-	}
-
-	if (schema.nullable === true) {
-		const nextSchema = { ...schema };
-		delete nextSchema.nullable;
-		return { schema: nextSchema, nullable: true };
-	}
-
-	if (Array.isArray(schema.type)) {
-		const typeVariants = schema.type.filter((entry): entry is string => typeof entry === "string");
-		const nonNullTypes = typeVariants.filter(entry => entry !== "null");
-		if (typeVariants.includes("null") && nonNullTypes.length === 1) {
-			const nextSchema = { ...schema, type: nonNullTypes[0] };
-			return { schema: nextSchema, nullable: true };
-		}
-	}
-
-	for (const combiner of JSON_SCHEMA_COMBINERS) {
-		const variantsRaw = schema[combiner];
-		if (!Array.isArray(variantsRaw)) continue;
-
-		let hasNullVariant = false;
-		const nonNullVariants: unknown[] = [];
-		for (const variant of variantsRaw) {
-			if (isJsonObject(variant) && variant.type === "null") {
-				let keyCount = 0;
-				for (const k in variant) {
-					if (!Object.hasOwn(variant, k)) continue;
-					if (++keyCount > 1) break;
-				}
-				if (keyCount === 1) {
-					hasNullVariant = true;
-					continue;
-				}
-			}
-			nonNullVariants.push(variant);
-		}
-
-		if (!hasNullVariant || nonNullVariants.length !== 1 || !isJsonObject(nonNullVariants[0])) {
-			continue;
-		}
-
-		const nextSchema = copySchemaWithout(schema, combiner);
-		const nonNullVariant = nonNullVariants[0];
-		for (const key in nonNullVariant) {
-			if (!Object.hasOwn(nonNullVariant, key)) continue;
-			const value = nonNullVariant[key];
-			const existingValue = nextSchema[key];
-			if (existingValue !== undefined && !areJsonValuesEqual(existingValue, value)) {
-				return { schema, nullable: false };
-			}
-			if (existingValue === undefined) {
-				nextSchema[key] = value;
-			}
-		}
-		return { schema: nextSchema, nullable: true };
-	}
-
-	return { schema, nullable: false };
-}
-
-interface NullableNormalizationResult {
-	schema: unknown;
-	nullable: boolean;
-}
-
-function normalizeNullablePropertiesForCloudCodeAssist(
-	value: unknown,
-	isPropertySchema = false,
-	epoch: number = epochNext(),
-	insideSchemaMap = false,
-): NullableNormalizationResult {
+function projectSchemaForCursor(value: unknown, insideSchemaMap: boolean): unknown {
 	if (Array.isArray(value)) {
-		if (!once(value, epoch)) {
-			return { schema: [], nullable: false };
+		if (!enter(value)) return [];
+		try {
+			return value.map(entry => projectSchemaForCursor(entry, false));
+		} finally {
+			exit(value);
 		}
-		return {
-			schema: value.map(entry => normalizeNullablePropertiesForCloudCodeAssist(entry, false, epoch).schema),
-			nullable: false,
-		};
 	}
-	if (!isJsonObject(value)) {
-		return { schema: value, nullable: false };
-	}
-	if (!once(value, epoch)) {
-		return { schema: {}, nullable: false };
-	}
-
-	const normalized: JsonObject = {};
-	for (const key in value) {
-		if (!Object.hasOwn(value, key)) continue;
-		const entry = value[key];
-		const childKind = classifySchemaChild(key, entry, insideSchemaMap);
-		normalized[key] = childKind
-			? normalizeNullablePropertiesForCloudCodeAssist(entry, false, epoch, childKind === "map").schema
-			: entry;
-	}
-	if (insideSchemaMap) return { schema: normalized, nullable: false };
-
-	if (isJsonObject(normalized.properties)) {
-		const properties = normalized.properties;
-		const required = new Set(
-			Array.isArray(normalized.required)
-				? normalized.required.filter((entry): entry is string => typeof entry === "string")
-				: [],
-		);
-		const nextProperties: JsonObject = {};
-		for (const name in properties) {
-			if (!Object.hasOwn(properties, name)) continue;
-			const normalizedProperty = normalizeNullablePropertiesForCloudCodeAssist(properties[name], true, epoch);
-			nextProperties[name] = normalizedProperty.schema;
-			if (normalizedProperty.nullable) {
-				required.delete(name);
+	if (!isJsonObject(value)) return value;
+	if (!enter(value)) return {};
+	try {
+		const result: JsonObject = {};
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			const entry = value[key];
+			// A `not` subschema is a negative constraint: widening its contents
+			// would make the negation reject a superset of the canonical schema.
+			// Cursor cannot carry the combiner, and no faithful widening exists, so
+			// drop the whole negation — always sound, since removing a restriction
+			// only broadens acceptance (fixes the `not: {}` inversion, issue #10432).
+			if (!insideSchemaMap && key === "not" && containsSchemaCombiner(entry, false, epochNext())) {
+				continue;
 			}
+			const childKind = classifySchemaChild(key, entry, insideSchemaMap);
+			result[key] = childKind ? projectSchemaForCursor(entry, childKind === "map") : entry;
 		}
-		normalized.properties = nextProperties;
-		if (Array.isArray(normalized.required)) {
-			normalized.required = Array.from(required);
-		}
+		return insideSchemaMap ? result : projectNodeCombinersForCursor(result);
+	} finally {
+		exit(value);
 	}
-
-	if (!isPropertySchema) {
-		return { schema: normalized, nullable: false };
-	}
-
-	return extractNullableUnionSchema(normalized);
 }
 
-function createResidualIncompatibilityChecks(
-	checks: ReadonlyArray<ResidualSchemaIncompatibility> | undefined,
-): ResidualIncompatibilityChecks | undefined {
-	if (!checks || checks.length === 0) return undefined;
-	const result: ResidualIncompatibilityChecks = {
-		typeArray: false,
-		typeNull: false,
-		nullable: false,
-		combiners: false,
-		not: false,
-	};
-	for (const check of checks) {
-		switch (check) {
-			case "type-array":
-				result.typeArray = true;
-				break;
-			case "type-null":
-				result.typeNull = true;
-				break;
-			case "nullable":
-				result.nullable = true;
-				break;
-			case "not":
-				result.not = true;
-				break;
-			case "combiners":
-				result.combiners = true;
-				break;
-		}
-	}
-	return result;
-}
-
-function hasResidualSchemaIncompatibilities(
-	value: unknown,
-	checks: ResidualIncompatibilityChecks,
-	epoch: number = epochNext(),
-	insideSchemaMap = false,
-): boolean {
-	if (Array.isArray(value)) {
-		if (!once(value, epoch)) return false;
-		return value.some(entry => hasResidualSchemaIncompatibilities(entry, checks, epoch, false));
-	}
-	if (!isJsonObject(value)) {
-		return false;
-	}
-	if (!once(value, epoch)) {
-		return false;
-	}
-
-	if (!insideSchemaMap) {
-		if (checks.typeArray && Array.isArray(value.type)) return true;
-		if (checks.typeNull && value.type === "null") return true;
-		if (checks.nullable && Object.hasOwn(value, "nullable")) return true;
-		if (checks.not && Object.hasOwn(value, "not")) return true;
-		if (checks.combiners) {
-			for (const combiner of CCA_FORBIDDEN_COMBINERS) {
-				if (Array.isArray(value[combiner])) return true;
-			}
-		}
-	}
-	for (const key in value) {
-		if (!Object.hasOwn(value, key)) continue;
-		const entry = value[key];
-		const childKind = classifySchemaChild(key, entry, insideSchemaMap);
-		if (childKind && hasResidualSchemaIncompatibilities(entry, checks, epoch, childKind === "map")) {
-			return true;
-		}
-	}
-	return false;
+/**
+ * Project a tool's wire schema onto the subset Cursor's MCP tool catalog
+ * accepts. Cursor rejects the entire request with a provider 400 when any
+ * advertised schema carries a composition keyword (issue #10432); this removes
+ * `anyOf`/`oneOf`/`allOf` everywhere while preserving representable guidance and
+ * only ever widening acceptance, so every input the canonical schema accepts is
+ * still accepted by the advertised projection. The canonical schema (used for
+ * execution-time argument validation) is never mutated.
+ */
+export function sanitizeSchemaForCursor(schema: JsonObject): JsonObject {
+	return projectSchemaForCursor(dereferenceJsonSchema(schema), false) as JsonObject;
 }
 
 export function normalizeSchema(value: unknown, options: NormalizeSchemaOptions): unknown {
 	const upgraded = upgradeJsonSchemaTo202012(value);
 	const dereferenced = dereferenceJsonSchema(upgraded);
-	let normalized = normalizeSchemaNode(dereferenced, {
+	return normalizeSchemaNode(dereferenced, {
 		...options,
 		insideSchemaMap: false,
 		booleanIsSubschema: true,
 	});
-	if (options.stripResidualCombinersFixpoint) {
-		normalized = stripResidualCombiners(normalized);
-	}
-	if (options.extractNullableFromUnions) {
-		normalized = normalizeNullablePropertiesForCloudCodeAssist(normalized).schema;
-	}
-	const residualChecks = createResidualIncompatibilityChecks(options.rejectResidualIncompatibilities);
-	if (residualChecks && hasResidualSchemaIncompatibilities(normalized, residualChecks)) {
-		logger.debug("Schema has residual provider incompatibilities, using fallback");
-		return options.validateAndFallback?.fallback ?? normalized;
-	}
-	if (options.validateAndFallback && !isValidJsonSchema(normalized)) {
-		logger.debug("Schema failed validation, using fallback");
-		return options.validateAndFallback.fallback;
-	}
-	return normalized;
 }
 
 export function normalizeSchemaForGoogle(value: unknown): unknown {
@@ -1099,44 +861,15 @@ export function normalizeSchemaForGoogle(value: unknown): unknown {
 		unsupportedFields: isGoogleUnsupportedSchemaField,
 		normalizeFieldNames: true,
 		collapseNullFields: true,
-		normalizeTypeArrayToNullable: true,
+		scalarizeTypeArrays: true,
 		stripNullableKeyword: false,
 		autoPropertyOrdering: true,
 		ensureObjectProperties: true,
 		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
 		inferTypeForBareEnum: true,
 		dropNonScalarEnum: false,
 		stringEnumsOnly: true,
 		foldOneOfIntoAnyOf: false,
-	});
-}
-
-export function normalizeSchemaForCCA(value: unknown): unknown {
-	return normalizeSchema(value, {
-		coerceBooleanSubschemas: "standard",
-		unsupportedFields: isGoogleUnsupportedSchemaField,
-		normalizeFieldNames: true,
-		collapseNullFields: false,
-		normalizeTypeArrayToNullable: true,
-		stripNullableKeyword: true,
-		autoPropertyOrdering: false,
-		ensureObjectProperties: true,
-		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: true,
-		collapseSameTypeCombiners: true,
-		collapseMixedTypeCombiners: true,
-		stripResidualCombinersFixpoint: true,
-		extractNullableFromUnions: true,
-		inferTypeForBareEnum: true,
-		dropNonScalarEnum: false,
-		foldOneOfIntoAnyOf: false,
-		rejectResidualIncompatibilities: ["type-array", "type-null", "nullable", "combiners", "not"],
-		validateAndFallback: { fallback: CLOUD_CODE_ASSIST_CLAUDE_FALLBACK_SCHEMA },
 	});
 }
 
@@ -1145,17 +878,12 @@ export function normalizeSchemaForMCP(value: unknown): unknown {
 		unsupportedFields: isMcpUnsupportedSchemaField,
 		normalizeFieldNames: false,
 		collapseNullFields: false,
-		normalizeTypeArrayToNullable: false,
+		scalarizeTypeArrays: false,
 		foldOneOfIntoAnyOf: false,
 		stripNullableKeyword: true,
 		autoPropertyOrdering: false,
 		ensureObjectProperties: false,
 		liftStrippedToDescription: false,
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
 		inferTypeForBareEnum: false,
 		dropNonScalarEnum: false,
 	});
@@ -1173,8 +901,9 @@ export function normalizeSchemaForMCP(value: unknown): unknown {
  *    rejected; collapse to `enum` with an inferred scalar `type`.
  *  - `oneOf` is not an MFJS combinator (only `anyOf` is); residual `oneOf` is
  *    folded into `anyOf`.
- *  - `type` must be a scalar string; `type: [...]` arrays are reduced to a
- *    single scalar (the `null` branch is dropped — `nullable` is unsupported).
+ *  - `type` must be a scalar string; `["T", "null"]` reduces to `T` (the
+ *    `null` member is dropped — `nullable` is unsupported) and a multi-type
+ *    array becomes one typed `anyOf` branch per type.
  *  - Enum-bearing nodes get an inferred `type` (the idiomatic MFJS form; a bare
  *    `enum` is valid too) so `anyOf` branches always carry a `type`.
  *  - Validation/decorative keywords (`minItems`, `maxItems`, `maxLength`,
@@ -1197,16 +926,11 @@ export function normalizeSchemaForMoonshot(value: unknown): unknown {
 		unsupportedFields: isMoonshotUnsupportedSchemaField,
 		normalizeFieldNames: false,
 		collapseNullFields: false,
-		normalizeTypeArrayToNullable: true,
+		scalarizeTypeArrays: true,
 		stripNullableKeyword: true,
 		autoPropertyOrdering: false,
 		ensureObjectProperties: false,
 		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
 		inferTypeForBareEnum: true,
 		dropNonScalarEnum: true,
 		foldOneOfIntoAnyOf: true,
@@ -1256,6 +980,31 @@ const OPEN_SUBSCHEMA_WIDENING = Object.freeze({
 	],
 });
 
+/** Maps `items` through `normalize`, returning `items` itself when no element changed (copy-on-write walks). */
+function mapArrayIfChanged(items: unknown[], normalize: (item: unknown) => unknown): unknown[] {
+	let changed = false;
+	const output = items.map(item => {
+		const next = normalize(item);
+		if (next !== item) changed = true;
+		return next;
+	});
+	return changed ? output : items;
+}
+
+/** Maps a subschema map's values through `normalize`, returning `map` itself when no value changed (copy-on-write walks). */
+function mapValuesIfChanged(map: JsonObject, normalize: (value: unknown) => unknown): JsonObject {
+	let changed = false;
+	const output: JsonObject = {};
+	for (const key in map) {
+		if (!Object.hasOwn(map, key)) continue;
+		const value = map[key];
+		const next = normalize(value);
+		if (next !== value) changed = true;
+		output[key] = next;
+	}
+	return changed ? output : map;
+}
+
 /**
  * Rewrites standard JSON Schema forms that Ollama's Go `/api/chat` tool parser
  * cannot unmarshal into its object-shaped `Schema` struct.
@@ -1266,13 +1015,7 @@ export function sanitizeSchemaForOllama(schema: JsonObject): JsonObject {
 		if (value === false) return { not: OPEN_SUBSCHEMA_WIDENING };
 		if (!isJsonObject(value)) {
 			if (!Array.isArray(value)) return value;
-			let changed = false;
-			const output = value.map(item => {
-				const next = normalizeNode(item);
-				if (next !== item) changed = true;
-				return next;
-			});
-			return changed ? output : value;
+			return mapArrayIfChanged(value, normalizeNode);
 		}
 
 		let changed = false;
@@ -1300,24 +1043,9 @@ export function sanitizeSchemaForOllama(schema: JsonObject): JsonObject {
 
 			let next = child;
 			if (Object.hasOwn(SUBSCHEMA_MAP_KEYS, key) && isJsonObject(child)) {
-				let mapChanged = false;
-				const mapOutput: JsonObject = {};
-				for (const childKey in child) {
-					if (!Object.hasOwn(child, childKey)) continue;
-					const mapChild = child[childKey];
-					const normalizedChild = normalizeNode(mapChild);
-					if (normalizedChild !== mapChild) mapChanged = true;
-					mapOutput[childKey] = normalizedChild;
-				}
-				next = mapChanged ? mapOutput : child;
+				next = mapValuesIfChanged(child, normalizeNode);
 			} else if (Object.hasOwn(SUBSCHEMA_ARRAY_KEYS, key) && Array.isArray(child)) {
-				let arrayChanged = false;
-				const arrayOutput = child.map(item => {
-					const normalizedItem = normalizeNode(item);
-					if (normalizedItem !== item) arrayChanged = true;
-					return normalizedItem;
-				});
-				next = arrayChanged ? arrayOutput : child;
+				next = mapArrayIfChanged(child, normalizeNode);
 			} else if (OLLAMA_SCHEMA_VALUE_KEYS.has(key)) {
 				next = normalizeNode(child);
 			}
@@ -1350,7 +1078,7 @@ const GRAMMAR_SCHEMA_VALUE_KEYS: Record<string, true> = {
 	contentSchema: true,
 	propertyNames: true,
 	if: true,
-	// biome-ignore lint/suspicious/noThenProperty: JSON Schema keyword
+	// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword
 	then: true,
 	else: true,
 	not: true,
@@ -1376,13 +1104,7 @@ export function sanitizeSchemaForGrammar(schema: JsonObject): JsonObject {
 		if (value === true) return isSubschema ? OPEN_SUBSCHEMA_WIDENING : value;
 		if (value === false) return isSubschema ? { not: OPEN_SUBSCHEMA_WIDENING } : value;
 		if (Array.isArray(value)) {
-			let changed = false;
-			const output = value.map(item => {
-				const next = normalizeNode(item, isSubschema);
-				if (next !== item) changed = true;
-				return next;
-			});
-			return changed ? output : value;
+			return mapArrayIfChanged(value, item => normalizeNode(item, isSubschema));
 		}
 		if (!isJsonObject(value)) return value;
 
@@ -1393,24 +1115,9 @@ export function sanitizeSchemaForGrammar(schema: JsonObject): JsonObject {
 			const child = value[key];
 			let next = child;
 			if (Object.hasOwn(SUBSCHEMA_MAP_KEYS, key) && isJsonObject(child)) {
-				let mapChanged = false;
-				const mapOutput: JsonObject = {};
-				for (const childKey in child) {
-					if (!Object.hasOwn(child, childKey)) continue;
-					const mapChild = child[childKey];
-					const normalizedChild = normalizeNode(mapChild, true);
-					if (normalizedChild !== mapChild) mapChanged = true;
-					mapOutput[childKey] = normalizedChild;
-				}
-				next = mapChanged ? mapOutput : child;
+				next = mapValuesIfChanged(child, entry => normalizeNode(entry, true));
 			} else if (Object.hasOwn(SUBSCHEMA_ARRAY_KEYS, key) && Array.isArray(child)) {
-				let arrayChanged = false;
-				const arrayOutput = child.map(item => {
-					const normalizedItem = normalizeNode(item, true);
-					if (normalizedItem !== item) arrayChanged = true;
-					return normalizedItem;
-				});
-				next = arrayChanged ? arrayOutput : child;
+				next = mapArrayIfChanged(child, item => normalizeNode(item, true));
 			} else if (Object.hasOwn(GRAMMAR_SCHEMA_VALUE_KEYS, key)) {
 				next = normalizeNode(child, true);
 			} else if ((key === "additionalProperties" || key === "unevaluatedProperties") && typeof child !== "boolean") {
@@ -1462,8 +1169,15 @@ const OPENAI_RESPONSES_SCHEMA_VALUE_KEYS = new Set([
 /**
  * OpenAI Responses rejects `oneOf` in tool schemas even when strict mode is
  * disabled, and rejects every schema node with `type: "object"` unless it has
- * a `properties` member. Normalize only schema-valued positions so literal
- * payloads under `enum`, `const`, `default`, and `examples` remain unchanged.
+ * a `properties` member. Codex opts into repairing arrays without `items` with
+ * explicit open `items: true`, including the default open tail after
+ * `prefixItems`, which makes strict adaptation fall back to non-strict.
+ * The repair is off by default: other Responses routes include grammar
+ * backends that cannot compile boolean subschemas. If `unevaluatedItems`
+ * appears in any schema position, repair is disabled for the whole tool:
+ * references and composition can carry evaluated-item effects across subtrees.
+ * Normalize only schema-valued positions so literal payloads under `enum`,
+ * `const`, `default`, and `examples` remain unchanged.
  *
  * Identity-preserving: returns the input reference unchanged when no rewrite
  * occurred so callers can dedupe via reference equality (and the strict-mode
@@ -1471,34 +1185,79 @@ const OPENAI_RESPONSES_SCHEMA_VALUE_KEYS = new Set([
  * concatenated (the wire payload accepts a single union; preserving both
  * would not survive).
  */
-export function sanitizeSchemaForOpenAIResponses(schema: JsonObject): JsonObject {
-	return normalizeOpenAIResponsesSchemaNode(schema, new WeakMap()) as JsonObject;
+export function sanitizeSchemaForOpenAIResponses(
+	schema: JsonObject,
+	options?: { repairArrayItems?: boolean },
+): JsonObject {
+	const repairArrayItems = options?.repairArrayItems === true && !containsUnevaluatedItems(schema);
+	return normalizeOpenAIResponsesSchemaNode(schema, new WeakMap(), repairArrayItems) as JsonObject;
+}
+
+function containsUnevaluatedItems(value: unknown, epoch: number = epochNext()): boolean {
+	if (Array.isArray(value)) {
+		if (!once(value, epoch)) return false;
+		for (const entry of value) {
+			if (containsUnevaluatedItems(entry, epoch)) return true;
+		}
+		return false;
+	}
+	if (!isJsonObject(value) || !once(value, epoch)) return false;
+	if (Object.hasOwn(value, "unevaluatedItems")) return true;
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		const child = value[key];
+		if (OPENAI_RESPONSES_SCHEMA_MAP_KEYS.has(key) && isJsonObject(child)) {
+			for (const name in child) {
+				if (Object.hasOwn(child, name) && containsUnevaluatedItems(child[name], epoch)) return true;
+			}
+		} else if (
+			(OPENAI_RESPONSES_SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(child)) ||
+			OPENAI_RESPONSES_SCHEMA_VALUE_KEYS.has(key)
+		) {
+			if (containsUnevaluatedItems(child, epoch)) return true;
+		}
+	}
+	return false;
 }
 
 /**
  * Alias for {@link sanitizeSchemaForOpenAIResponses} matching the
  * `normalizeSchemaFor*` dispatcher naming used elsewhere in this module.
  */
-export const normalizeSchemaForOpenAIResponses: (schema: JsonObject) => JsonObject = sanitizeSchemaForOpenAIResponses;
+export const normalizeSchemaForOpenAIResponses: typeof sanitizeSchemaForOpenAIResponses =
+	sanitizeSchemaForOpenAIResponses;
 const OPENAI_UNSUPPORTED_REGEX_LOOKAROUNDS = new Set(["=", "!", "<=", "<!"]);
 const OPENAI_RESPONSES_PATTERN_PROPERTIES_FALLBACK = ".*";
 
-function hasOpenAIUnsupportedRegexLookaround(pattern: string): boolean {
-	let groupStart = pattern.indexOf("(?");
-	while (groupStart !== -1) {
-		let escapes = 0;
-		for (let i = groupStart - 1; i >= 0 && pattern[i] === "\\"; i--) escapes++;
-		if (escapes % 2 === 0) {
-			const operator =
-				pattern[groupStart + 2] === "<" ? pattern.slice(groupStart + 2, groupStart + 4) : pattern[groupStart + 2];
+/**
+ * Whether OpenAI's tool-schema regex validator rejects `pattern` although ECMAScript accepts it:
+ * lookaround groups, or an unescaped `[` inside a character class (a literal in ECMAScript, a
+ * nested class for OpenAI, which then reports the outer class as unclosed — e.g. `^[^[\]]*$`).
+ */
+function isOpenAIUnsupportedRegex(pattern: string): boolean {
+	let inClass = false;
+	for (let i = 0; i < pattern.length; i++) {
+		const char = pattern[i];
+		if (char === "\\") {
+			i++;
+		} else if (inClass) {
+			if (char === "]") inClass = false;
+			else if (char === "[") return true;
+		} else if (char === "[") {
+			inClass = true;
+		} else if (char === "(" && pattern[i + 1] === "?") {
+			const operator = pattern[i + 2] === "<" ? pattern.slice(i + 2, i + 4) : pattern[i + 2];
 			if (OPENAI_UNSUPPORTED_REGEX_LOOKAROUNDS.has(operator)) return true;
 		}
-		groupStart = pattern.indexOf("(?", groupStart + 2);
 	}
 	return false;
 }
 
-function normalizeOpenAIResponsesSchemaNode(value: unknown, cache: WeakMap<JsonObject, unknown>): unknown {
+function normalizeOpenAIResponsesSchemaNode(
+	value: unknown,
+	cache: WeakMap<JsonObject, unknown>,
+	repairArrayItems: boolean,
+): unknown {
 	if (!isJsonObject(value)) return value;
 
 	// `{}` (empty JSON Schema) ≡ `true` (JSON Schema draft 2020-12 §4.3.1).
@@ -1534,11 +1293,7 @@ function normalizeOpenAIResponsesSchemaNode(value: unknown, cache: WeakMap<JsonO
 			changed = true;
 			continue;
 		}
-		if (
-			key === "pattern" &&
-			typeof value.pattern === "string" &&
-			hasOpenAIUnsupportedRegexLookaround(value.pattern)
-		) {
+		if (key === "pattern" && typeof value.pattern === "string" && isOpenAIUnsupportedRegex(value.pattern)) {
 			changed = true;
 			continue;
 		}
@@ -1546,21 +1301,29 @@ function normalizeOpenAIResponsesSchemaNode(value: unknown, cache: WeakMap<JsonO
 		const child = value[key];
 		let next: unknown = child;
 		if (key === "patternProperties" && isJsonObject(child)) {
-			next = normalizeOpenAIResponsesSchemaMap(child, cache, true);
+			next = normalizeOpenAIResponsesSchemaMap(child, cache, true, repairArrayItems);
 		} else if (OPENAI_RESPONSES_SCHEMA_MAP_KEYS.has(key) && isJsonObject(child)) {
-			next = normalizeOpenAIResponsesSchemaMap(child, cache, false);
+			next = normalizeOpenAIResponsesSchemaMap(child, cache, false, repairArrayItems);
 		} else if (OPENAI_RESPONSES_SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(child)) {
-			next = normalizeOpenAIResponsesSchemaArray(child, cache);
+			next = mapArrayIfChanged(child, item => normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems));
 		} else if (OPENAI_RESPONSES_SCHEMA_VALUE_KEYS.has(key) && isJsonObject(child)) {
-			next = normalizeOpenAIResponsesSchemaNode(child, cache);
+			next = normalizeOpenAIResponsesSchemaNode(child, cache, repairArrayItems);
 		}
 
 		if (next !== child) changed = true;
-		output[key] = next;
+		// Match cloneJsonTree's hardened copy: JSON keys must not invoke the
+		// legacy __proto__ setter on the accumulator.
+		if (key === "__proto__") {
+			Object.defineProperty(output, key, { value: next, enumerable: true, writable: true, configurable: true });
+		} else {
+			output[key] = next;
+		}
 	}
 
 	if (Array.isArray(value.oneOf)) {
-		const rewrittenOneOf = normalizeOpenAIResponsesSchemaArray(value.oneOf, cache);
+		const rewrittenOneOf = mapArrayIfChanged(value.oneOf, item =>
+			normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems),
+		);
 		const existingAnyOf = output.anyOf;
 		output.anyOf = Array.isArray(existingAnyOf)
 			? [...existingAnyOf, ...(rewrittenOneOf as unknown[])]
@@ -1572,6 +1335,23 @@ function normalizeOpenAIResponsesSchemaNode(value: unknown, cache: WeakMap<JsonO
 	// properties requirement.
 	if (declaresObjectType(value.type) && !Object.hasOwn(value, "properties")) {
 		output.properties = {};
+		// A bare object is open in JSON Schema. The placeholder `properties: {}` alone reads
+		// as a declared empty shape, which strict adaptation would close (issue #10125).
+		if (isBareOpenObject(value)) output.additionalProperties = true;
+		changed = true;
+	}
+
+	// An omitted `items` permits any element, including the tail after
+	// `prefixItems`; make that default explicit without changing the tuple.
+	// Strict sanitization also infers arrays from typeless `prefixItems`.
+	if (
+		repairArrayItems &&
+		(value.type === "array" ||
+			(Array.isArray(value.type) && value.type.includes("array")) ||
+			(value.type === undefined && Array.isArray(value.prefixItems))) &&
+		value.items === undefined
+	) {
+		output.items = true;
 		changed = true;
 	}
 
@@ -1593,34 +1373,44 @@ function declaresObjectType(type: unknown): boolean {
 	return false;
 }
 
-function normalizeOpenAIResponsesSchemaArray(value: unknown[], cache: WeakMap<JsonObject, unknown>): unknown[] {
-	let changed = false;
-	const output = value.map(item => {
-		const next = normalizeOpenAIResponsesSchemaNode(item, cache);
-		if (next !== item) changed = true;
-		return next;
-	});
-	return changed ? output : value;
+/**
+ * An object node with no `properties`, no `additionalProperties`, and no
+ * `$ref`/combinator supplying its shape: open in JSON Schema, but strict
+ * enforcement would close it to `{}`-only (issue #10125).
+ */
+function isBareOpenObject(schema: Record<string, unknown>): boolean {
+	return (
+		declaresObjectType(schema.type) &&
+		!isJsonObject(schema.properties) &&
+		!Object.hasOwn(schema, "additionalProperties") &&
+		!Object.hasOwn(schema, "$ref") &&
+		!COMBINATOR_KEYS.some(key => Array.isArray(schema[key]))
+	);
 }
 
 function normalizeOpenAIResponsesSchemaMap(
 	schemaMap: JsonObject,
 	cache: WeakMap<JsonObject, unknown>,
 	stripUnsupportedRegexKeys: boolean,
+	repairArrayItems: boolean,
 ): JsonObject {
 	let changed = false;
 	const output: JsonObject = {};
 	for (const key in schemaMap) {
 		if (!Object.hasOwn(schemaMap, key)) continue;
 		const child = schemaMap[key];
-		const next = normalizeOpenAIResponsesSchemaNode(child, cache);
+		const next = normalizeOpenAIResponsesSchemaNode(child, cache, repairArrayItems);
 		if (next !== child) changed = true;
-		if (stripUnsupportedRegexKeys && hasOpenAIUnsupportedRegexLookaround(key)) {
+		if (stripUnsupportedRegexKeys && isOpenAIUnsupportedRegex(key)) {
 			changed = true;
 			appendOpenAIResponsesFallbackPatternProperty(output, next);
 			continue;
 		}
-		output[key] = next;
+		if (key === "__proto__") {
+			Object.defineProperty(output, key, { value: next, enumerable: true, writable: true, configurable: true });
+		} else {
+			output[key] = next;
+		}
 	}
 	return changed ? output : schemaMap;
 }
@@ -1720,12 +1510,12 @@ function inferStrictPrimitiveTypeFromEnumOrConst(node: Record<string, unknown>):
 }
 
 /**
- * Per-schema-object memoization slot. The result of `tryEnforceStrictSchema`
- * is stamped directly onto the input via `stamp(target, kStrictSchema, …)`
- * so repeated calls (different providers, retries, batching) reuse the same
+ * Per-schema-object memoization key. The result of `tryEnforceStrictSchema`
+ * is memoized against the input via `stamp(target, kStrictSchema, …)` so
+ * repeated calls (different providers, retries, batching) reuse the same
  * computed pair without re-walking the tree.
  */
-const kStrictSchema = Symbol("pi.schema.strict");
+const kStrictSchema = Symbol("omp.schema.strict");
 
 /**
  * A boolean schema (`true`/`false`) or the empty object schema `{}`: an
@@ -1746,6 +1536,9 @@ function isUnrepresentableStrictBranch(value: unknown): boolean {
  *  - `patternProperties` (open keyset matched by regex),
  *  - `additionalProperties: true` or `additionalProperties: <schema>` (open
  *    keyset with optional further constraint).
+ *  - an object with no `properties`, `additionalProperties`, `$ref` or
+ *    combinator supplying its shape: open in
+ *    JSON Schema, but `enforceStrictSchema` would close it to `{}`-only.
  *  - boolean schemas (`true`/`false`) inside `anyOf`/`oneOf`/`allOf`/`items`/
  *    `prefixItems` — strict providers (OpenAI/Codex) reject the unconstrained
  *    branch, and `enforceStrictSchema` would otherwise wave the non-object
@@ -1772,6 +1565,7 @@ function hasUnrepresentableStrictObjectMap(schema: Record<string, unknown>, epoc
 	if (hasPatternProperties || hasSchemaAdditionalProperties) {
 		return true;
 	}
+	if (isBareOpenObject(schema)) return true;
 
 	if (isJsonObject(schema.properties)) {
 		const properties = schema.properties;
@@ -2295,19 +2089,15 @@ export function tryEnforceStrictSchema(schema: Record<string, unknown>): {
 }
 
 /**
- * Resolve a JSON-pointer-style `$ref` against the root schema. Mirrors the
- * OpenAI SDK's `resolve_ref` helper: only local refs starting with `#/` are
- * supported, and each segment must dereference to a dictionary.
- * Cite: openai-python/src/openai/lib/_pydantic.py:118-129
+ * Resolve a URI-fragment JSON Pointer against the root schema. Each segment
+ * must dereference to a dictionary, as in the OpenAI SDK's `resolve_ref` helper.
  */
 function resolveStrictRef(root: Record<string, unknown>, ref: string): Record<string, unknown> | undefined {
-	if (!ref.startsWith("#/")) return undefined;
-	const segments = ref.slice(2).split("/");
+	const pointer = parseLocalRefPointer(ref);
+	if (pointer === undefined || pointer.length === 0) return undefined;
 	let cursor: unknown = root;
-	for (const raw of segments) {
+	for (const segment of pointer) {
 		if (!isJsonObject(cursor)) return undefined;
-		// JSON Pointer unescape: ~1 → "/", ~0 → "~" (must run in that order).
-		const segment = raw.replace(/~1/g, "/").replace(/~0/g, "~");
 		cursor = cursor[segment];
 	}
 	return isJsonObject(cursor) ? cursor : undefined;

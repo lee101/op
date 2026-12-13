@@ -1,8 +1,8 @@
 /**
- * `op auth-broker` — manage the op credential vault.
+ * `omp auth-broker` — manage the omp credential vault.
  */
 
-import { Args, Command, Flags, renderCommandHelp } from "@openpaths/utils/cli";
+import { Args, Command, Flags, renderCommandHelp } from "@oh-my-pi/pi-utils/cli";
 import {
 	AUTH_BROKER_ACTIONS,
 	type AuthBrokerAction,
@@ -10,7 +10,7 @@ import {
 	runAuthBrokerCommand,
 } from "../cli/auth-broker-cli";
 import { authBrokerHelp as commandHelp } from "../cli/command-help";
-import { initTheme } from "../modes/theme/theme";
+import { initTheme } from "../ui/theme/service";
 
 export default class AuthBroker extends Command {
 	static description = commandHelp.description;
@@ -50,29 +50,33 @@ export default class AuthBroker extends Command {
 			description: "Also upload OAuth from local SQLite during migrate (default skips them)",
 		}),
 		"dry-run": Flags.boolean({ description: "Print actions without executing (import / login --via / migrate)" }),
+		"trust-proxy-headers": Flags.boolean({
+			description: "Trust forwarded peer IP headers from a reverse proxy (serve); off by default.",
+		}),
 	};
 
 	static examples = [
-		"# Boot the broker against the local SQLite store\n  op auth-broker serve",
-		"# Boot on a non-default port\n  op auth-broker serve --bind=127.0.0.1:9000",
-		"# Print the bearer token\n  op auth-broker token",
-		"# Rotate the bearer token\n  op auth-broker token --regenerate",
-		"# List supported OAuth providers\n  op auth-broker list",
-		"# Local login (run on the broker host)\n  op auth-broker login anthropic",
-		"# Interactive provider selection\n  op auth-broker login",
-		"# Remote login over SSH tunnel\n  op auth-broker login anthropic --via=user@broker",
-		"# Log out of a provider (interactive without provider arg)\n  op auth-broker logout anthropic",
-		"# Import a CLIProxyAPI auth dump\n  op auth-broker import ~/.cliproxy/auth",
-		"# Import a single CLIProxyAPI JSON, overriding the provider mapping\n  op auth-broker import ~/.cliproxy/auth/claude-foo.json --provider anthropic",
-		"# Preview a migration from local store + env vars to the configured broker\n  op auth-broker migrate --from-local --include-env --dry-run",
-		"# Apply the migration\n  op auth-broker migrate --from-local --include-env",
-		"# Health-check the configured remote broker\n  op auth-broker status",
+		"# Boot the broker against the local SQLite store\n  omp auth-broker serve",
+		"# Boot on a non-default port\n  omp auth-broker serve --bind=127.0.0.1:9000",
+		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-broker serve --trust-proxy-headers",
+		"# Print the bearer token\n  omp auth-broker token",
+		"# Rotate the bearer token\n  omp auth-broker token --regenerate",
+		"# List supported OAuth providers\n  omp auth-broker list",
+		"# Local login (run on the broker host)\n  omp auth-broker login anthropic",
+		"# Interactive provider selection\n  omp auth-broker login",
+		"# Remote login over SSH tunnel\n  omp auth-broker login anthropic --via=user@broker",
+		"# Log out of a provider (interactive without provider arg)\n  omp auth-broker logout anthropic",
+		"# Import a CLIProxyAPI auth dump\n  omp auth-broker import ~/.cliproxy/auth",
+		"# Import a single CLIProxyAPI JSON, overriding the provider mapping\n  omp auth-broker import ~/.cliproxy/auth/claude-foo.json --provider anthropic",
+		"# Preview a migration from local store + env vars to the configured broker\n  omp auth-broker migrate --from-local --include-env --dry-run",
+		"# Apply the migration\n  omp auth-broker migrate --from-local --include-env",
+		"# Health-check the configured remote broker\n  omp auth-broker status",
 	];
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(AuthBroker);
 		if (!args.action) {
-			renderCommandHelp("op", "auth-broker", AuthBroker);
+			renderCommandHelp("omp", "auth-broker", AuthBroker);
 			return;
 		}
 		const action = args.action as AuthBrokerAction;
@@ -92,9 +96,10 @@ export default class AuthBroker extends Command {
 				includeEnv: flags["include-env"],
 				includeOauth: flags["include-oauth"],
 				dryRun: flags["dry-run"],
+				trustProxyHeaders: flags["trust-proxy-headers"],
 			},
 		};
-		await initTheme();
+		initTheme();
 		await runAuthBrokerCommand(cmd);
 	}
 }

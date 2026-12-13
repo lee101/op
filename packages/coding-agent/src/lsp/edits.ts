@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger } from "@openpaths/utils";
+import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import type {
@@ -16,7 +16,8 @@ import type {
 	TextEdit,
 	WorkspaceEdit,
 } from "./types";
-import { uriToFile } from "./utils";
+import { uriToFile } from "./uri";
+import { readTextFromDisk } from "./utils";
 
 // =============================================================================
 // Text Edit Application
@@ -161,7 +162,7 @@ export function flattenWorkspaceTextEdits(edit: WorkspaceEdit): Map<string, Text
  * Edits are applied in reverse order (bottom-to-top) to preserve line/character indices.
  */
 export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<void> {
-	const content = await Bun.file(filePath).text();
+	const content = await readTextFromDisk(filePath);
 	const result = applyTextEditsToString(content, edits);
 	await Bun.write(filePath, result);
 }
@@ -191,7 +192,7 @@ export async function applyEditsThenRename(
 ): Promise<void> {
 	const backups: Array<{ filePath: string; original: string }> = [];
 	for (const { filePath, edits } of references) {
-		backups.push({ filePath, original: await Bun.file(filePath).text() });
+		backups.push({ filePath, original: await readTextFromDisk(filePath) });
 		await applyTextEdits(filePath, edits);
 	}
 	try {
@@ -282,7 +283,7 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 	}
 
 	// Flush text edits not followed by a resource op.
-	for (const uri of [...pending.keys()]) {
+	for (const uri of Array.from(pending.keys())) {
 		flushUri(uri);
 	}
 
@@ -376,7 +377,7 @@ export async function applyWorkspaceEdit(
 						// source, so let fs.rename change the case in place instead.
 						const sourceStat = await fs.lstat(oldPath);
 						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
-							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".op-displaced-"));
+							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
 							const holdFile = path.join(holdDir, path.basename(newPath));
 							try {
 								await fs.rename(newPath, holdFile);

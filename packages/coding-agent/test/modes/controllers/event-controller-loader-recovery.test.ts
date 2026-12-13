@@ -1,263 +1,182 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@openpaths/coding-agent/config/settings";
-import { EventController } from "@openpaths/coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@openpaths/coding-agent/modes/theme/theme";
-import type { InteractiveModeContext } from "@openpaths/coding-agent/modes/types";
-import type { AgentSessionEvent } from "@openpaths/coding-agent/session/agent-session";
+/**
+ * The working-row invariant: `agent_start` shows the turn's row; a transient row
+ * (auto-compaction, auto-retry) replaces it; once the session streams again the turn's
+ * row comes back. Also the OSC 9;4 progress bracket around those transitions.
+ */
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type WorkingSpec, workingMessage } from "../../../src/ui/dock/working";
+import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import {
+	AGENT_START,
+	agentEnd,
+	agentPause,
+	sessionEvents,
+	toolEnd,
+	useControllerEnv,
+} from "../../helpers/ucodingagen14";
 
-interface FakeWorkingLoader {
-	stop: Mock<() => void>;
-	kind: "working";
-}
+useControllerEnv();
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => setSystemTime());
 
 /**
- * Faithful model of the shared `statusContainer` + working-loader invariant that
- * InteractiveMode owns:
- *  - `agent_start` → `ensureLoadingAnimation()` only creates+attaches the loader
- *    when `loadingAnimation` is unset (the real `if (!this.loadingAnimation)`
- *    guard), so a stale, still-referenced loader makes it a no-op.
- *  - A transient overlay (auto-compaction / auto-retry) takes over the container.
- *
- * The regression: the overlay handlers cleared the container (detaching the
- * working loader) but left `loadingAnimation` set, so the resumed turn's
- * `agent_start` skipped re-attaching it — "Working…" vanished while the agent
- * kept streaming. The fix tears the working loader down (stop + dereference) so
- * the next `agent_start` recreates and re-attaches it.
+ * `send` emits from the main session to a subscribed controller and waits for its handling;
+ * `focused` puts a subagent in view, whose events reach the controller through `handleEvent`.
  */
-function createContext(options: { terminalProgress?: boolean } = {}) {
+function createContext(options: { terminalProgress?: boolean; focused?: boolean } = {}) {
 	const streamState = { isStreaming: false };
-	const children: unknown[] = [];
-	const statusContainer = {
-		children,
-		clear() {
-			children.length = 0;
-		},
-		disposeChildren() {
-			children.length = 0;
-		},
-		addChild(child: unknown) {
-			children.push(child);
-		},
-		removeChild(child: unknown) {
-			const index = children.indexOf(child);
-			if (index !== -1) children.splice(index, 1);
-		},
-	};
-	const workingLoaders: FakeWorkingLoader[] = [];
-	const setProgress = vi.fn();
-	const ctx = {
-		isInitialized: true,
-		settings: {
-			get: (path: string) => path === "terminal.showProgress" && options.terminalProgress === true,
-		},
-		statusLine: { invalidate: vi.fn(), markActivityStart: vi.fn(), markActivityEnd: vi.fn() },
-		updateEditorTopBorder: vi.fn(),
-		flushPendingCommandOutput: vi.fn(),
-		transcriptMessageComponents: new WeakMap(),
-		pendingTools: new Map<string, unknown>(),
-		hideThinkingBlock: false,
-		setWorkingMessage: vi.fn(),
-		clearPinnedError: vi.fn(),
-		loadingAnimation: undefined,
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
-		streamingComponent: undefined,
-		streamingMessage: undefined,
-		statusContainer,
-		chatContainer: { removeChild: vi.fn(), clear: vi.fn() },
-		flushPendingModelSwitch: vi.fn(async () => {}),
-		flushCompactionQueue: vi.fn(async () => {}),
-		rebuildChatFromMessages: vi.fn(),
-		reloadTodos: vi.fn(async () => {}),
-		showStatus: vi.fn(),
-		showWarning: vi.fn(),
-		showError: vi.fn(),
-		editor: { getText: () => "" },
-		sessionManager: { getSessionName: () => "test-session" },
-		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn(), terminal: { setProgress } },
-		viewSession: {
-			isCompacting: false,
-			getLastAssistantMessage: () => undefined,
-			get isStreaming() {
-				return streamState.isStreaming;
-			},
-		},
+	if (options.terminalProgress) cfgTerminalShowProgress.set(settings, true);
+	const setProgress = vi.fn((_active: boolean) => {});
+	const events = sessionEvents();
+	const ctx = createInteractiveModeContext({
+		setTerminalProgress: setProgress,
 		session: {
+			subscribe: events.subscribe,
 			get isStreaming() {
 				return streamState.isStreaming;
 			},
-			getToolByName: () => undefined,
 		},
-	} as unknown as InteractiveModeContext;
-	ctx.ensureLoadingAnimation = vi.fn(() => {
-		if (ctx.loadingAnimation) return;
-		statusContainer.clear();
-		const working: FakeWorkingLoader = { stop: vi.fn(), kind: "working" };
-		workingLoaders.push(working);
-		ctx.loadingAnimation = working as unknown as typeof ctx.loadingAnimation;
-		statusContainer.addChild(ctx.loadingAnimation);
+		viewSession: options.focused ? { isCompacting: false, getLastAssistantMessage: () => undefined } : undefined,
 	});
-	return { ctx, streamState, statusContainer, workingLoaders, setProgress };
+	const progress = () => setProgress.mock.calls.map(call => call[0]);
+	const controller = new EventController(ctx);
+	controller.subscribeToAgent();
+	// Focus swaps the view's subscription off main; the main-run one stays.
+	if (options.focused) ctx.unsubscribe?.();
+	const send = async (event: AgentSessionEvent) => {
+		events.emit(event);
+		await controller.runSerialized(async () => {});
+	};
+	return { ctx, streamState, setProgress, progress, controller, send };
 }
 
-const AGENT_START = { type: "agent_start" } as unknown as AgentSessionEvent;
-const AGENT_END = { type: "agent_end", messages: [] } as unknown as AgentSessionEvent;
-const COMPACTION_START = {
+const END = agentEnd();
+const PAUSE = agentPause(false);
+const COMPACTION_START: AgentSessionEvent = {
 	type: "auto_compaction_start",
 	reason: "overflow",
 	action: "context-full",
-} as unknown as AgentSessionEvent;
+};
 const COMPACTION_END = {
 	type: "auto_compaction_end",
 	action: "context-full",
 	result: { summary: "s", shortSummary: "s", tokensBefore: 10, details: {}, firstKeptEntryId: undefined },
 	willRetry: true,
 } as unknown as AgentSessionEvent;
-const RETRY_START = {
+const RETRY_START: AgentSessionEvent = {
 	type: "auto_retry_start",
 	attempt: 1,
 	maxAttempts: 3,
 	delayMs: 1000,
 	errorMessage: "overloaded",
-} as unknown as AgentSessionEvent;
-const TASK_TOOL_EXECUTION_END = {
-	type: "tool_execution_end",
-	toolCallId: "call-task-1",
-	toolName: "task",
-	args: {},
-	result: { content: [], details: {} },
-	isError: false,
-} as unknown as AgentSessionEvent;
+};
+const TASK_END = toolEnd("call-task-1", "task", { content: [], details: {} });
 
 describe("EventController loader recovery after overflow maintenance", () => {
-	beforeAll(async () => {
-		await initTheme(false);
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-		vi.useFakeTimers();
-	});
-
-	afterEach(() => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-		resetSettingsForTest();
-	});
-
-	it("re-shows the Working… loader after auto-compaction recovers and streams a new turn", async () => {
-		const { ctx, streamState, statusContainer, workingLoaders } = createContext();
-		const controller = new EventController(ctx);
-
-		// Turn 1 begins: the working loader is created and attached.
+	it.each([
+		["auto-compaction", [COMPACTION_START, COMPACTION_END], "compaction"],
+		["auto-retry", [RETRY_START, AGENT_START], "retry"],
+	] as const)("re-shows the Working… row after %s resumes the turn", async (_name, [overlay, resume], transient) => {
+		const { ctx, streamState, controller } = createContext();
 		await controller.handleEvent(AGENT_START);
-		const firstWorking = workingLoaders[0];
-		expect(firstWorking).toBeDefined();
-		expect(statusContainer.children).toContain(ctx.loadingAnimation);
+		expect(ctx.working).toBe("turn");
 
-		// Overflow recovery hands the status container to the auto-compaction loader.
-		// The original turn's agent_end is held while the prompt is in flight, so the
-		// session keeps reporting streaming throughout.
+		// The held agent_end keeps the session streaming through recovery.
 		streamState.isStreaming = true;
-		await controller.handleEvent(COMPACTION_START);
-
-		// The working loader must be fully torn down — not detached-but-referenced —
-		// so the upcoming agent_start can recreate it.
-		expect(firstWorking?.stop).toHaveBeenCalled();
-		expect(ctx.loadingAnimation).toBeUndefined();
-		expect(statusContainer.children).not.toContain(firstWorking);
-
-		await controller.handleEvent(COMPACTION_END);
-
-		// The retry continuation starts a fresh turn: the loader must reappear in the
-		// status container so streaming shows "Working…" again (issue: it stayed gone).
+		await controller.handleEvent(overlay);
+		expect(ctx.working).toBe(transient);
+		await controller.handleEvent(resume);
+		expect(ctx.working).toBe("turn");
 		await controller.handleEvent(AGENT_START);
-		expect(ctx.loadingAnimation).toBeDefined();
-		expect(statusContainer.children).toContain(ctx.loadingAnimation);
-		expect(workingLoaders).toHaveLength(2);
+		expect(ctx.working).toBe("turn");
 	});
 
-	it("re-shows the Working… loader after an auto-retry resumes the turn", async () => {
-		const { ctx, streamState, statusContainer, workingLoaders } = createContext();
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent(AGENT_START);
-		const firstWorking = workingLoaders[0];
-		expect(statusContainer.children).toContain(ctx.loadingAnimation);
-
-		// A transient error: the retry loader takes over the status container.
+	it("counts the auto-retry wait down from the attempt's start", async () => {
+		const { ctx, streamState, controller } = createContext();
+		setSystemTime(1_000_000);
 		streamState.isStreaming = true;
 		await controller.handleEvent(RETRY_START);
-		expect(firstWorking?.stop).toHaveBeenCalled();
-		expect(ctx.loadingAnimation).toBeUndefined();
-
-		// The retry attempt re-enters the agent loop, emitting a fresh agent_start.
-		await controller.handleEvent(AGENT_START);
-		expect(ctx.loadingAnimation).toBeDefined();
-		expect(statusContainer.children).toContain(ctx.loadingAnimation);
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		expect(spec.variant).toEqual({ kind: "retry", attempt: 1, max: 3, delayMs: 1000, reason: "overloaded" });
+		expect(spec.interruptKey).toBe("escape");
+		const line = (now: number) => workingMessage(spec, now, key => key);
+		expect(line(spec.startedAt)).toContain("Retrying (1/3) in 1.0s");
+		expect(line(spec.startedAt + 400)).toContain("in 600ms");
+		expect(line(spec.startedAt + 2_400)).toContain("in 0ms");
 	});
 
-	it("re-shows the Working… loader after a subagent task completes while the session keeps streaming", async () => {
-		const { ctx, streamState, statusContainer, workingLoaders } = createContext();
-		const controller = new EventController(ctx);
+	it.each([
+		[true, "turn"],
+		[false, undefined],
+	] as const)(
+		"tool_execution_end after a transient row took the row down (streaming=%p) leaves %p",
+		async (streaming, working) => {
+			const { ctx, streamState, controller } = createContext();
+			await controller.handleEvent(AGENT_START);
+			streamState.isStreaming = streaming;
+			ctx.clearWorking();
+			await controller.handleEvent(TASK_END);
+			expect(ctx.working).toBe(working);
+		},
+	);
 
-		// Turn begins: the working loader is created and attached.
-		await controller.handleEvent(AGENT_START);
-		const firstWorking = workingLoaders[0];
-		expect(firstWorking).toBeDefined();
-
-		// A transient overlay (auto-retry / auto-compaction) tore the loader down
-		// mid-tool; the session is still streaming when the subagent's task
-		// completes. Before the fix, `tool_execution_end` (unlike `_update`) did
-		// not re-arm the loader, so the UI looked idle while the agent kept going.
-		streamState.isStreaming = true;
-		ctx.loadingAnimation?.stop();
-		ctx.loadingAnimation = undefined;
-		statusContainer.clear();
-
-		await controller.handleEvent(TASK_TOOL_EXECUTION_END);
-
-		expect(ctx.loadingAnimation).toBeDefined();
-		expect(statusContainer.children).toContain(ctx.loadingAnimation);
-		expect(workingLoaders).toHaveLength(2);
+	it.each([
+		[
+			"through auto-compaction inside a live turn",
+			[AGENT_START, COMPACTION_START, COMPACTION_END],
+			[AGENT_START, END],
+		],
+		["around auto-compaction outside a turn", [COMPACTION_START], [COMPACTION_END]],
+		["for a turn that starts during auto-compaction", [COMPACTION_START, AGENT_START, COMPACTION_END], [END]],
+		["through a pause until an abort ends the run", [AGENT_START, COMPACTION_START, COMPACTION_END, PAUSE], [END]],
+		["for a scheduled continuation that does start", [AGENT_START, PAUSE, AGENT_START], [END]],
+	])("keeps OSC 9;4 progress on %s and ends it once", async (_name, busy, finish) => {
+		const { progress, send } = createContext({ terminalProgress: true });
+		for (const event of busy) await send(event);
+		expect(progress()).toEqual([true]);
+		for (const event of finish) await send(event);
+		expect(progress()).toEqual([true, false]);
 	});
 
-	it("does not re-arm the Working… loader on tool_execution_end once the session has stopped streaming", async () => {
-		const { ctx, streamState, statusContainer } = createContext();
-		const controller = new EventController(ctx);
-
+	it("keeps OSC 9;4 on main's run while a focused subagent's run ends, and ends it with main's", async () => {
+		const { progress, controller, send } = createContext({ terminalProgress: true, focused: true });
+		await send(AGENT_START);
 		await controller.handleEvent(AGENT_START);
-		ctx.loadingAnimation?.stop();
-		ctx.loadingAnimation = undefined;
-		statusContainer.clear();
-		streamState.isStreaming = false;
-
-		await controller.handleEvent(TASK_TOOL_EXECUTION_END);
-
-		// No streaming → reconciler must stay a no-op; the spinner is not the
-		// post-turn idle state.
-		expect(ctx.loadingAnimation).toBeUndefined();
-		expect(statusContainer.children).toHaveLength(0);
+		await controller.handleEvent(END);
+		expect(progress()).toEqual([true]);
+		await send(END);
+		expect(progress()).toEqual([true, false]);
 	});
 
-	it("mirrors agent and auto-compaction activity to OSC 9;4 when enabled", async () => {
-		const { ctx, setProgress } = createContext({ terminalProgress: true });
-		const controller = new EventController(ctx);
-
+	it("shows OSC 9;4 for a focused subagent's own run and drops it when focus leaves mid-run", async () => {
+		const { ctx, progress, controller } = createContext({ terminalProgress: true, focused: true });
 		await controller.handleEvent(AGENT_START);
-		expect(setProgress).toHaveBeenCalledTimes(1);
-		expect(setProgress).toHaveBeenLastCalledWith(true);
+		expect(progress()).toEqual([true]);
+		controller.retargetView(ctx.session, false);
+		expect(progress()).toEqual([true, false]);
+	});
 
-		await controller.handleEvent(COMPACTION_START);
-		expect(setProgress).toHaveBeenCalledTimes(1);
+	it("reports OSC 9;4 activity to Tern even when the setting is off", async () => {
+		const program = Bun.env.TERM_PROGRAM;
+		try {
+			Bun.env.TERM_PROGRAM = "vscode";
+			const outside = createContext();
+			await outside.send(AGENT_START);
+			expect(outside.setProgress).not.toHaveBeenCalled();
 
-		await controller.handleEvent(COMPACTION_END);
-		expect(setProgress).toHaveBeenCalledTimes(2);
-		expect(setProgress).toHaveBeenLastCalledWith(false);
-
-		await controller.handleEvent(AGENT_START);
-		await controller.handleEvent(AGENT_END);
-		expect(setProgress.mock.calls.map(call => call[0])).toEqual([true, false, true, false]);
+			Bun.env.TERM_PROGRAM = "tern";
+			const { progress, send } = createContext();
+			await send(AGENT_START);
+			await send(END);
+			expect(progress()).toEqual([true, false]);
+		} finally {
+			if (program === undefined) delete Bun.env.TERM_PROGRAM;
+			else Bun.env.TERM_PROGRAM = program;
+		}
 	});
 });

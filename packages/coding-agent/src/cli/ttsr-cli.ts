@@ -1,26 +1,44 @@
 /**
  * TTSR CLI command handlers.
  *
- * `op ttsr test` — feed a snippet (inline text, `--file`, or stdin) through the
+ * `omp ttsr test` — feed a snippet (inline text, `--file`, or stdin) through the
  * real TTSR matching pipeline (`TtsrManager.checkSnapshot` for regex conditions,
  * `checkAstSnapshot` for ast-grep conditions) and report which rules would
  * trigger. The match context (`--source`, `--tool`, `--path`) is honored so
  * glob/AST/scope-scoped rules evaluate the same way they do in a live session.
  *
- * `op ttsr list` — show every TTSR-registered rule the current project/user
+ * `omp ttsr list` — show every TTSR-registered rule the current project/user
  * config would load, with its conditions, scope, and source.
+ *
+ * `--agent <name>` on `omp ttsr test` evaluates the rule's `agents` frontmatter
+ * scoping as that agent (default "main"); `omp ttsr list`/`scan` stay unfiltered.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { AstMatchStrictness, astMatch, FileType, type GlobMatch, glob } from "@openpaths/natives";
-import chalk from "@openpaths/utils/chalk";
-import { getProjectDir } from "@openpaths/utils/dirs";
-import { BUILTIN_DEFAULTS_PROVIDER_ID, compileRuleCondition, type Rule, ruleCapability } from "../capability/rule";
-import { bucketRules } from "../capability/rule-buckets";
+import { AstMatchStrictness, astMatch, FileType, type GlobMatch, glob } from "@oh-my-pi/pi-natives";
+import chalk from "@oh-my-pi/pi-utils/chalk";
+import { getProjectDir, pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
+import {
+	BUILTIN_DEFAULTS_PROVIDER_ID,
+	compileRuleCondition,
+	MAIN_AGENT_RULE_NAME,
+	ruleAppliesToAgent,
+	type Rule,
+	ruleCapability,
+} from "../capability/rule";
+import { bucketRules, disabledRuleNames } from "../capability/rule-buckets";
 import { Settings } from "../config/settings";
-import type { TtsrSettings } from "../config/settings-schema";
+import {
+	compileRulePathGlobs,
+	matchesRulePathGlob,
+	normalizeRulePath,
+	parseToolScopeToken,
+	type TtsrToolScope,
+} from "../export/ttsr-scope";
+import { cfgTtsr, type TtsrSettings } from "../export/ttsr-settings";
 import { initializeWithSettings, loadCapability } from "../discovery";
 import { buildRuleFromMarkdown, createSourceMeta } from "../discovery/helpers";
+import { ensureGrammar } from "../utils/grammars";
 import type { TtsrManager } from "../export/ttsr";
 
 export type TtsrAction = "test" | "list" | "scan";
@@ -52,6 +70,8 @@ export interface TtsrTestArgs {
 	filePath?: string;
 	/** Show every evaluated rule, not just triggered ones. */
 	verbose?: boolean;
+	/** Agent name to evaluate rule `agents` scoping as; defaults to "main". */
+	agent?: string;
 }
 
 export interface TtsrScanArgs {
@@ -83,6 +103,9 @@ interface RuleMatchDetail {
 	/** All conditions defined on the rule (for verbose display). */
 	defined: { regex: string[]; ast: string[] };
 	skippedAst?: string;
+	/** Judged-rule question; the CLI never calls the judge, so it cannot trigger here. */
+	question?: string;
+	agents?: string[];
 }
 
 interface TestReport {
@@ -100,6 +123,7 @@ interface TestReport {
 	 * surface why a source file was evaluated against a prose context.
 	 */
 	inferenceNote?: string;
+	agent: string;
 }
 
 const STDIN_MARKER = "-";
@@ -124,16 +148,11 @@ interface ScanRegexCondition {
 	regex: RegExp;
 }
 
-interface ScanScopePlan {
-	toolName?: string;
-	pathGlob?: Bun.Glob;
-}
-
 interface ScanRulePlan {
 	rule: Rule;
 	globalPathGlobs?: Bun.Glob[];
 	defaultToolScope: boolean;
-	scopes: ScanScopePlan[];
+	scopes: TtsrToolScope[];
 	regexConditions: ScanRegexCondition[];
 	astConditions: string[];
 	astPrefilters: RegExp[];
@@ -143,6 +162,16 @@ interface ScanRulePlan {
 interface ScanFileCandidate {
 	path: string;
 	size?: number;
+}
+
+/** Reports a fatal `omp ttsr` error (a JSON `error` record or yellow stderr text) and exits 1. */
+function exitWithTtsrError(message: string, json: boolean): never {
+	if (json) {
+		process.stdout.write(`${JSON.stringify({ error: message })}\n`);
+	} else {
+		process.stderr.write(`${chalk.yellow(message)}\n`);
+	}
+	process.exit(1);
 }
 
 async function readSnippet(opts: { snippet?: string; file?: string }): Promise<string> {
@@ -191,6 +220,7 @@ async function astMatches(rule: Rule, snippet: string, lang: string): Promise<st
 	const out: string[] = [];
 	for (const pattern of rule.astCondition ?? []) {
 		try {
+			await ensureGrammar({ lang });
 			const result = await astMatch({
 				patterns: [pattern],
 				source: snippet,
@@ -238,6 +268,8 @@ async function evaluate(
 			sourceProvider: rule._source?.provider,
 			matched: { regex, ast },
 			defined: { regex: rule.condition ?? [], ast: rule.astCondition ?? [] },
+			question: rule.question,
+			agents: rule.agents,
 		};
 		if (!astEligible && (rule.astCondition ?? []).length > 0) {
 			detail.skippedAst = "astCondition requires --source tool and a --path with a file extension";
@@ -247,7 +279,7 @@ async function evaluate(
 	return { triggered, notTriggered };
 }
 
-async function createTtsrManager(settings?: TtsrSettings): Promise<TtsrManager> {
+async function createTtsrManager(settings?: Partial<TtsrSettings>): Promise<TtsrManager> {
 	const { TtsrManager } = await import("../export/ttsr");
 	return new TtsrManager(settings);
 }
@@ -257,27 +289,26 @@ function filterTtsrRulesForScan(
 	options: { builtinRules?: boolean; disabledRules?: readonly string[] } = {},
 ): Rule[] {
 	const includeBuiltin = options.builtinRules !== false;
-	const disabled = new Set<string>();
-	for (const raw of options.disabledRules ?? []) {
-		const name = raw.trim();
-		if (name.length > 0) disabled.add(name);
-	}
+	const disabled = disabledRuleNames(options.disabledRules);
 	return rules.filter(rule => {
 		if (disabled.has(rule.name)) return false;
 		if (!includeBuiltin && rule._source?.provider === BUILTIN_DEFAULTS_PROVIDER_ID) return false;
+		// A judged rule's conditions only gate its question; a condition hit is not a violation.
+		if (rule.question !== undefined) return false;
 		return (rule.condition && rule.condition.length > 0) || (rule.astCondition && rule.astCondition.length > 0);
 	});
 }
 
-async function loadProjectTtsrRules(cwd: string): Promise<{ rules: Rule[]; manager: TtsrManager }> {
+async function loadProjectTtsrRules(cwd: string, agentName?: string): Promise<{ rules: Rule[]; manager: TtsrManager }> {
 	const settingsInstance = await Settings.init({ cwd });
 	initializeWithSettings(settingsInstance);
-	const ttsrSettings = settingsInstance.getGroup("ttsr");
+	const ttsrSettings = cfgTtsr.get(settingsInstance);
 	const manager = await createTtsrManager(ttsrSettings);
 	const result = await loadCapability<Rule>(ruleCapability.id, { cwd });
 	bucketRules(result.items, manager, {
 		builtinRules: ttsrSettings.builtinRules,
 		disabledRules: ttsrSettings.disabledRules,
+		agentName,
 	});
 	return { rules: manager.getRules(), manager };
 }
@@ -285,7 +316,7 @@ async function loadProjectTtsrRules(cwd: string): Promise<{ rules: Rule[]; manag
 async function loadProjectScanRules(cwd: string): Promise<Rule[]> {
 	const settingsInstance = await Settings.init({ cwd });
 	initializeWithSettings(settingsInstance);
-	const ttsrSettings = settingsInstance.getGroup("ttsr");
+	const ttsrSettings = cfgTtsr.get(settingsInstance);
 	if (!ttsrSettings.enabled) {
 		return [];
 	}
@@ -309,8 +340,17 @@ async function readIsolatedRule(rulePath: string): Promise<Rule> {
 	});
 }
 
-async function loadIsolatedRule(rulePath: string): Promise<{ rules: Rule[]; manager: TtsrManager }> {
+async function loadIsolatedRule(
+	rulePath: string,
+	agentName: string,
+): Promise<{ ok: true; rules: Rule[]; manager: TtsrManager } | { ok: false; unavailableMsg: string }> {
 	const rule = await readIsolatedRule(rulePath);
+	if (!ruleAppliesToAgent(rule, agentName)) {
+		return {
+			ok: false,
+			unavailableMsg: `Rule "${rule.name}" is scoped to agents [${(rule.agents ?? []).join(", ")}] and does not apply to agent "${agentName}". Re-run with --agent <one of those names>.`,
+		};
+	}
 	const manager = await createTtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -322,10 +362,10 @@ async function loadIsolatedRule(rulePath: string): Promise<{ rules: Rule[]; mana
 	});
 	if (!manager.addRule(rule)) {
 		throw new Error(
-			`Rule "${rule.name}" has no usable TTSR condition. Add a \`condition\` (regex) or \`astCondition\` (ast-grep pattern) to its frontmatter.`,
+			`Rule "${rule.name}" has no usable TTSR condition. Add a \`condition\` (regex), \`astCondition\` (ast-grep pattern), or \`question\` (judged) to its frontmatter.`,
 		);
 	}
-	return { rules: manager.getRules(), manager };
+	return { ok: true, rules: manager.getRules(), manager };
 }
 
 async function loadIsolatedScanRule(rulePath: string): Promise<Rule[]> {
@@ -362,18 +402,22 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
 		filePaths: filePath ? [filePath] : undefined,
 	};
 
-	const { rules, manager } = args.rule ? await loadIsolatedRule(args.rule) : await loadProjectTtsrRules(cwd);
+	const agent = (args.agent ?? "").trim().toLowerCase() || MAIN_AGENT_RULE_NAME;
+	const loaded = args.rule
+		? await loadIsolatedRule(args.rule, agent)
+		: { ok: true as const, ...(await loadProjectTtsrRules(cwd, agent)) };
+
+	if (!loaded.ok) {
+		exitWithTtsrError(loaded.unavailableMsg, json);
+	}
+
+	const { rules, manager } = loaded;
 
 	if (rules.length === 0) {
 		const msg = args.rule
 			? "Rule registered but produced no TTSR entry."
-			: "No TTSR rules registered for this project. Add a `condition` or `astCondition` to a rule file, then re-run.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+			: `No TTSR rules registered for this project as agent "${agent}". Rules scoped to other agents via \`agents\` are excluded — run \`omp ttsr list\` to see every rule, or pass --agent <name>.`;
+		exitWithTtsrError(msg, json);
 	}
 
 	const { triggered, notTriggered } = await evaluate(manager, rules, snippet, context);
@@ -388,6 +432,7 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
 		triggered,
 		notTriggered,
 		inferenceNote,
+		agent,
 	};
 
 	if (json) {
@@ -402,7 +447,7 @@ function renderTestReport(report: TestReport, verbose: boolean, isolated: boolea
 	const ctxLabel = report.source === "tool" ? `tool:${report.tool ?? "?"}` : report.source;
 	const pathLabel = report.filePath ? ` path=${report.filePath}` : "";
 	process.stdout.write(
-		`${chalk.bold("TTSR test")} — source=${chalk.cyan(ctxLabel)}${pathLabel} snippet=${chalk.dim(`${report.snippetBytes}b`)}\n`,
+		`${chalk.bold("TTSR test")} — source=${chalk.cyan(ctxLabel)}${pathLabel} agent=${chalk.cyan(report.agent)} snippet=${chalk.dim(`${report.snippetBytes}b`)}\n`,
 	);
 	process.stdout.write(`${chalk.dim(`  "${report.snippetPreview}"`)}\n\n`);
 	if (report.inferenceNote) {
@@ -439,8 +484,14 @@ function renderRuleDetail(detail: RuleMatchDetail, hit: boolean): void {
 	if (ast.length > 0) {
 		condParts.push(`astCondition: ${ast.map(c => chalk.magenta(c)).join(", ")}`);
 	}
+	if ((detail.agents ?? []).length > 0) {
+		condParts.push(`agents: ${detail.agents!.join(", ")}`);
+	}
 	if (detail.skippedAst) {
 		condParts.push(chalk.dim(`astCondition: ${detail.skippedAst}`));
+	}
+	if (detail.question) {
+		condParts.push(chalk.dim(`question (judged at runtime, not tested): ${detail.question}`));
 	}
 	const condLabel = condParts.length > 0 ? condParts.join("  ") : chalk.dim("no active conditions");
 	const provider = detail.sourceProvider ? chalk.dim(` [${detail.sourceProvider}]`) : "";
@@ -459,8 +510,10 @@ async function runList(json: boolean, cwd: string): Promise<void> {
 					provider: r._source?.provider,
 					condition: r.condition ?? [],
 					astCondition: r.astCondition ?? [],
+					question: r.question,
 					scope: r.scope ?? [],
 					globs: r.globs ?? [],
+					agents: r.agents ?? [],
 					description: r.description,
 				})),
 			)}\n`,
@@ -478,73 +531,16 @@ async function runList(json: boolean, cwd: string): Promise<void> {
 		const condParts: string[] = [];
 		if ((rule.condition ?? []).length > 0) condParts.push(`condition: ${rule.condition!.join(", ")}`);
 		if ((rule.astCondition ?? []).length > 0) condParts.push(`astCondition: ${rule.astCondition!.join(", ")}`);
+		if (rule.question) condParts.push(`question: ${rule.question}`);
 		if ((rule.scope ?? []).length > 0) condParts.push(`scope: ${rule.scope!.join(", ")}`);
 		if ((rule.globs ?? []).length > 0) condParts.push(`globs: ${rule.globs!.join(", ")}`);
+		if ((rule.agents ?? []).length > 0) condParts.push(`agents: ${rule.agents!.join(", ")}`);
 		const provider = rule._source?.provider ? chalk.dim(` [${rule._source.provider}]`) : "";
 		process.stdout.write(
 			`  ${chalk.bold(rule.name)}${provider} ${chalk.dim(condParts.join("  ") || "no conditions")}\n`,
 		);
 		if (rule.description) process.stdout.write(`${chalk.dim(`    ${rule.description}`)}\n`);
 	}
-}
-
-function normalizeScanPath(pathValue: string): string {
-	return pathValue.replaceAll("\\", "/");
-}
-
-function isWithinDirectory(child: string, parent: string): boolean {
-	const rel = path.relative(parent, child);
-	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function matchesScanGlob(glob: Bun.Glob, filePaths: string[] | undefined): boolean {
-	if (!filePaths || filePaths.length === 0) {
-		return false;
-	}
-	for (const filePath of filePaths) {
-		const normalized = normalizeScanPath(filePath);
-		if (glob.match(normalized)) {
-			return true;
-		}
-		const slashIndex = normalized.lastIndexOf("/");
-		const basename = slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
-		if (basename !== normalized && glob.match(basename)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function compileScanPathGlobs(globs: Rule["globs"]): Bun.Glob[] | undefined {
-	if (!globs || globs.length === 0) {
-		return undefined;
-	}
-	const compiled = globs
-		.map(globPattern => globPattern.trim())
-		.filter(globPattern => globPattern.length > 0)
-		.map(globPattern => new Bun.Glob(globPattern));
-	return compiled.length > 0 ? compiled : undefined;
-}
-
-function parseScanToolScopeToken(token: string): ScanScopePlan | undefined {
-	const match = /^(?:(?<prefix>tool)(?::(?<tool>[a-z0-9_-]+))?|(?<bare>[a-z0-9_-]+))(?:\((?<path>[^)]+)\))?$/i.exec(
-		token,
-	);
-	if (!match) {
-		return undefined;
-	}
-	const groups = match.groups;
-	const hasToolPrefix = groups?.prefix !== undefined;
-	const toolName = (groups?.tool ?? (hasToolPrefix ? undefined : groups?.bare))?.trim().toLowerCase();
-	const pathPattern = groups?.path?.trim();
-	return {
-		toolName,
-		pathGlob: pathPattern ? new Bun.Glob(pathPattern) : undefined,
-	};
-}
-
-function escapeRegexLiteral(value: string): string {
-	return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
 function compileAstPrefilter(pattern: string): RegExp | undefined {
@@ -557,12 +553,12 @@ function compileAstPrefilter(pattern: string): RegExp | undefined {
 		?.filter(token => !ignored.has(token) && !/^[A-Z_]+$/.test(token))
 		.sort((a, b) => b.length - a.length);
 	const token = tokens?.[0];
-	return token ? new RegExp(`\\b${escapeRegexLiteral(token)}\\b`) : undefined;
+	return token ? new RegExp(`\\b${RegExp.escape(token)}\\b`) : undefined;
 }
 
 function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 	return rules.map(rule => {
-		const scopes: ScanScopePlan[] = [];
+		const scopes: TtsrToolScope[] = [];
 		let defaultToolScope = !rule.scope || rule.scope.length === 0;
 		for (const rawScope of rule.scope ?? []) {
 			const token = rawScope.trim();
@@ -574,7 +570,7 @@ function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 				scopes.push({});
 				continue;
 			}
-			const scope = parseScanToolScopeToken(token);
+			const scope = parseToolScopeToken(token);
 			if (!scope) {
 				continue;
 			}
@@ -607,7 +603,7 @@ function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 		}
 		return {
 			rule,
-			globalPathGlobs: compileScanPathGlobs(rule.globs),
+			globalPathGlobs: compileRulePathGlobs(rule.globs),
 			defaultToolScope,
 			scopes,
 			regexConditions,
@@ -619,7 +615,7 @@ function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 }
 
 function scanRulePlanMatchesPath(plan: ScanRulePlan, filePaths: string[]): boolean {
-	return !plan.globalPathGlobs || plan.globalPathGlobs.some(pathGlob => matchesScanGlob(pathGlob, filePaths));
+	return !plan.globalPathGlobs || plan.globalPathGlobs.some(pathGlob => matchesRulePathGlob(pathGlob, filePaths));
 }
 
 function scanRulePlanMatchesToolScope(plan: ScanRulePlan, filePaths: string[]): boolean {
@@ -630,7 +626,7 @@ function scanRulePlanMatchesToolScope(plan: ScanRulePlan, filePaths: string[]): 
 		return true;
 	}
 	for (const scope of plan.scopes) {
-		if (scope.pathGlob && !matchesScanGlob(scope.pathGlob, filePaths)) {
+		if (scope.pathGlob && !matchesRulePathGlob(scope.pathGlob, filePaths)) {
 			continue;
 		}
 		if (!scope.toolName || scope.toolName === "edit" || scope.toolName === "write") {
@@ -673,6 +669,7 @@ async function scanRulePlanMatchesContent(
 			astHit = matchedAst.length > 0;
 		} else {
 			try {
+				await ensureGrammar({ lang });
 				const result = await astMatch({
 					patterns: plan.astConditions,
 					source: fileContent,
@@ -696,6 +693,7 @@ async function scanRulePlanMatchesContent(
 		sourceProvider: plan.rule._source?.provider,
 		matched: { regex: matchedRegex, ast: matchedAst },
 		defined: { regex: plan.rule.condition ?? [], ast: plan.rule.astCondition ?? [] },
+		agents: plan.rule.agents,
 	};
 }
 
@@ -712,6 +710,7 @@ async function scanAnyAstConditionMatches(
 		return false;
 	}
 	try {
+		await ensureGrammar({ lang });
 		const result = await astMatch({
 			patterns,
 			source: fileContent,
@@ -729,8 +728,8 @@ async function scanAnyAstConditionMatches(
 }
 
 async function discoverScanFiles(scanDir: string, cwd: string, gitignore: boolean): Promise<ScanFileCandidate[]> {
-	const globRoot = isWithinDirectory(scanDir, cwd) ? cwd : scanDir;
-	const relativeScanDir = normalizeScanPath(path.relative(globRoot, scanDir));
+	const globRoot = pathIsWithinLexical(cwd, scanDir) ? cwd : scanDir;
+	const relativeScanDir = normalizeRulePath(path.relative(globRoot, scanDir));
 	const pattern = relativeScanDir === "" ? "**/*" : `${relativeScanDir}/**/*`;
 	try {
 		const result = await glob({
@@ -743,7 +742,7 @@ async function discoverScanFiles(scanDir: string, cwd: string, gitignore: boolea
 		const candidates: ScanFileCandidate[] = [];
 		for (const match of result.matches as GlobMatch[]) {
 			const absPath = path.resolve(globRoot, match.path);
-			const filePath = normalizeScanPath(path.relative(scanDir, absPath));
+			const filePath = normalizeRulePath(path.relative(scanDir, absPath));
 			if (
 				filePath.length === 0 ||
 				filePath.startsWith("..") ||
@@ -807,12 +806,7 @@ async function runScan(args: TtsrScanArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no TTSR entry."
 			: "No TTSR rules registered for this project.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const scanRulePlans = compileScanRulePlans(rules).filter(
@@ -822,12 +816,7 @@ async function runScan(args: TtsrScanArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no usable TTSR condition."
 			: "No usable TTSR rules registered for this project.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const gitignore = args.gitignore ?? true;

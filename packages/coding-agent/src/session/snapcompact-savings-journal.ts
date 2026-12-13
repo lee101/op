@@ -19,8 +19,8 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Model } from "@openpaths/ai";
-import { getStatsDbPath, isEnoent, logger } from "@openpaths/utils";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { getStatsDbPath, logger } from "@oh-my-pi/pi-utils";
 
 export interface SnapcompactSavingsRecord {
 	/** Epoch milliseconds when the swap was applied. */
@@ -33,7 +33,7 @@ export interface SnapcompactSavingsRecord {
 	savedTokens: number;
 }
 
-/** `~/.op/.../snapcompact-savings.jsonl`, colocated with stats.db. */
+/** `~/.omp/.../snapcompact-savings.jsonl`, colocated with stats.db. */
 export function snapcompactSavingsJournalPath(): string {
 	return path.join(path.dirname(getStatsDbPath()), "snapcompact-savings.jsonl");
 }
@@ -87,27 +87,4 @@ export function createSnapcompactSavingsRecorder(
 			logger.debug("snapcompact savings journal append failed", { err: String(err) });
 		}
 	};
-}
-
-/** Read all journal records. Malformed lines are skipped; a missing file is empty. */
-export async function readSnapcompactSavingsJournal(
-	journalPath: string = snapcompactSavingsJournalPath(),
-): Promise<SnapcompactSavingsRecord[]> {
-	let text: string;
-	try {
-		text = await Bun.file(journalPath).text();
-	} catch (err) {
-		if (isEnoent(err)) return [];
-		throw err;
-	}
-	const records: SnapcompactSavingsRecord[] = [];
-	for (const line of text.split("\n")) {
-		if (!line.trim()) continue;
-		try {
-			records.push(JSON.parse(line) as SnapcompactSavingsRecord);
-		} catch {
-			/* skip malformed line */
-		}
-	}
-	return records;
 }

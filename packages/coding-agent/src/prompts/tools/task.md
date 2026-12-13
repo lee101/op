@@ -1,83 +1,88 @@
-{{#if asyncEnabled}}{{#if batchEnabled}}Delegate work to background subagents by passing multiple items in a single `tasks[]` batch.
-Execution does not block — you receive IDs immediately.{{else}}Delegate work to ONE background subagent per call.
-Execution does not block — you receive an ID immediately.{{/if}}{{#if hasBlockingAgents}}
-Agents marked BLOCKING run inline — results return in this call; non-blocking items in the same batch still spawn as background jobs.{{/if}}{{else}}{{#if batchEnabled}}Run subagents synchronously by passing items in a `tasks[]` batch. Execution blocks until all work finishes.{{else}}Run ONE subagent synchronously. Execution blocks until work finishes.{{/if}}{{/if}}
-{{#if asyncEnabled}}
+{% if batchEnabled %}
+Spawn `tasks[]` concurrently; IDs return immediately.
+{% else %}
+Spawn one agent; ID returns immediately.
+{% endif %}
+{% if hasBlockingAgents %}
+BLOCKING agents return inline.
+{% endif %}
+{% if structured or hasStructuredAgents %}
 
-# Async Job Contract
-- Results auto-deliver. A settled `hub jobs`/`hub wait` snapshot is the delivery; no duplicate `async-result` follows.
-- Job IDs are process-local and expire roughly five minutes after settlement. Afterward, use the agent ID with `hub send`, `agent://<id>`, or `history://<id>`.
-- `completed` means successful yield/job exit, not artifact acceptance. Verify claimed changes.
-{{/if}}
+# Results
+{{ "`outputSchema`" if structured else "STRUCTURED agents'" }} parsed payload, even invalid: agent://<id> (field /<field>, nested /reports/0/data); invalid preview inline.
+{% endif %}
 
-# Task Design
-- **Agent typing:** Pick each item's `agent` type.{{#if scoutAvailable}} Read-only research MUST use `agent: "scout"` (faster model).{{/if}} Use default worker only when no specialist fits.
-- **No overhead:** Each `task` MUST instruct its agent to skip formatters, linters, and project-wide test suites. Run those once at the end.
-- **One-pass:** Prefer agents that investigate AND edit in one pass;{{#if scoutAvailable}} spin a read-only scout only when affected files are genuinely unknown.{{/if}}
-- **Overlap is safe:** Concurrent edits to the same files auto-resolve{{#if ircEnabled}}; worst case, agents coordinate directly over IRC{{/if}}. NEVER shrink or serialize a batch to avoid file overlap. Two prerequisites:
-  1. Every task MUST skip validation (build/lint/tests) — validating mid-flight blocks agents on each other's edits.
-  2. Decide cross-task contracts up front (e.g. the interface A implements and B consumes) and state them in the {{#if batchEnabled}}batch `context`{{else}}task{{/if}}, not left for agents to negotiate.
+{{asyncGuidance}}
 
 # Inputs
-{{#if batchEnabled}}
-- `context`: Shared project state, constraints, and contracts. Applies to the entire batch; do not duplicate this background into individual tasks.
-- `tasks[]`: Array of subagents to spawn.
-  - `name`: A stable CamelCase identifier (≤32 chars), used to address the agent (IRC, job ids). Generated automatically if omitted.
-  - `agent`: The agent type running this item (e.g. {{#if scoutAvailable}}`scout`, {{/if}}`reviewer`). Omitting it gives you the general-purpose worker (`{{defaultAgent}}`) — NEVER pass that name explicitly. Only omit it after checking the agent list below and finding no specialist that fits.{{#if allowedAgentsText}} Current spawn policy allows: {{allowedAgentsText}}.{{/if}}
-  - `task`: Complete, self-contained instructions. One-liners or missing acceptance criteria are PROHIBITED.
-{{#if effortEnabled}}  - `effort`: Scale w/ complexity of this task: `"lo"`|`"med"`|`"hi"`
-{{/if}}
-  - `outputSchema`: Invocation-specific JSON Schema. Overrides the selected agent and parent-session schemas.
-  - `schemaMode`: `"permissive"` (default) accepts a retry-exhausted invalid result with a warning; `"strict"` fails it.
-{{#if isolationEnabled}}
-{{#if applyIsolatedChanges}}
-  - `isolated`: Run in a dedicated worktree; successful changes are automatically applied to the parent checkout.
-{{else}}
-  - `isolated`: Run in a dedicated worktree; changes are retained as patch or branch artifacts without modifying the parent checkout.
-{{/if}}
-{{/if}}
-{{else}}
-- `name`: A stable CamelCase identifier (≤32 chars), used to address the agent (IRC, job ids). Generated automatically if omitted.
-- `agent`: The agent type to spawn (e.g. {{#if scoutAvailable}}`scout`, {{/if}}`reviewer`). Omitting it gives you the general-purpose worker (`{{defaultAgent}}`) — NEVER pass that name explicitly. Only omit it after checking the agent list below and finding no specialist that fits.{{#if allowedAgentsText}} Current spawn policy allows: {{allowedAgentsText}}.{{/if}}
-- `task`: Complete, self-contained instructions. One-liners or missing acceptance criteria are PROHIBITED.
-{{#if effortEnabled}}- `effort`: Scale w/ complexity of this task: `"lo"`|`"med"`|`"hi"`
-{{/if}}
-- `outputSchema`: Invocation-specific JSON Schema. Overrides the selected agent and parent-session schemas.
-- `schemaMode`: `"permissive"` (default) accepts a retry-exhausted invalid result with a warning; `"strict"` fails it.
-{{#if isolationEnabled}}
-{{#if applyIsolatedChanges}}
-- `isolated`: Run in a dedicated worktree; successful changes are automatically applied to the parent checkout.
-{{else}}
-- `isolated`: Run in a dedicated worktree; changes are retained as patch or branch artifacts without modifying the parent checkout.
-{{/if}}
-{{/if}}
-{{/if}}
+- `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
+  - Omit only for the default (`{{defaultAgent}}`); NEVER name it.
+{% if scoutAvailable %}
+  - Read-only research MUST use `scout` only when files unknown.
+{% endif %}
+  - Prefer one agent to investigate + edit.
+{% if batchEnabled %}
+- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+{% endif %}
+{% if steps %}
+- `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.
+  - First step carries `# Target` files/non-goals{% if batchEnabled %} beyond `context`{% endif %}.
+  - Each step: one `# Change` stage.
+  - Last step adds `# Acceptance` observable result.
+  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Independent work → separate tasks.
+{% else %}
+- `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
+  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+{% endif %}
+- `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{% if structured %} `outputSchema` overrides agent/session schemas.{% endif %}
+- `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.
+  - Volume of work does not widen it; NEVER mention sibling agents or coordination.
+  - Examples: `one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`;
+    `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`
+{% if evalToolsEnabled %}
+- `tools`: eval-defined, run in your kernel.
+{% endif %}
+{% if effortEnabled %}
+- `effort`: `"lo"`|`"med"`|`"hi"` by how open-ended the problem is.
+{% endif %}
+{% if perCallModelEnabled %}
+- `model`: one exact `provider/model-id[@upstream][:level]` string for this spawn only{% if batchEnabled %}; per `tasks[]` item{% endif %}.
+  - `@upstream` pins an aggregator route and is part of the model identity.
+  - Only operator-approved models; no roles, arrays, globs or partial IDs.
+  - Approved:
+{% for modelRole in perCallModelAdvertisement.roles %}
+    - {{ modelRole.patterns | join("`, `") | wrap("`", "`") }} ({{ modelRole.role }})
+{% endfor %}
+{% if not perCallModelAdvertisement.parentModelWithheld %}
+    - your own current model
+{% endif %}
+    - the selected bundled/user agent's own configured model
+  - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
+{% if perCallModelAdvertisement.allowlist %}
+  - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} (must also be approved).
+{% endif %}
+  - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with `model`.
+  - Omit unless needed.
+  - Requested model unavailable → stop and report; NEVER substitute another.
+  - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
+{% endif %}
+{% if structured %}
+- `schemaMode`: default {% if strictSchemaDefault %}strict fails after retries; permissive warns{% else %}permissive warns after retries; strict fails{% endif %}.
+{% endif %}
+{% if isolationEnabled %}
+{% if applyIsolatedChanges %}
+- `isolated`: worktree; successful changes apply to parent.
+{% else %}
+- `isolated`: worktree; changes retained, not applied.
+{% endif %}
+{% endif %}
 
-# Communication
-Subagents start blank — no conversation history.{{#if ircEnabled}} Parent-to-subagent IRC delivered immediately as steering.{{/if}}
-Pass large payloads via `local://<path>` URIs, NEVER inline text.
-
-# Format Contracts
-{{#if batchEnabled}}
-`context` format:
-# Goal         ← what the batch accomplishes
-# Constraints  ← rules and session decisions
-# Contract     ← shared interfaces
-{{/if}}
-
-`task` format:
-# Target       ← exact files and symbols; explicit non-goals
-# Change       ← step-by-step add/remove/rename; APIs and patterns
-# Acceptance   ← observable result; no project-wide commands
+Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
+Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.
 
 # Available Agents
-{{#if spawningDisabled}}
-Agent spawning is currently disabled.
-{{else}}
-Pick the most specific agent; use default worker only when no specialist fits.
-{{#list agents join="\n"}}
-### {{name}}{{#if readOnly}} (READ-ONLY){{/if}}{{#if blocking}} (BLOCKING: inline result){{/if}}
-{{description}}
-{{#if readOnly}}Use ONLY for investigation; do edits yourself or assign to a writing agent.{{/if}}
-{{/list}}
-{{/if}}
+{% if spawningDisabled %}Agent spawning is currently disabled.
+{% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
+{% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.models %} (configured models: {% if agent.modelRole %}`{{ agent.modelRole }}` = {% endif %}{{ agent.models | join("`, else `") | wrap("`", "`") }}; your model if none is usable){% endif %}{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
+{% endfor %}{% endif %}

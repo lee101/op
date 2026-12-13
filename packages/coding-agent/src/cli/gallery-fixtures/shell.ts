@@ -1,5 +1,26 @@
-/** Gallery fixtures for the shell tools (bash, eval, launch). */
+/** Gallery fixtures for shell and supervised-service tools. */
+import { FileChanges } from "../../tools/file-changes";
 import type { GalleryFixture } from "./types";
+
+/** What `sed -i` and a Python script changed, as a bash result lists it (`details.changes`). */
+function galleryFileChanges() {
+	const changes = new FileChanges();
+	changes.add({
+		path: "src/config.ts",
+		before: 'export const name = "omp";\nexport const retries = 3;\nexport const verbose = false;\n',
+		after: 'export const name = "omp";\nexport const retries = 5;\nexport const verbose = false;\n',
+	});
+	changes.add({ path: "src/generated/routes.ts", before: null, after: 'export const routes = ["/", "/login"];\n' });
+	return changes.details();
+}
+
+const GALLERY_DEPS = {
+	"@ai-sdk/anthropic": "^1.2.0",
+	"@oh-my-pi/pi-ai": "workspace:*",
+	"@oh-my-pi/pi-tui": "workspace:*",
+};
+const GALLERY_DEPS_TEXT =
+	"{'@ai-sdk/anthropic': '^1.2.0', '@oh-my-pi/pi-ai': 'workspace:*', '@oh-my-pi/pi-tui': 'workspace:*'}";
 
 export const shellFixtures: Record<string, GalleryFixture> = {
 	bash: {
@@ -56,85 +77,35 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 		},
 	},
 
-	hub_start: {
-		label: "Hub start",
-		renderer: "hub",
-		streamingArgs: { op: "start", name: "web" },
-		args: {
-			op: "start",
-			name: "web",
-			application: "bun",
-			args: ["run", "dev"],
-			ready: { log: "Local:.*http", port: 5173, timeout: 30 },
-		},
+	bash_changes: {
+		label: "Bash that changed files",
+		renderer: "bash",
+		args: { command: "sed -i 's/retries = 3/retries = 5/' src/config.ts && python3 scripts/gen_routes.py" },
 		result: {
-			content: [
-				{
-					type: "text",
-					text: "Started web: ready pid=51234 uptime=1.2s restarts=0\nReady: Local: http://localhost:5173",
-				},
-			],
-			details: {
-				op: "start",
-				daemon: {
-					name: "web",
-					id: "d-1",
-					state: "ready",
-					pid: 51234,
-					createdAt: 0,
-					startedAt: Date.now() - 1_200,
-					readyAt: Date.now(),
-					restartCount: 0,
-					outputBytes: 2048,
-					readyMatch: "Local:   http://localhost:5173/",
-					persist: false,
-					detached: false,
-				},
-				timedOut: false,
-			},
-		},
-		errorResult: {
-			content: [{ type: "text", text: "start requires application" }],
-			isError: true,
-			details: { op: "start" },
+			content: [{ type: "text", text: "wrote src/generated/routes.ts" }],
+			details: { exitCode: 0, wallTimeMs: 212, access: "execute", ...(await galleryFileChanges()) },
 		},
 	},
 
-	hub_logs: {
-		label: "Hub logs",
-		renderer: "hub",
-		args: { op: "logs", name: "comp-debug", lines: 100, follow: true, cursor: 233_512, timeout: 30 },
+	bash_service: {
+		label: "Bash service",
+		renderer: "bash",
+		streamingArgs: { command: "bun run dev", name: "web" },
+		args: {
+			command: "bun run dev",
+			name: "web",
+			ready: { log: "Local:.*http", port: 5173, timeout: 30 },
+		},
 		result: {
-			content: [
-				{
-					type: "text",
-					text: [
-						"Breakpoint 1: 3 locations.",
-						"(lldb) run",
-						"Process 726 launched: '/tmp/compiler'",
-						"frame #0: 0x0000000100012f80 compiler`parse_expression",
-						"[comp-debug: ready; cursor=233797]",
-					].join("\n"),
-				},
-			],
+			content: [{ type: "text", text: "web: ready pid=51234 ready\nLocal: http://localhost:5173" }],
 			details: {
-				op: "logs",
-				cursor: 233_797,
-				timedOut: false,
-				state: "ready",
-				terminalRows: [
-					"\x1b[0mBreakpoint 1: 3 locations.",
-					"\x1b[0m(lldb) run",
-					"\x1b[0mProcess 726 launched: '/tmp/compiler'",
-					"\x1b[0mframe #0: 0x0000000100012f80 compiler`parse_expression",
-					"\x1b[0m\x1b[1;38;5;2m(lldb)\x1b[0m ",
-				],
+				service: { name: "web", state: "ready", ready: true, timedOut: false, pid: 51234 },
 			},
 		},
 		errorResult: {
-			content: [{ type: "text", text: "No daemon named web" }],
+			content: [{ type: "text", text: "web: failed — process exited before readiness" }],
 			isError: true,
-			details: { op: "logs" },
+			details: { service: { name: "web", state: "failed", ready: false, timedOut: false } },
 		},
 	},
 
@@ -156,20 +127,19 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 				'deps = data.get("dependencies", {})',
 				'print(f"{data[\\"name\\"]} v{data[\\"version\\"]}")',
 				'print(f"{len(deps)} dependencies")',
-				"display(sorted(deps)[:3])",
+				"print({k: deps[k] for k in sorted(deps)[:3]})",
 			].join("\n"),
 		},
 		result: {
 			content: [
 				{
 					type: "text",
-					text: ["@openpaths/coding-agent v0.42.0", "37 dependencies"].join("\n"),
+					text: ["@oh-my-pi/coding-agent v0.42.0", "37 dependencies", GALLERY_DEPS_TEXT].join("\n"),
 				},
 			],
 			details: {
 				language: "python",
 				languages: ["python"],
-				jsonOutputs: [["@ai-sdk/anthropic", "@openpaths/ai", "@openpaths/tui"]],
 				cells: [
 					{
 						index: 0,
@@ -183,9 +153,10 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 							'deps = data.get("dependencies", {})',
 							'print(f"{data[\\"name\\"]} v{data[\\"version\\"]}")',
 							'print(f"{len(deps)} dependencies")',
-							"display(sorted(deps)[:3])",
+							"print({k: deps[k] for k in sorted(deps)[:3]})",
 						].join("\n"),
-						output: ["@openpaths/coding-agent v0.42.0", "37 dependencies"].join("\n"),
+						output: ["@oh-my-pi/coding-agent v0.42.0", "37 dependencies", GALLERY_DEPS_TEXT].join("\n"),
+						views: [{ text: GALLERY_DEPS_TEXT, view: { kind: "json", value: GALLERY_DEPS } }],
 						status: "complete",
 						durationMs: 64,
 						exitCode: 0,

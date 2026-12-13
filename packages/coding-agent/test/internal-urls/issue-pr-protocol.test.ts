@@ -1,19 +1,19 @@
-/**
- * `issue://` / `pr://` protocol handler tests.
- *
- * Every test isolates `OP_GITHUB_CACHE_DB` to a temp file and resets the
- * cache + router singletons. `git.github.json` / `git.github.text` are spied
- * per-test and restored in `afterEach`.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@openpaths/coding-agent/config/settings";
-import { InternalUrlRouter } from "@openpaths/coding-agent/internal-urls";
-import { resetForTests as resetCacheForTests } from "@openpaths/coding-agent/tools/github-cache";
-import * as git from "@openpaths/coding-agent/utils/git";
-import { removeWithRetries } from "@openpaths/utils";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { parsePrUnifiedDiff, retainPrDiffGeneration } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
+import {
+	getCached,
+	getCachedGeneration,
+	resetForTests as resetCacheForTests,
+	resolveGithubCacheAuthKey,
+} from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { resourceText } from "../helpers/resource-text";
 
 let tempDir: string;
 let originalEnv: string | undefined;
@@ -21,8 +21,8 @@ let originalEnv: string | undefined;
 let originalGhToken: string | undefined;
 beforeEach(async () => {
 	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "issue-pr-protocol-"));
-	originalEnv = process.env.OP_GITHUB_CACHE_DB;
-	process.env.OP_GITHUB_CACHE_DB = path.join(tempDir, "github-cache.db");
+	originalEnv = process.env.OMP_GITHUB_CACHE_DB;
+	process.env.OMP_GITHUB_CACHE_DB = path.join(tempDir, "github-cache.db");
 	originalGhToken = process.env.GH_TOKEN;
 	process.env.GH_TOKEN = "test-token";
 	resetCacheForTests();
@@ -33,9 +33,9 @@ afterEach(async () => {
 	resetCacheForTests();
 	InternalUrlRouter.resetForTests();
 	if (originalEnv === undefined) {
-		delete process.env.OP_GITHUB_CACHE_DB;
+		delete process.env.OMP_GITHUB_CACHE_DB;
 	} else {
-		process.env.OP_GITHUB_CACHE_DB = originalEnv;
+		process.env.OMP_GITHUB_CACHE_DB = originalEnv;
 	}
 	if (originalGhToken === undefined) {
 		delete process.env.GH_TOKEN;
@@ -97,6 +97,13 @@ function prPayload(number: number, body: string) {
 	};
 }
 
+function mockPr(number: number, payload = (_args: string[]) => prPayload(number, "pr body")) {
+	return vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+		if (args.includes(`/repos/owner/example/pulls/${number}/comments`)) return [] as never;
+		return payload(args) as never;
+	});
+}
+
 function requestedJsonFields(args: string[]): Set<string> {
 	const jsonIndex = args.indexOf("--json");
 	const fieldsArg = jsonIndex >= 0 ? args[jsonIndex + 1] : undefined;
@@ -129,6 +136,17 @@ interface DiffFileSpec {
 	binary?: boolean;
 }
 
+function pinDiff(rendered: string, fetchedAt: number, cacheAuthKey: string | undefined) {
+	return retainPrDiffGeneration({
+		repo: "owner/example",
+		number: 77,
+		fetchedAt,
+		rendered,
+		files: parsePrUnifiedDiff(rendered).files,
+		cacheAuthKey,
+	});
+}
+
 function makePrDiff(files: DiffFileSpec[]): string {
 	return files
 		.map(f => {
@@ -156,7 +174,7 @@ function makePrDiff(files: DiffFileSpec[]): string {
 
 describe("issue:// protocol handler", () => {
 	it("resolves issue://owner/repo/<n> through the shared cache", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue(issuePayload(42, "issue body", ["c1"]) as never);
+		const spy = vi.spyOn(github, "json").mockResolvedValue(issuePayload(42, "issue body", ["c1"]) as never);
 
 		const router = InternalUrlRouter.instance();
 		const first = await router.resolve("issue://owner/example/42");
@@ -176,7 +194,7 @@ describe("issue:// protocol handler", () => {
 	});
 
 	it("marks soft-expired issue fallback content as stale when live refresh fails", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue(issuePayload(43, "cached body") as never);
+		const spy = vi.spyOn(github, "json").mockResolvedValue(issuePayload(43, "cached body") as never);
 		const settings = Settings.isolated({
 			"github.cache.softTtlSec": 0,
 			"github.cache.hardTtlSec": 86400,
@@ -190,14 +208,14 @@ describe("issue:// protocol handler", () => {
 		});
 
 		const resource = await router.resolve("issue://owner/example/43", { settings });
-		expect(resource.content.startsWith("> WARNING: Live GitHub refresh failed")).toBe(true);
+		expect(resourceText(resource).startsWith("> WARNING: Live GitHub refresh failed")).toBe(true);
 		expect(resource.notes?.[0]).toMatch(/^WARNING: showing cached content/);
 		expect(resource.content).toContain("cached body");
 		expect(spy).toHaveBeenCalledTimes(2);
 	});
 
 	it("retries issue://owner/repo/<n> without stateReason when gh does not support it", async () => {
-		const spy = vi.spyOn(git.github, "json").mockImplementation(async (_cwd, args) => {
+		const spy = vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
 			if (requestedJsonFields(args).has("stateReason")) {
 				throw new Error('Unknown JSON field: "stateReason"');
 			}
@@ -215,9 +233,7 @@ describe("issue:// protocol handler", () => {
 	});
 
 	it("?comments=0 selects a separate cache row with comments suppressed", async () => {
-		const spy = vi
-			.spyOn(git.github, "json")
-			.mockResolvedValue(issuePayload(9, "body9", ["visible comment"]) as never);
+		const spy = vi.spyOn(github, "json").mockResolvedValue(issuePayload(9, "body9", ["visible comment"]) as never);
 
 		const router = InternalUrlRouter.instance();
 		const withComments = await router.resolve("issue://owner/example/9");
@@ -242,12 +258,7 @@ describe("issue:// protocol handler", () => {
 
 describe("pr:// protocol handler", () => {
 	it("resolves pr://owner/repo/<n> through the shared cache", async () => {
-		const spy = vi.spyOn(git.github, "json").mockImplementation(async (_cwd, args) => {
-			if (args.includes("/repos/owner/example/pulls/77/comments")) {
-				return [] as never;
-			}
-			return prPayload(77, "pr body") as never;
-		});
+		const spy = mockPr(77);
 
 		const router = InternalUrlRouter.instance();
 		const first = await router.resolve("pr://owner/example/77");
@@ -267,12 +278,7 @@ describe("pr:// protocol handler", () => {
 	});
 
 	it("requests and renders formal reviews when comments are enabled", async () => {
-		vi.spyOn(git.github, "json").mockImplementation(async (_cwd, args) => {
-			if (args.includes("/repos/owner/example/pulls/78/comments")) {
-				return [] as never;
-			}
-			return prPayloadWithRequestedFields(args, 78, "pr body") as never;
-		});
+		mockPr(78, args => prPayloadWithRequestedFields(args, 78, "pr body"));
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("pr://owner/example/78");
@@ -288,20 +294,84 @@ describe("pr:// protocol handler", () => {
 		await expect(router.resolve("pr://owner/example/abc")).rejects.toThrow(/Invalid pr:\/\/ number/);
 	});
 
-	it("rejects empty / dot / dotdot path segments", async () => {
+	it.each(["pr://owner//77", "pr://owner/repo/77/diff//2", "pr://owner/../77/diff", "issue://owner/./repo/1"])(
+		"rejects unsafe path segments in %s",
+		async url => {
+			await expect(InternalUrlRouter.instance().resolve(url)).rejects.toThrow(
+				/Invalid (pr|issue):\/\/ URL: empty or unsafe path segment/,
+			);
+		},
+	);
+
+	it.each(["ghe.example.com", "ghe"])("routes a host prefix to %s regardless of dots", async host => {
+		const spy = mockPr(77);
+		const resource = await InternalUrlRouter.instance().resolve(`pr://${host}/owner/example/77`);
+		const viewArgs = spy.mock.calls[0][1];
+		const apiArgs = spy.mock.calls[1][1];
+		expect(viewArgs[viewArgs.indexOf("--repo") + 1]).toBe(`${host}/owner/example`);
+		expect(apiArgs).toContain("/repos/owner/example/pulls/77/comments");
+		expect(apiArgs[apiArgs.indexOf("--hostname") + 1]).toBe(host);
+		expect(resource.notes).toContain(`Diff: pr://${host}/owner/example/77/diff`);
+	});
+
+	it("keeps the bare diff form out of the host-prefix branch", async () => {
+		const spy = vi.spyOn(github, "text").mockResolvedValue(makePrDiff([{ name: "a.ts", adds: 1, dels: 0 }]));
+		vi.spyOn(github, "json").mockResolvedValue({ baseRefOid: "base-a", headRefOid: "head-a" } as never);
+
 		const router = InternalUrlRouter.instance();
-		await expect(router.resolve("pr://owner//77")).rejects.toThrow(
-			/Invalid pr:\/\/ URL: empty or unsafe path segment/,
+		const resource = await router.resolve("pr://owner/example/77/diff/1");
+
+		// `owner` is not a host here: the diff slice belongs to owner/example#77.
+		const diffArgs = spy.mock.calls[0]?.[1] as string[];
+		expect(diffArgs[diffArgs.indexOf("--repo") + 1]).toBe("owner/example");
+		expect(resource.content).toContain("a.ts");
+	});
+
+	it("shares one cache row with the bare form while still pinning github.com", async () => {
+		const spy = mockPr(79);
+
+		const router = InternalUrlRouter.instance();
+		const prefixed = await router.resolve("pr://github.com/owner/example/79");
+		// An explicit host reaches `gh`, which would otherwise resolve a
+		// host-less --repo against GH_HOST.
+		const viewArgs = spy.mock.calls[0]?.[1] as string[];
+		expect(viewArgs[viewArgs.indexOf("--repo") + 1]).toBe("github.com/owner/example");
+
+		const bare = await router.resolve("pr://owner/example/79");
+		// Both spellings key the same row, so the bare form is a cache hit.
+		expect(spy).toHaveBeenCalledTimes(2);
+		expect(prefixed.notes?.[0]).toBe("Fetched live");
+		expect(bare.notes?.[0]).toMatch(/^Cached:/);
+	});
+
+	it("keeps github.com rows separate from the host GH_HOST names", async () => {
+		const spy = mockPr(81);
+
+		const saved = process.env.GH_HOST;
+		process.env.GH_HOST = "ghe.example.com";
+		try {
+			const router = InternalUrlRouter.instance();
+			await router.resolve("pr://owner/example/81");
+			// The bare form above belongs to ghe.example.com, so github.com's #81
+			// is a different pull request and must be fetched, not served from it.
+			const explicit = await router.resolve("pr://github.com/owner/example/81");
+			expect(explicit.notes?.[0]).toBe("Fetched live");
+			expect(spy).toHaveBeenCalledTimes(4);
+		} finally {
+			if (saved === undefined) {
+				delete process.env.GH_HOST;
+			} else {
+				process.env.GH_HOST = saved;
+			}
+		}
+	});
+
+	it("rejects a host-prefixed URL that names no repository", async () => {
+		const router = InternalUrlRouter.instance();
+		await expect(InternalUrlRouter.instance().resolve("pr://ghe.example.com/owner")).rejects.toThrow(
+			/Invalid pr:\/\/ URL/,
 		);
-		await expect(router.resolve("pr://owner/repo/77/diff//2")).rejects.toThrow(
-			/Invalid pr:\/\/ URL: empty or unsafe path segment/,
-		);
-		await expect(router.resolve("pr://owner/../77/diff")).rejects.toThrow(
-			/Invalid pr:\/\/ URL: empty or unsafe path segment/,
-		);
-		await expect(router.resolve("issue://owner/./repo/1")).rejects.toThrow(
-			/Invalid issue:\/\/ URL: empty or unsafe path segment/,
-		);
+		await expect(router.resolve("issue://ghe.example.com")).rejects.toThrow(/Invalid issue:\/\/ URL/);
 	});
 });
 
@@ -311,8 +381,15 @@ describe("pr://.../diff family", () => {
 		{ name: "src/two.ts", adds: 2, dels: 0, mode: "added" },
 	]);
 
-	it("pr://owner/repo/<n>/diff lists files with per-file hint URLs", async () => {
-		const textSpy = vi.spyOn(git.github, "text").mockResolvedValue(diffText);
+	let currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
+
+	beforeEach(() => {
+		currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
+		vi.spyOn(github, "json").mockImplementation(async () => ({ ...currentRevision }) as never);
+	});
+
+	it("pr://owner/repo/<n>/diff lists and serves full and per-file diffs from one cached fetch", async () => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue(diffText);
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("pr://owner/example/77/diff");
@@ -324,11 +401,27 @@ describe("pr://.../diff family", () => {
 		expect(resource.content).toContain("2. src/two.ts  +2 -0  [added]");
 		expect(resource.content).toContain("pr://owner/example/77/diff/2");
 		expect(resource.notes?.[0]).toBe("Fetched live");
+
+		const all = await router.resolve("pr://owner/example/77/diff/all");
+		expect(all.contentType).toBe("text/plain");
+		expect(all.content).toBe(diffText);
+
+		const first = await router.resolve("pr://owner/example/77/diff/1");
+		expect(first.contentType).toBe("text/plain");
+		expect(resourceText(first).startsWith("diff --git a/src/one.ts b/src/one.ts")).toBe(true);
+		expect(first.content).not.toContain("src/two.ts");
+		expect(first.notes).toEqual(
+			expect.arrayContaining(["Showing file 1/2: src/one.ts", "Read all: pr://owner/example/77/diff/all"]),
+		);
+
+		const second = await router.resolve("pr://owner/example/77/diff/2");
+		expect(resourceText(second).startsWith("diff --git a/src/two.ts b/src/two.ts")).toBe(true);
+		expect(second.content).not.toContain("src/one.ts");
 		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("pr://owner/repo/<n>/diff renders an empty-file body when the PR has no changes", async () => {
-		vi.spyOn(git.github, "text").mockResolvedValue("");
+		vi.spyOn(github, "text").mockResolvedValue("");
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("pr://owner/example/77/diff");
@@ -336,49 +429,90 @@ describe("pr://.../diff family", () => {
 		expect(resource.content).toContain("_No file changes._");
 	});
 
-	it("pr://owner/repo/<n>/diff/all returns the verbatim unified diff as text/plain", async () => {
-		vi.spyOn(git.github, "text").mockResolvedValue(diffText);
-
+	it("refreshes the live PR diff for base or head changes without replacing the pinned patch", async () => {
+		const oldDiff = makePrDiff([{ name: "src/old.ts", adds: 1, dels: 0 }]);
+		const newDiff = makePrDiff([{ name: "src/new.ts", adds: 4, dels: 0 }]);
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue(oldDiff);
 		const router = InternalUrlRouter.instance();
-		const resource = await router.resolve("pr://owner/example/77/diff/all");
-		expect(resource.contentType).toBe("text/plain");
-		expect(resource.content).toBe(diffText);
+
+		const first = await router.resolve("pr://owner/example/77/diff/1");
+		expect(first.content).toContain("src/old.ts");
+		expect(textSpy).toHaveBeenCalledTimes(1);
+
+		const authKey = resolveGithubCacheAuthKey();
+		expect(authKey).toBeDefined();
+		const stored = getCached("owner/example", "pr-diff", 77, false, authKey);
+		expect(stored).not.toBeNull();
+		const fetchedAt = stored!.fetchedAt;
+		pinDiff(stored!.rendered, fetchedAt, authKey);
+		currentRevision.baseRefOid = "base-b";
+		textSpy.mockResolvedValue(diffText);
+		expect((await router.resolve("pr://owner/example/77/diff/1")).content).toContain("src/one.ts");
+
+		currentRevision.headRefOid = "head-b";
+		textSpy.mockResolvedValue(newDiff);
+		const live = await router.resolve("pr://owner/example/77/diff/1");
+		expect(live.content).toContain("src/new.ts");
+		expect(textSpy).toHaveBeenCalledTimes(3);
+
+		const pinned = await router.resolve(`pr://owner/example/77/diff/1?at=${fetchedAt}`);
+		expect(pinned.content).toContain("src/old.ts");
+		expect(pinned.notes).toContain("Pinned snapshot");
+
+		await expect(router.resolve("pr://owner/example/77/diff/1?at=1")).rejects.toThrow(/not available/);
+		await expect(router.resolve("pr://owner/example/77/diff/1?at=nope")).rejects.toThrow(
+			/Invalid pr:\/\/ diff snapshot/,
+		);
+		expect(textSpy).toHaveBeenCalledTimes(3);
 	});
 
-	it("pr://owner/repo/<n>/diff/<i> slices the i-th file (1-indexed) as text/plain", async () => {
-		vi.spyOn(git.github, "text").mockResolvedValue(diffText);
-
+	it("rejects a pinned diff past the hard TTL and drops that generation", async () => {
+		const oldDiff = makePrDiff([{ name: "src/old.ts", adds: 1, dels: 0 }]);
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue(oldDiff);
+		const settings = Settings.isolated({
+			"github.cache.softTtlSec": 60,
+			"github.cache.hardTtlSec": 10,
+		});
 		const router = InternalUrlRouter.instance();
-		const first = await router.resolve("pr://owner/example/77/diff/1");
-		expect(first.contentType).toBe("text/plain");
-		expect(first.content.startsWith("diff --git a/src/one.ts b/src/one.ts")).toBe(true);
-		expect(first.content).not.toContain("src/two.ts");
-		expect(first.notes).toEqual(
-			expect.arrayContaining(["Showing file 1/2: src/one.ts", "Read all: pr://owner/example/77/diff/all"]),
-		);
+		const fetchedAt = Date.now();
+		const authKey = resolveGithubCacheAuthKey();
+		expect(authKey).toBeDefined();
+		pinDiff(oldDiff, fetchedAt, authKey);
 
-		const second = await router.resolve("pr://owner/example/77/diff/2");
-		expect(second.content.startsWith("diff --git a/src/two.ts b/src/two.ts")).toBe(true);
-		expect(second.content).not.toContain("src/one.ts");
+		vi.spyOn(Date, "now").mockReturnValue(fetchedAt + 60_000);
+		await expect(router.resolve(`pr://owner/example/77/diff/1?at=${fetchedAt}`, { settings })).rejects.toThrow(
+			/not available/,
+		);
+		expect(getCachedGeneration("owner/example", "pr-diff", 77, false, fetchedAt, authKey)).toBeNull();
+		expect(textSpy).not.toHaveBeenCalled();
+	});
+
+	it("does not serve a pinned diff when the GitHub cache is disabled", async () => {
+		const oldDiff = makePrDiff([{ name: "src/old.ts", adds: 1, dels: 0 }]);
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue(oldDiff);
+		const router = InternalUrlRouter.instance();
+		await router.resolve("pr://owner/example/77/diff/1");
+		const authKey = resolveGithubCacheAuthKey();
+		const stored = getCached("owner/example", "pr-diff", 77, false, authKey);
+		expect(stored).not.toBeNull();
+		pinDiff(stored!.rendered, stored!.fetchedAt, authKey);
+		const settings = Settings.isolated({ "github.cache.enabled": false });
+
+		await expect(
+			router.resolve(`pr://owner/example/77/diff/1?at=${stored!.fetchedAt}`, { settings }),
+		).rejects.toThrow(/not available/);
+		expect(getCachedGeneration("owner/example", "pr-diff", 77, false, stored!.fetchedAt, authKey)?.rendered).toBe(
+			oldDiff,
+		);
+		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("rejects out-of-range and non-decimal diff indices with friendly errors", async () => {
-		vi.spyOn(git.github, "text").mockResolvedValue(diffText);
+		vi.spyOn(github, "text").mockResolvedValue(diffText);
 
 		const router = InternalUrlRouter.instance();
 		await expect(router.resolve("pr://owner/example/77/diff/9")).rejects.toThrow(/out of range/);
 		await expect(router.resolve("pr://owner/example/77/diff/foo")).rejects.toThrow(/Invalid pr:\/\/ diff sub-path/);
-	});
-
-	it("shares one `gh pr diff` invocation across /diff, /diff/all, and /diff/<i> reads", async () => {
-		const textSpy = vi.spyOn(git.github, "text").mockResolvedValue(diffText);
-
-		const router = InternalUrlRouter.instance();
-		await router.resolve("pr://owner/example/77/diff");
-		await router.resolve("pr://owner/example/77/diff/all");
-		await router.resolve("pr://owner/example/77/diff/1");
-		// One row services all three variants — `gh pr diff` runs once.
-		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -401,7 +535,7 @@ describe("issue://.../diff rejection", () => {
 
 describe("issue:// / pr:// listing", () => {
 	it("issue://owner/repo issues a live `gh issue list` and renders entries", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue([
+		const spy = vi.spyOn(github, "json").mockResolvedValue([
 			{
 				number: 1,
 				title: "Hello",
@@ -411,16 +545,6 @@ describe("issue:// / pr:// listing", () => {
 				createdAt: "2026-04-01T08:00:00Z",
 				updatedAt: "2026-04-01T09:00:00Z",
 				url: "https://github.com/owner/example/issues/1",
-			},
-			{
-				number: 2,
-				title: "Second",
-				state: "OPEN",
-				author: { login: "bob" },
-				labels: [],
-				createdAt: "2026-04-02T08:00:00Z",
-				updatedAt: "2026-04-02T09:00:00Z",
-				url: "https://github.com/owner/example/issues/2",
 			},
 		] as never);
 
@@ -445,7 +569,7 @@ describe("issue:// / pr:// listing", () => {
 	});
 
 	it("pr://owner/repo passes state and limit query params through to gh", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue([] as never);
+		const spy = vi.spyOn(github, "json").mockResolvedValue([] as never);
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("pr://owner/example?state=merged&limit=5&author=alice&label=bug");
@@ -455,13 +579,13 @@ describe("issue:// / pr:// listing", () => {
 
 		const args = spy.mock.calls[0]?.[1] as string[];
 		expect(args).toEqual(expect.arrayContaining(["--state", "merged"]));
-		expect(args).toEqual(expect.arrayContaining(["--limit", "5"]));
+		expect(args).toEqual(expect.arrayContaining(["--limit", "6"]));
 		expect(args).toEqual(expect.arrayContaining(["--author", "alice"]));
 		expect(args).toEqual(expect.arrayContaining(["--label", "bug"]));
 	});
 
 	it("invalid state errors instead of silently falling back to 'open'", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue([] as never);
+		const spy = vi.spyOn(github, "json").mockResolvedValue([] as never);
 
 		const router = InternalUrlRouter.instance();
 		await expect(router.resolve("issue://owner/example?state=banana")).rejects.toThrow(
@@ -471,8 +595,46 @@ describe("issue:// / pr:// listing", () => {
 		expect(spy).not.toHaveBeenCalled();
 	});
 
+	it("rejects page/offset instead of returning the first page again (regression #17536)", async () => {
+		const spy = vi.spyOn(github, "json").mockResolvedValue([] as never);
+
+		const router = InternalUrlRouter.instance();
+		await expect(router.resolve("pr://owner/example?limit=100&page=2")).rejects.toThrow(
+			/Unsupported pr:\/\/ list parameter 'page'.*do not paginate/,
+		);
+		await expect(router.resolve("issue://owner/example?offset=100")).rejects.toThrow(
+			/Unsupported issue:\/\/ list parameter 'offset'/,
+		);
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("says the list is truncated only when more matches exist than the limit", async () => {
+		const item = (number: number) => ({
+			number,
+			title: `PR ${number}`,
+			state: "OPEN",
+			author: { login: "alice" },
+			labels: [],
+			createdAt: "2026-04-01T08:00:00Z",
+			updatedAt: "2026-04-01T09:00:00Z",
+			url: `https://github.com/owner/example/pull/${number}`,
+		});
+		const spy = vi.spyOn(github, "json").mockResolvedValueOnce([item(1), item(2), item(3)] as never);
+
+		const router = InternalUrlRouter.instance();
+		const truncated = await router.resolve("pr://owner/example?limit=2");
+		expect(truncated.content).toContain("pr://owner/example/2");
+		expect(truncated.content).not.toContain("pr://owner/example/3");
+		expect(truncated.content).toContain("More than 2 matches; list truncated.");
+
+		spy.mockResolvedValueOnce([item(1), item(2)] as never);
+		const complete = await router.resolve("pr://owner/example?limit=2");
+		expect(complete.content).toContain("pr://owner/example/2");
+		expect(complete.content).not.toContain("truncated");
+	});
+
 	it("treats `diff` as a repository name in repo-scoped listing URLs", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue([] as never);
+		const spy = vi.spyOn(github, "json").mockResolvedValue([] as never);
 
 		const router = InternalUrlRouter.instance();
 		await router.resolve("issue://owner/diff");
@@ -488,20 +650,39 @@ describe("issue:// / pr:// listing", () => {
 
 	it("issue:// (no repo, no session) surfaces a friendly resolution error", async () => {
 		// resolveDefaultRepoMemoized calls `gh repo view`; intercept it.
-		vi.spyOn(git.github, "text").mockRejectedValue(new Error("not a git repository"));
+		vi.spyOn(github, "text").mockRejectedValue(new Error("not a git repository"));
 		const router = InternalUrlRouter.instance();
 		await expect(router.resolve("issue://")).rejects.toThrow(/could not resolve a default repo/);
 	});
 });
 
-describe("cross-handler cache sharing", () => {
-	it("identical markdown is served whether the protocol handler or a second handler call resolves it", async () => {
-		const spy = vi.spyOn(git.github, "json").mockResolvedValue(issuePayload(101, "shared body") as never);
+describe("GitHub URLs without a repository", () => {
+	it.each([
+		["issue://", "# Issues in owner/example"],
+		["issue://42?comments=0", "Issue from the child checkout"],
+		["pr://77?comments=0", "Pull request from the child checkout"],
+		["pr://77/diff", "Pull Request Diff: owner/example#77"],
+	])("resolves %s in the session's active child checkout", async (url, expected) => {
+		const repoDir = path.join(tempDir, "repo");
+		vi.spyOn(github, "text").mockImplementation(async (cwd, args) => {
+			if (args[0] === "repo" && cwd === repoDir) return "https://github.com/owner/example";
+			if (args[0] === "pr" && args[1] === "diff" && args.includes("owner/example")) {
+				return makePrDiff([{ name: "child.ts", adds: 1 }]);
+			}
+			throw new Error("not a git repository");
+		});
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+			if (!args.includes("owner/example")) throw new Error("not a git repository");
+			if (args[1] === "list") return [] as never;
+			if (args[0] === "issue") return issuePayload(42, "Issue from the child checkout") as never;
+			return {
+				...prPayload(77, "Pull request from the child checkout"),
+				baseRefOid: "base-a",
+				headRefOid: "head-a",
+			} as never;
+		});
 
-		const router = InternalUrlRouter.instance();
-		const r1 = await router.resolve("issue://owner/example/101");
-		const r2 = await router.resolve("issue://owner/example/101");
-		expect(r2.content).toBe(r1.content);
-		expect(spy).toHaveBeenCalledTimes(1);
+		const result = await InternalUrlRouter.instance().resolve(url, { cwd: tempDir, activeRepoRoot: repoDir });
+		expect(result.content).toContain(expected);
 	});
 });

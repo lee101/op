@@ -1,40 +1,79 @@
-import { type } from "@openpaths/optype";
-import type { AgentTool, AgentToolResult } from "@openpaths/agent-core";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
+import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
+import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
+import { cfgMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
-const learnSchema = type({
+const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
 	"context?": type("string").describe("optional source context for the lesson"),
+};
+
+const skillField = {
 	"skill?": type({
 		action: "'create' | 'update'",
 		name: type("string").describe("kebab-case skill name"),
 		description: type("string").describe("one-line description of when to use the skill"),
 		body: type("string").describe("the SKILL.md body in markdown (no frontmatter)"),
 	}).describe("also create or enhance a managed skill in the same call"),
+};
+
+const learnSchemaBase = type({ ...lessonFields, ...skillField });
+
+/** Offered only where every project recalls a global item; see {@link isGlobalMemoryScopeAvailable}. */
+const learnSchemaWithScope = type({
+	...lessonFields,
+	"scope?": type("'project' | 'global'").describe(
+		"storage scope; defaults to project, global is for durable cross-project knowledge",
+	),
+	...skillField,
 });
 
-export type LearnParams = typeof learnSchema.infer;
+type LearnSchema = typeof learnSchemaBase | typeof learnSchemaWithScope;
+
+export type LearnParams = typeof learnSchemaWithScope.infer;
+
+function textResult(text: string, details: Record<string, unknown>, isError?: true): AgentToolResult {
+	return { content: [{ type: "text", text }], ...(isError && { isError }), details };
+}
+
+function isClaimedSkillName(name: string): boolean {
+	let safeName: string;
+	try {
+		safeName = sanitizeSkillName(name);
+	} catch {
+		return false;
+	}
+	return isNameClaimedByAuthoredSkill(safeName);
+}
 
 /**
- * Orchestrating "learn" tool: persists a lesson to long-term memory and,
- * given a `skill` payload, mints/enhances a managed skill via the shared
- * `writeManagedSkill` primitive. Gated behind `autolearn.enabled` plus a live
- * memory backend — `hindsight`/`mnemopi` (remote/SQLite) or `local` (the
- * file-based rollout backend, where lessons append to `learned.md`).
+ * Persists a lesson to long-term memory and, given a `skill` payload, mints/enhances a managed skill.
+ * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, or `local` memory backend.
  */
-export class LearnTool implements AgentTool<typeof learnSchema> {
+export class LearnTool implements AgentTool<LearnSchema> {
 	readonly name = "learn";
-	readonly approval = (args: unknown) =>
-		(args as Partial<LearnParams>).skill || this.session.settings.get("memory.backend") === "local"
+	/** A global lesson reaches every project's recall, so it needs the same approval as a file write. */
+	readonly approval = (args: unknown) => {
+		const params = args as Partial<LearnParams>;
+		return params.skill || params.scope === "global" || cfgMemoryBackend.get(this.session.settings) === "local"
 			? "write"
 			: "read";
+	};
 	readonly label = "Learn";
-	readonly description = learnDescription;
-	readonly parameters = learnSchema;
+	get description(): string {
+		return prompt.render(learnDescription, { globalScope: isGlobalMemoryScopeAvailable(this.session) });
+	}
+	get parameters(): LearnSchema {
+		return isGlobalMemoryScopeAvailable(this.session) ? learnSchemaWithScope : learnSchemaBase;
+	}
 	readonly strict = true;
 	readonly loadMode = "essential" as const;
 	readonly summary = "Capture a reusable lesson to memory (and optionally a managed skill)";
@@ -42,100 +81,79 @@ export class LearnTool implements AgentTool<typeof learnSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): LearnTool | null {
-		if (!session.settings.get("autolearn.enabled")) return null;
-		const backend = session.settings.get("memory.backend");
-		if (backend !== "hindsight" && backend !== "mnemopi" && backend !== "local") return null;
-		return new LearnTool(session);
+		if (!cfgAutolearnEnabled.get(session.settings)) return null;
+		const stores = cfgMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session);
+		return stores ? new LearnTool(session) : null;
 	}
 
-	async execute(_id: string, params: LearnParams): Promise<AgentToolResult> {
-		// 1) Persist or queue the lesson to long-term memory (mirrors MemoryRetainTool).
-		const backend = this.session.settings.get("memory.backend");
-		let memoryMessage = "Lesson stored";
-		if (backend === "mnemopi") {
-			const state = this.session.getMnemopiSessionState?.();
-			if (!state) {
-				throw new Error("Mnemopi backend is not initialised for this session.");
-			}
-			const id = state.rememberScoped(params.memory, {
-				source: "coding-agent-learn",
-				importance: 0.8,
-				metadata: {
-					session_id: state.sessionId,
-					cwd: state.session.sessionManager.getCwd(),
-					context: params.context ?? null,
-					tool: "learn",
-				},
-				scope: "bank",
-				extract: true,
-				extractEntities: true,
-				veracity: "tool",
-				memoryType: "fact",
+	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
+		const memoryMessage = await this.#storeLesson(toolCallId, params);
+		const skill = params.skill;
+		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
+
+		// A managed skill resolves below an authored one of the same name, so minting it would never surface.
+		if (skill.action === "create" && isClaimedSkillName(skill.name)) {
+			return textResult(
+				`${memoryMessage}. Did not create managed skill "${skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
+				{ skill: null, shadowed: true },
+				true,
+			);
+		}
+		try {
+			await writeManagedSkill({
+				...skill,
+				origin: { generator: "learn", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
 			});
-			// rememberScoped returns undefined when the retain failed (closed DB /
-			// disk error); mirror mnemopiBackend.save and fail loudly rather than
-			// reporting (and minting a skill for) a lesson that was silently dropped.
-			if (!id) {
-				throw new Error("Mnemopi did not store the lesson (no memory id returned).");
+		} catch (err) {
+			throw new Error(`${memoryMessage}, but the managed skill could not be written: ${errorMessage(err)}`);
+		}
+		const verb = skill.action === "create" ? "Created" : "Updated";
+		try {
+			await this.session.refreshSkills?.();
+		} catch (err) {
+			throw new Error(
+				`${memoryMessage}. ${verb} managed skill "${skill.name}", but refreshing session skills failed: ${errorMessage(err)}`,
+			);
+		}
+		return textResult(`${memoryMessage}. ${verb} managed skill "${skill.name}".`, {
+			skill: skill.name,
+			action: skill.action,
+		});
+	}
+
+	/** Stores (or queues) the lesson and returns how; throws when nothing was stored, so no skill is written. */
+	async #storeLesson(toolCallId: string, params: LearnParams): Promise<string> {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight") {
+			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
+		}
+		if (backend === "mnemopi") {
+			const state = requireMnemopi(this.session);
+			// Resolved before writing, so an unsupported scoping mode is not reported as a storage failure.
+			const target = params.scope === "global" ? state.getGlobalRetainTarget() : undefined;
+			try {
+				await rememberToolFact(
+					state,
+					params.memory,
+					{ tool: "learn", importance: 0.8, context: params.context },
+					target,
+				);
+			} catch (error) {
+				throw new Error(`Mnemopi did not store the lesson: ${errorMessage(error)}`, { cause: error });
 			}
-		} else if (backend === "local") {
+			return "Lesson stored";
+		}
+		if (backend === "local") {
 			const result = await localBackend.save?.(
-				{ agentDir: this.session.settings.getAgentDir(), cwd: this.session.settings.getCwd() },
+				{ agentDir: this.session.settings.getAgentDir(), cwd: this.session.cwd },
 				{ content: params.memory, context: params.context, source: "coding-agent-learn", importance: 0.8 },
 			);
-			if (!result || result.stored === 0) {
-				throw new Error("Lesson was empty after sanitization; nothing stored.");
-			}
-		} else {
-			const state = this.session.getHindsightSessionState?.();
-			if (!state) {
-				throw new Error("Hindsight backend is not initialised for this session.");
-			}
-			state.enqueueRetain(params.memory, params.context);
-			memoryMessage = "Lesson queued for retention";
+			if (!result || result.stored === 0) throw new Error("Lesson was empty after sanitization; nothing stored.");
+			return "Lesson stored";
 		}
-
-		// 2) Optionally mint/enhance a managed skill. A failure here is surfaced
-		// as a partial outcome — the lesson is already stored or queued.
-		if (params.skill) {
-			// A managed skill resolves below any authored skill of the same name, so
-			// minting one under a claimed name writes a file that never surfaces. The
-			// lesson is already stored/queued; refuse the skill rather than report a
-			// false "Created" (mirrors ManageSkillTool).
-			let safeSkillName: string | undefined;
-			try {
-				safeSkillName = sanitizeSkillName(params.skill.name);
-			} catch {
-				safeSkillName = undefined;
-			}
-			if (params.skill.action === "create" && safeSkillName && isNameClaimedByAuthoredSkill(safeSkillName)) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `${memoryMessage}. Did not create managed skill "${params.skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
-						},
-					],
-					isError: true,
-					details: { skill: null, shadowed: true },
-				};
-			}
-			try {
-				await writeManagedSkill(params.skill);
-			} catch (err) {
-				const reason = err instanceof Error ? err.message : String(err);
-				throw new Error(`${memoryMessage}, but the managed skill could not be written: ${reason}`);
-			}
-			const verb = params.skill.action === "create" ? "Created" : "Updated";
-			return {
-				content: [{ type: "text", text: `${memoryMessage}. ${verb} managed skill "${params.skill.name}".` }],
-				details: { skill: params.skill.name },
-			};
-		}
-
-		return {
-			content: [{ type: "text", text: `${memoryMessage}.` }],
-			details: { skill: null },
-		};
+		const state = requireHindsight(this.session);
+		// Throws before queueing when global scope has no destination or the outbox cannot persist the lesson.
+		await state.enqueueRetain(toolCallId, [{ content: params.memory, context: params.context, scope: params.scope }]);
+		return "Lesson queued for retention";
 	}
 }

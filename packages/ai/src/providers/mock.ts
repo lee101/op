@@ -6,7 +6,7 @@
  *
  * Usage:
  *
- *   import { createMockModel, registerMockApi } from "@openpaths/ai/providers/mock";
+ *   import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
  *
  *   // 1. Array of responses, one per call.
  *   const mock = createMockModel({
@@ -42,13 +42,16 @@
  *   expect(mock.calls).toHaveLength(2);
  */
 
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { registerCustomApi } from "../api-registry";
 import * as AIError from "../error";
 import type {
+	AnthropicFallbackCreditHandle,
 	Api,
 	AssistantMessage,
 	Context,
 	Model,
+	ServiceTier,
 	SimpleStreamOptions,
 	StopDetails,
 	StopReason,
@@ -85,10 +88,18 @@ export interface MockResponse {
 	stopReason?: StopReason;
 	/** Structured terminal stop classification, e.g. Anthropic refusal metadata. */
 	stopDetails?: StopDetails | null;
+	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
+	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
+	/** On a refusal: how many of other models' reasoning blocks the refused request replayed as text. */
+	demotedReasoningBlocks?: number;
 	/** Error text paired with an explicit `"error"` stop reason. */
 	errorMessage?: string;
 	/** Usage stats. Missing fields default to 0; missing `cost.total` is recomputed from components. */
 	usage?: Partial<Omit<Usage, "cost">> & { cost?: Partial<Usage["cost"]> };
+	/** Service tier the mock reports serving the turn, as a real provider's response echo would. */
+	serviceTier?: ServiceTier;
+	/** Model the mock reports serving the turn, as a router's reply would name it. */
+	upstreamModel?: string;
 	/** Pre-set responseId. */
 	responseId?: string;
 	/** If set, the stream emits a terminal error event instead of completing. */
@@ -103,7 +114,10 @@ export interface MockResponse {
 	responseHeaders?: Readonly<Record<string, string>>;
 	/** HTTP status code paired with {@link responseHeaders}. Defaults to 200. */
 	responseStatus?: number;
-	/** Pre-set requestId surfaced via {@link ProviderResponseMetadata.requestId}. */
+	/**
+	 * Pre-set request id: surfaced as {@link ProviderResponseMetadata.requestId}
+	 * and on the reply's `requestId`, as real providers report it.
+	 */
 	responseRequestId?: string;
 }
 
@@ -137,6 +151,8 @@ export interface MockModelOptions {
 	id?: string;
 	/** Provider string used in the returned AssistantMessage. Defaults to `"mock"`. */
 	provider?: string;
+	/** Base URL reported by the model. Defaults to `"mock://"`. */
+	baseUrl?: string;
 	/** A sequence of responses, one per call. Accepts arrays, generators, or any iterable. */
 	responses?: MockResponseSource;
 	/** Fallback handler used when `responses` is exhausted. */
@@ -168,13 +184,14 @@ export class MockModel implements Model<MockApi> {
 	readonly name: string;
 	readonly api: MockApi = MOCK_API;
 	readonly provider: string;
-	readonly baseUrl = "mock://";
+	readonly baseUrl: string;
 	readonly reasoning: boolean;
 	readonly input: ("text" | "image")[] = ["text"];
 	readonly cost: Model["cost"];
 	readonly contextWindow: number;
 	readonly maxTokens: number;
 	readonly compat = undefined;
+	readonly identity: Model["identity"];
 
 	/** Recorded calls in invocation order. */
 	readonly calls: MockCall[] = [];
@@ -189,6 +206,8 @@ export class MockModel implements Model<MockApi> {
 		this.id = options.id ?? "mock-model";
 		this.name = options.id ?? "mock-model";
 		this.provider = options.provider ?? "mock";
+		this.identity = classifyModel(this.provider, this.id, { lenient: true });
+		this.baseUrl = options.baseUrl ?? "mock://";
 		this.reasoning = options.reasoning ?? false;
 		this.cost = options.cost ?? ZERO_COST;
 		this.contextWindow = options.contextWindow ?? 200_000;
@@ -364,6 +383,7 @@ async function runMock(
 		provider: model.provider,
 		model: model.id,
 		responseId: response.responseId,
+		requestId: response.responseRequestId,
 		usage: emptyUsage(),
 		stopReason: "stop",
 		timestamp: startedAt,
@@ -397,8 +417,12 @@ async function runMock(
 
 	partial.stopReason = reason;
 	partial.stopDetails = response.stopDetails;
+	partial.fallbackCreditHandle = response.fallbackCreditHandle;
+	partial.demotedReasoningBlocks = response.demotedReasoningBlocks;
 	partial.errorMessage = response.errorMessage;
 	partial.usage = mergeUsage(response.usage);
+	partial.serviceTier = response.serviceTier;
+	partial.upstreamModel = response.upstreamModel;
 	partial.duration = performance.now() - perfStart;
 
 	if (reason === "aborted" || reason === "error") {

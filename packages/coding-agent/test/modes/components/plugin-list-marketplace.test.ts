@@ -1,22 +1,29 @@
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
-import { stripVTControlCharacters } from "node:util";
-import { PluginManager } from "@openpaths/coding-agent/extensibility/plugins";
+import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import {
 	type InstalledPluginSummary,
 	MarketplaceManager,
-} from "@openpaths/coding-agent/extensibility/plugins/marketplace";
-import type { InstalledPlugin } from "@openpaths/coding-agent/extensibility/plugins/types";
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
+import type { InstalledPlugin } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/types";
+import type { PluginSettingsHost } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plugin-settings";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
-	MarketplacePluginDetailComponent,
-	PluginListComponent,
-	type PluginListEntry,
-	PluginSettingsComponent,
-} from "@openpaths/coding-agent/modes/components/plugin-settings";
-import { initTheme } from "@openpaths/coding-agent/modes/theme/theme";
+	createPluginSettings,
+	type PluginSettingsCallbacks,
+	type PluginStart,
+} from "../../../src/ui/overlays/plugins/settings";
 
-beforeAll(async () => {
-	await initTheme();
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
+
+const spies: { mockRestore(): void }[] = [];
+afterEach(() => {
+	for (const spy of spies.splice(0)) spy.mockRestore();
 });
 
 const npm = (name: string, opts: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
@@ -31,272 +38,189 @@ const npm = (name: string, opts: Partial<InstalledPlugin> = {}): InstalledPlugin
 
 const marketplace = (
 	id: string,
-	opts: Partial<Omit<InstalledPluginSummary, "id" | "entries">> & {
-		entry?: Partial<InstalledPluginSummary["entries"][number]>;
-	} = {},
+	entry: Partial<InstalledPluginSummary["entries"][number]> = {},
 ): InstalledPluginSummary => ({
 	id,
-	scope: opts.scope ?? "user",
-	shadowedBy: opts.shadowedBy,
+	scope: "user",
 	entries: [
 		{
-			scope: opts.scope ?? "user",
+			scope: "user",
 			installPath: `/cache/marketplace/${id}`,
 			version: "0.4.2",
 			installedAt: "2026-01-02T03:04:05.000Z",
 			lastUpdated: "2026-02-03T04:05:06.000Z",
 			enabled: true,
-			...opts.entry,
+			...entry,
 		},
 	],
 });
 
-describe("PluginListComponent", () => {
-	it("renders marketplace plugins when no npm plugins are installed", () => {
-		const entries: PluginListEntry[] = [
-			{ kind: "marketplace", plugin: marketplace("developer-essentials@claude-code-workflows") },
-			{ kind: "marketplace", plugin: marketplace("hyperpowers@withzombies-hyper") },
-		];
+/** Marketplace plugins with no installed runtime package. */
+const noRuntime = () => spies.push(spyOn(PluginManager.prototype, "getPlugin").mockResolvedValue(undefined));
 
-		const component = new PluginListComponent(entries, {
-			onNpmSelect: () => {},
-			onMarketplaceSelect: () => {},
-			onCancel: () => {},
-		});
-
-		const text = stripVTControlCharacters(component.render(120).join("\n"));
-		expect(text).not.toContain("No plugins installed");
-		expect(text).toContain("developer-essentials@claude-code-workflows");
-		expect(text).toContain("hyperpowers@withzombies-hyper");
-		expect(text).toContain("[marketplace]");
+/** The plugin settings page on a terminal, fed keys the way the settings window feeds them; disposed after `run`. */
+async function withPage(
+	options: { callbacks?: Partial<PluginSettingsCallbacks>; start?: PluginStart; host?: PluginSettingsHost },
+	run: (page: {
+		press(id: string, text?: string): void;
+		until(needle: string): Promise<string>;
+	}) => Promise<void> | void,
+): Promise<void> {
+	const page = createPluginSettings(
+		options.host ?? createPluginSettingsHost(process.cwd()),
+		{ onClose: () => {}, onPluginChanged: () => {}, ...options.callbacks },
+		options.start,
+	);
+	const term = createTestTerminal(() => ({ layer: page.view }), {
+		columns: 120,
+		rows: 40,
+		theme: loadThemeSync("dark"),
 	});
-
-	it("renders npm and marketplace plugins together with kind badges", () => {
-		const entries: PluginListEntry[] = [
-			{ kind: "npm", plugin: npm("local-plugin") },
-			{ kind: "marketplace", plugin: marketplace("remote@mkt") },
-		];
-
-		const component = new PluginListComponent(entries, {
-			onNpmSelect: () => {},
-			onMarketplaceSelect: () => {},
-			onCancel: () => {},
-		});
-
-		const text = stripVTControlCharacters(component.render(120).join("\n"));
-		expect(text).toContain("local-plugin");
-		expect(text).toContain("[npm]");
-		expect(text).toContain("remote@mkt");
-		expect(text).toContain("[marketplace]");
-	});
-
-	it("marks shadowed marketplace entries and surfaces scope tag", () => {
-		const entries: PluginListEntry[] = [
-			{
-				kind: "marketplace",
-				plugin: marketplace("shared@mkt", { scope: "user", shadowedBy: "project" }),
+	const screen = () => {
+		term.render();
+		return term.screen().join("\n");
+	};
+	try {
+		await run({
+			press: (id, text) =>
+				page.key({ id, kind: "press", raw: text ?? "", ...(text === undefined ? {} : { text }) } as KeyEvent),
+			// Let the host's pending loads land until `needle` shows (bounded).
+			until: async needle => {
+				for (let i = 0; i < 50 && !screen().includes(needle); i++) await Promise.resolve();
+				return screen();
 			},
-		];
-
-		const component = new PluginListComponent(entries, {
-			onNpmSelect: () => {},
-			onMarketplaceSelect: () => {},
-			onCancel: () => {},
 		});
+	} finally {
+		page.dispose();
+		term.dispose();
+	}
+}
 
-		const text = stripVTControlCharacters(component.render(120).join("\n"));
-		expect(text).toContain("[user]");
-		expect(text).toContain("shadowed");
-	});
+/** The real host whose listings answer `npmPlugins` and `marketplacePlugins`, without touching registries on disk. */
+function listing(
+	npmPlugins: InstalledPlugin[] | Promise<InstalledPlugin[]>,
+	marketplacePlugins: InstalledPluginSummary[],
+): PluginSettingsHost {
+	const host = createPluginSettingsHost(process.cwd());
+	const manager = Object.create(MarketplaceManager.prototype) as MarketplaceManager;
+	spies.push(spyOn(host.manager, "list").mockImplementation(() => Promise.resolve(npmPlugins)));
+	spies.push(spyOn(manager, "listInstalledPlugins").mockResolvedValue(marketplacePlugins));
+	spies.push(spyOn(host, "createMarketplaceManager").mockResolvedValue(manager));
+	return host;
+}
 
-	it("empty-state mentions both npm and marketplace install commands", () => {
-		const component = new PluginListComponent([], {
-			onNpmSelect: () => {},
-			onMarketplaceSelect: () => {},
-			onCancel: () => {},
+describe("plugin settings list", () => {
+	it("opens a marketplace entry's detail on Enter", async () => {
+		noRuntime();
+		await withPage({ host: listing([npm("filler")], [marketplace("pick@mkt")]) }, async page => {
+			await page.until("pick@mkt");
+			page.press("down");
+			page.press("enter");
+			const detail = await page.until("Enabled");
+			expect(detail).toContain("pick@mkt");
+			expect(detail).toContain("/cache/marketplace/pick@mkt");
 		});
-
-		const text = stripVTControlCharacters(component.render(120).join("\n"));
-		expect(text).toContain("No plugins installed");
-		expect(text).toContain("op plugin install <package>");
-		expect(text).toContain("op plugin install <name>@<marketplace>");
 	});
 
-	it("routes enter on a marketplace entry to onMarketplaceSelect", () => {
-		const target = marketplace("pick@mkt");
-		let selected: InstalledPluginSummary | null = null;
-		const component = new PluginListComponent(
-			[
-				{ kind: "npm", plugin: npm("filler") },
-				{ kind: "marketplace", plugin: target },
-			],
-			{
-				onNpmSelect: () => {
-					throw new Error("npm callback should not fire for marketplace selection");
-				},
-				onMarketplaceSelect: plugin => {
-					selected = plugin;
-				},
-				onCancel: () => {},
-			},
-		);
-
-		// Move down to the marketplace entry, then confirm with Enter.
-		component.handleInput("\x1b[B");
-		component.handleInput("\n");
-
-		expect(selected).not.toBeNull();
-		expect(selected!.id).toBe("pick@mkt");
-	});
-});
-
-describe("PluginSettingsComponent", () => {
-	it("awaits plugin-change reload callback after toggling a marketplace plugin", async () => {
-		const plugin = marketplace("toggle@mkt");
+	it("disables a marketplace plugin from its detail, then awaits the plugin-change reload", async () => {
+		noRuntime();
 		const order: string[] = [];
 		const reloaded = Promise.withResolvers<void>();
-		const npmListSpy = spyOn(PluginManager.prototype, "list").mockResolvedValue([]);
-		const listInstalledSpy = spyOn(MarketplaceManager.prototype, "listInstalledPlugins").mockResolvedValue([plugin]);
-		const setEnabledSpy = spyOn(MarketplaceManager.prototype, "setPluginEnabled").mockImplementation(
-			async (pluginId, enabled, scope) => {
-				order.push(`set:${pluginId}:${enabled}:${scope}`);
-			},
+		spies.push(
+			spyOn(MarketplaceManager.prototype, "setPluginEnabled").mockImplementation(async (id, enabled, scope) => {
+				order.push(`set:${id}:${enabled}:${scope}`);
+			}),
 		);
-
-		try {
-			const component = new PluginSettingsComponent(process.cwd(), {
-				onClose: () => {},
-				onPluginChanged: async () => {
-					order.push("reload");
-					reloaded.resolve();
-				},
-			});
-
-			for (let i = 0; i < 20; i++) {
-				if (stripVTControlCharacters(component.render(120).join("\n")).includes("toggle@mkt")) break;
-				await Bun.sleep(1);
-			}
-			expect(stripVTControlCharacters(component.render(120).join("\n"))).toContain("toggle@mkt");
-			component.handleInput("\n");
-			component.handleInput(" ");
+		const onPluginChanged = async () => {
+			order.push("reload");
+			reloaded.resolve();
+		};
+		await withPage({ host: listing([], [marketplace("toggle@mkt")]), callbacks: { onPluginChanged } }, async page => {
+			await page.until("toggle@mkt");
+			page.press("enter");
+			await page.until("Enabled");
+			page.press("space", " ");
 			await reloaded.promise;
-
-			expect(setEnabledSpy).toHaveBeenCalledWith("toggle@mkt", false, "user");
 			expect(order).toEqual(["set:toggle@mkt:false:user", "reload"]);
-		} finally {
-			npmListSpy.mockRestore();
-			listInstalledSpy.mockRestore();
-			setEnabledSpy.mockRestore();
-		}
+		});
 	});
 
-	it("closes on Escape while the plugin list is still loading", async () => {
+	it("closes on Escape while the plugin list is still loading, swallowing other keys", async () => {
 		const pending = Promise.withResolvers<InstalledPlugin[]>();
-		const npmListSpy = spyOn(PluginManager.prototype, "list").mockReturnValue(pending.promise);
-		const listInstalledSpy = spyOn(MarketplaceManager.prototype, "listInstalledPlugins").mockResolvedValue([]);
-
-		try {
-			let closed = 0;
-			const component = new PluginSettingsComponent(process.cwd(), {
-				onClose: () => {
-					closed++;
-				},
-				onPluginChanged: () => {},
-			});
-
-			// No child view has mounted yet — Escape must still dismiss the panel.
-			component.handleInput("\x1b");
+		let closed = 0;
+		await withPage({ host: listing(pending.promise, []), callbacks: { onClose: () => closed++ } }, page => {
+			page.press("escape");
 			expect(closed).toBe(1);
-
-			// Other keys are swallowed, not treated as close.
-			component.handleInput("\n");
+			page.press("enter");
 			expect(closed).toBe(1);
-		} finally {
-			pending.resolve([]);
-			npmListSpy.mockRestore();
-			listInstalledSpy.mockRestore();
-		}
+		});
+		pending.resolve([]);
 	});
 
 	it("still mounts the list when the npm plugin listing rejects", async () => {
-		const npmListSpy = spyOn(PluginManager.prototype, "list").mockRejectedValue(new Error("corrupt registry"));
-		const listInstalledSpy = spyOn(MarketplaceManager.prototype, "listInstalledPlugins").mockResolvedValue([
-			marketplace("survivor@mkt"),
-		]);
-
-		try {
-			let closed = 0;
-			const component = new PluginSettingsComponent(process.cwd(), {
-				onClose: () => {
-					closed++;
-				},
-				onPluginChanged: () => {},
-			});
-
-			for (let i = 0; i < 20; i++) {
-				if (stripVTControlCharacters(component.render(120).join("\n")).includes("survivor@mkt")) break;
-				await Bun.sleep(1);
-			}
-			expect(stripVTControlCharacters(component.render(120).join("\n"))).toContain("survivor@mkt");
-
+		let closed = 0;
+		const host = listing(Promise.reject(new Error("corrupt registry")), [marketplace("survivor@mkt")]);
+		await withPage({ host, callbacks: { onClose: () => closed++ } }, async page => {
+			expect(await page.until("survivor@mkt")).toContain("survivor@mkt");
 			// Once mounted, Escape routes through the list view's cancel path.
-			component.handleInput("\x1b");
+			page.press("escape");
 			expect(closed).toBe(1);
-		} finally {
-			npmListSpy.mockRestore();
-			listInstalledSpy.mockRestore();
-		}
+		});
 	});
 });
 
-describe("MarketplacePluginDetailComponent", () => {
-	it("exposes the enable toggle and metadata", () => {
-		const plugin = marketplace("plugin@mkt", {
-			entry: { gitCommitSha: "abc1234", enabled: false },
-		});
-
-		const component = new MarketplacePluginDetailComponent(plugin, {
-			onEnabledChange: () => {},
-			onBack: () => {},
-		});
-
-		const text = stripVTControlCharacters(component.render(120).join("\n"));
-		expect(text).toContain("plugin@mkt");
-		expect(text).toContain("Enabled");
-		// Read-only metadata must surface, including scope and the git commit SHA.
-		expect(text).toContain("0.4.2");
-		expect(text).toContain("abc1234");
-		expect(text).toContain("user");
-		expect(text).toContain("/cache/marketplace/plugin@mkt");
-	});
-
-	it("invokes onEnabledChange when the enabled toggle is activated", () => {
-		const calls: boolean[] = [];
-		const component = new MarketplacePluginDetailComponent(marketplace("toggle@mkt"), {
-			onEnabledChange: enabled => calls.push(enabled),
-			onBack: () => {},
-		});
-
-		// Activate the Enabled toggle (it is the first item). Space cycles its value.
-		component.handleInput(" ");
-
-		expect(calls).toEqual([false]);
-	});
-
-	it("shortens home-relative install paths to ~ before rendering", () => {
+describe("marketplace plugin detail", () => {
+	it("exposes the enable toggle and metadata, with home-relative paths shortened to ~", async () => {
+		noRuntime();
 		const home = os.homedir();
-		const installPath = `${home}/.op/cache/plugins/sample@mkt`;
-		const plugin = marketplace("sample@mkt", { entry: { installPath } });
-
-		const component = new MarketplacePluginDetailComponent(plugin, {
-			onEnabledChange: () => {},
-			onBack: () => {},
+		const installPath = `${home}/.omp/cache/plugins/plugin@mkt`;
+		const plugin = marketplace("plugin@mkt", { gitCommitSha: "abc1234", enabled: false, installPath });
+		await withPage({ start: { kind: "mkt", plugin } }, async page => {
+			const text = await page.until("~/.omp/cache/plugins/plugin@mkt");
+			for (const shown of ["Enabled", "0.4.2", "abc1234", "user", "~/.omp/cache/plugins/plugin@mkt"]) {
+				expect(text).toContain(shown);
+			}
+			expect(text).not.toContain(home);
 		});
+	});
 
-		const text = stripVTControlCharacters(component.render(120).join("\n"));
-		// `shortenPath` keeps the rest of the path intact but replaces $HOME with `~`,
-		// so the user's home directory never leaks into the rendered TUI surface.
-		expect(text).toContain("~/.op/cache/plugins/sample@mkt");
-		expect(text).not.toContain(home);
+	it("shortens the install path from the OS home directory when HOME is unset", async () => {
+		noRuntime();
+		const home = os.homedir();
+		const previousHome = process.env.HOME;
+		delete process.env.HOME;
+		try {
+			const installPath = `${home}/.omp/cache/plugins/plugin@mkt`;
+			const plugin = marketplace("plugin@mkt", { installPath });
+			await withPage({ start: { kind: "mkt", plugin } }, async page => {
+				const text = await page.until("~/.omp/cache/plugins/plugin@mkt");
+				expect(text).toContain("~/.omp/cache/plugins/plugin@mkt");
+				expect(text).not.toContain(home);
+			});
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+		}
+	});
+
+	it("renders and updates settings from the marketplace runtime package", async () => {
+		const runtime = npm("omp-commit", {
+			manifest: { version: "1.0.0", settings: { mainBranchProtection: { type: "boolean", default: true } } },
+		});
+		spies.push(spyOn(PluginManager.prototype, "getPlugin").mockResolvedValue(runtime));
+		spies.push(spyOn(PluginManager.prototype, "getPluginSettings").mockResolvedValue({}));
+		const changes: [string, string, unknown][] = [];
+		spies.push(
+			spyOn(PluginManager.prototype, "setPluginSetting").mockImplementation(async (name, key, value) => {
+				changes.push([name, key, value]);
+			}),
+		);
+		await withPage({ start: { kind: "mkt", plugin: marketplace("omp-commit@market") } }, async page => {
+			expect(await page.until("mainBranchProtection")).toContain("true");
+			page.press("down");
+			page.press("space", " ");
+			await Promise.resolve();
+			expect(changes).toEqual([["omp-commit", "mainBranchProtection", false]]);
+		});
 	});
 });

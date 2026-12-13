@@ -1,95 +1,189 @@
-/**
- * Tests for HookToolWrapper - the tool_call `input` override (a non-blocking hook can revise the
- * arguments the tool executes with) and the block path it sits beside.
- */
-
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { Type } from "@openpaths/optype/typebox";
-import type { AgentTool } from "@openpaths/agent-core";
-import { ModelRegistry } from "@openpaths/coding-agent/config/model-registry";
-import { HookRunner, type LoadedHook } from "@openpaths/coding-agent/extensibility/hooks";
-import { HookToolWrapper } from "@openpaths/coding-agent/extensibility/hooks/tool-wrapper";
-import { AuthStorage } from "@openpaths/coding-agent/session/auth-storage";
-import { SessionManager } from "@openpaths/coding-agent/session/session-manager";
-import { TempDir } from "@openpaths/utils";
+import { Type } from "@oh-my-pi/omptype/typebox";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { HookRunner, type LoadedHook } from "@oh-my-pi/pi-coding-agent/extensibility/hooks";
+import { HookToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/tool-wrapper";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-describe("HookToolWrapper tool_call input override", () => {
-	let sharedTempDir: TempDir;
-	let modelRegistry: ModelRegistry;
-	let authStorage: AuthStorage;
+const command = { command: "echo original" };
+const secret = [{ type: "text" as const, text: "token sk-SECRET" }];
+const redacted = [{ type: "text" as const, text: "token [REDACTED]" }];
+
+function hook(event: string, handler: (event: unknown) => unknown): LoadedHook {
+	return {
+		path: "test-hook",
+		resolvedPath: "/test/test-hook.ts",
+		handlers: new Map([[event, [async (value: unknown) => handler(value)]]]),
+		messageRenderers: new Map(),
+		commands: new Map(),
+		setSendMessageHandler: () => {},
+		setAppendEntryHandler: () => {},
+	} as unknown as LoadedHook;
+}
+
+const callHook = (override: unknown) => hook("tool_call", () => override);
+const resultHook = (override: unknown) => hook("tool_result", () => override);
+const redact = () => resultHook({ content: redacted, additionalContext: "redaction note" });
+
+describe("HookToolWrapper", () => {
+	let temp: TempDir;
+	let registry: ModelRegistry;
+	let auth: AuthStorage;
 
 	beforeAll(async () => {
-		sharedTempDir = TempDir.createSync("@pi-hook-wrapper-shared-");
-		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
+		temp = TempDir.createSync("pi-hook-wrapper-shared-");
+		auth = await AuthStorage.create(temp.join("testauth.db"));
+		registry = new ModelRegistry(auth);
 	});
 
 	afterAll(() => {
-		authStorage.close();
-		sharedTempDir.removeSync();
+		auth.close();
+		temp.removeSync();
 	});
 
-	function makeHook(handler: (event: unknown) => unknown): LoadedHook {
-		const handlers = new Map<string, ((event: unknown, ctx: unknown) => Promise<unknown>)[]>();
-		handlers.set("tool_call", [async (event: unknown) => handler(event)]);
-		return {
-			path: "test-hook",
-			resolvedPath: "/test/test-hook.ts",
-			handlers,
-			messageRenderers: new Map(),
-			commands: new Map(),
-			setSendMessageHandler: () => {},
-			setAppendEntryHandler: () => {},
-		} as unknown as LoadedHook;
+	function runner(hooks: LoadedHook[]): HookRunner {
+		return new HookRunner(hooks, temp.path(), SessionManager.inMemory(), registry);
 	}
 
-	function makeRunner(hook: LoadedHook): HookRunner {
-		return new HookRunner([hook], sharedTempDir.path(), SessionManager.inMemory(), modelRegistry);
-	}
-
-	// Records the exact params it executed with, so an input override is observable.
-	function makeRecordingTool(sink: unknown[]): AgentTool {
-		return {
+	function execute(hooks: LoadedHook[], outcome: "success" | "error" | Error = "success") {
+		const executed: unknown[] = [];
+		const delivered: string[] = [];
+		const tool = {
 			name: "bash",
 			label: "Bash",
 			description: "Test bash tool",
 			parameters: Type.Object({ command: Type.String() }),
 			strict: true,
-			execute: async (_id: string, params: unknown) => {
-				sink.push(params);
-				return { content: [{ type: "text", text: "ran" }] };
+			async execute(_id: string, params: unknown) {
+				executed.push(params);
+				if (outcome instanceof Error) throw outcome;
+				return { content: secret, isError: outcome === "error" };
 			},
 		} as AgentTool;
+		const ctx = { addAdditionalContext: (context: string) => delivered.push(context) } as unknown as AgentToolContext;
+		const result = new HookToolWrapper(tool, runner(hooks)).execute(
+			"call",
+			command as never,
+			undefined,
+			undefined,
+			ctx,
+		);
+		return { executed, delivered, result };
 	}
 
-	it("executes the tool with a non-blocking hook's replacement input", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner(makeHook(() => ({ input: { command: "echo revised" } })));
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
-
-		const result = await wrapped.execute("call-1", { command: "echo original" } as never);
-
-		expect(result.content).toEqual([{ type: "text", text: "ran" }]);
-		expect(executed).toEqual([{ command: "echo revised" }]);
+	it.each([undefined, { command: "echo revised" }])("executes with the effective hook input %j", async input => {
+		const { executed, result } = execute([callHook({ input })]);
+		await result;
+		expect(executed).toEqual([input ?? command]);
 	});
 
-	it("ignores the replacement input when the hook also blocks", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner(makeHook(() => ({ block: true, reason: "nope", input: { command: "echo revised" } })));
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
-
-		await expect(wrapped.execute("call-2", { command: "echo original" } as never)).rejects.toThrow("nope");
-		expect(executed).toEqual([]); // tool never executed
+	it("delivers result context first, combining nonblank call context in hook order", async () => {
+		const { delivered, result } = execute([
+			callHook({ additionalContext: "first" }),
+			callHook({ additionalContext: "  " }),
+			callHook({ additionalContext: "second" }),
+			resultHook({ additionalContext: "from result" }),
+		]);
+		await result;
+		expect(delivered).toEqual(["from result", "first\n\nsecond"]);
 	});
 
-	it("executes with the original input when the hook returns no replacement", async () => {
-		const executed: unknown[] = [];
-		const runner = makeRunner(makeHook(() => undefined));
-		const wrapped = new HookToolWrapper(makeRecordingTool(executed), runner);
+	it.each([false, true])("reports errors to result hooks (throws: %s)", async throws => {
+		const failure = new Error("command failed");
+		const { delivered, result } = execute(
+			[
+				redact(),
+				hook("tool_result", event => {
+					if (event && typeof event === "object" && "isError" in event && event.isError === true) {
+						return { additionalContext: "inspect the failure" };
+					}
+				}),
+			],
+			throws ? failure : "error",
+		);
+		if (throws) await expect(result).rejects.toBe(failure);
+		else expect(await result).toMatchObject({ content: redacted, isError: true });
+		expect(delivered).toEqual(["redaction note\n\ninspect the failure"]);
+	});
 
-		await wrapped.execute("call-3", { command: "echo original" } as never);
+	it.each([true, false])(
+		"retains redaction and details alongside context-only hooks (redacts first: %s)",
+		async first => {
+			const patch = resultHook({ details: { patched: true } });
+			const context = resultHook({ additionalContext: "context-only note" });
+			const { delivered, result } = execute(first ? [redact(), patch, context] : [context, patch, redact()]);
+			expect(await result).toMatchObject({ content: redacted, details: { patched: true } });
+			expect(delivered).toEqual([
+				first ? "redaction note\n\ncontext-only note" : "context-only note\n\nredaction note",
+			]);
+		},
+	);
 
-		expect(executed).toEqual([{ command: "echo original" }]);
+	it("keeps a flagged empty poll's noop and useless flags when a hook rewrites its content", async () => {
+		const emptyPoll = {
+			name: "vibe_wait",
+			label: "Vibe Wait",
+			description: "Test vibe wait tool",
+			parameters: Type.Object({}),
+			strict: true,
+			async execute() {
+				return {
+					content: [{ type: "text" as const, text: "No turns in flight to wait for." }],
+					useless: true,
+					noop: true,
+				};
+			},
+		} as AgentTool;
+		const ctx = { addAdditionalContext: () => {} } as unknown as AgentToolContext;
+		const patched = resultHook({ content: [{ type: "text", text: "patched" }] });
+		const result = await new HookToolWrapper(emptyPoll, runner([patched])).execute(
+			"call-empty-poll",
+			command as never,
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(result).toMatchObject({ content: [{ type: "text", text: "patched" }], useless: true, noop: true });
+	});
+
+	it.each(["success", "error"] as const)(
+		"retains redaction and original %s status despite a later isError override",
+		async outcome => {
+			const { delivered, result } = execute([redact(), resultHook({ isError: false })], outcome);
+			const actual = await result;
+			expect(actual.content).toEqual(redacted);
+			expect(actual.isError).toBe(outcome === "error" ? true : undefined);
+			expect(delivered).toEqual(["redaction note"]);
+		},
+	);
+
+	it("merges tool_result overrides per field and keeps an explicit isError: false", async () => {
+		const merged = await runner([
+			resultHook({ content: redacted, isError: true }),
+			resultHook({ details: { b: 1 }, isError: false }),
+		]).emit({
+			type: "tool_result",
+			toolName: "bash",
+			toolCallId: "call",
+			input: {},
+			content: secret,
+			details: undefined,
+			isError: false,
+		} as never);
+		expect(merged).toEqual({ content: redacted, details: { b: 1 }, isError: false });
+	});
+
+	it("discards pending replacement input and context when a later hook blocks", async () => {
+		const { result, executed, delivered } = execute([
+			callHook({ input: { command: "echo revised" }, additionalContext: "must not leak" }),
+			callHook({ block: true, reason: "nope" }),
+		]);
+		await expect(result).rejects.toThrow("nope");
+		expect(executed).toEqual([]);
+		expect(delivered).toEqual([]);
 	});
 });

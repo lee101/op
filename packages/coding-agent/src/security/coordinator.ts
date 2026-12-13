@@ -1,8 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Model } from "@openpaths/ai";
-import { logger, prompt } from "@openpaths/utils";
-import type { AsyncJobManager } from "../async/job-manager";
+import type { Model } from "@oh-my-pi/pi-ai";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolDefinition } from "../extensibility/extensions";
@@ -10,12 +12,11 @@ import securityReviewerPrompt from "../prompts/agents/security-reviewer.md" with
 import securityCoordinatorPrompt from "../prompts/security/scan-coordinator.md" with { type: "text" };
 import securityRequestPrompt from "../prompts/security/scan-request.md" with { type: "text" };
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
-import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
+import type { AiuTotals } from "../session/aiu-billing";
 import type { AuthStorage } from "../session/auth-storage";
 import { SessionManager } from "../session/session-manager";
-import * as git from "../utils/git";
-import { createExactSecurityOAuthResolver, selectSecurityAccount } from "./auth";
+import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
 import type {
 	SecurityCoverage,
 	SecurityModelRef,
@@ -39,6 +40,10 @@ import {
 } from "./provenance";
 import { createSecurityPublicationTool } from "./publication";
 import { SecurityStore, writeSecurityBundleToDirectory } from "./store";
+
+import { cfgRetryFallbackChains, cfgRetryModelFallback, cfgRetryUsageAwareFallback } from "../session/settings";
+import { cfgSecurityEnabled } from "../tools/settings";
+import { cfgTaskAgentModelOverrides, cfgTaskAgentPrewalk } from "../task/settings";
 
 const SECURITY_SESSION_TOOLS = ["read", "grep", "glob", "lsp", "ast_grep", "task", "security_publish"];
 const SECURITY_WORKFLOW_FINGERPRINT = createSecurityWorkflowFingerprint([
@@ -78,8 +83,10 @@ export interface SecurityCoordinatorHost {
 	modelRegistry: ModelRegistry;
 	activeModel?: Model;
 	sessionId?: string;
+	/** Root for Agent Hub visibility and spend; absent for a caller without a main tree. */
+	rootSessionId: string | undefined;
 	agentId?: string;
-	asyncJobManager?: AsyncJobManager;
+	asyncJobManager?: AsyncJobManagerApi;
 }
 
 export interface SecurityPreflightInput {
@@ -103,6 +110,11 @@ export interface SecurityScanSession {
 		options?: { expandPromptTemplates?: boolean; synthetic?: boolean; userInitiated?: boolean },
 	): Promise<boolean>;
 	waitForIdle(): Promise<void>;
+	/**
+	 * Resolves once the session's run is over: no turn is live and nothing it owns (a detached `task`
+	 * worker, a child agent) can still wake it.
+	 */
+	waitForRunEnd(): Promise<void>;
 	getSessionStats?(): {
 		tokens: {
 			input: number;
@@ -114,6 +126,7 @@ export interface SecurityScanSession {
 		};
 		cost: number;
 		premiumRequests: number;
+		aiu?: AiuTotals;
 	};
 	abort(options?: { reason?: string }): Promise<void>;
 	dispose(): Promise<void>;
@@ -151,7 +164,7 @@ function toIsoTimestamp(now: () => Date): string {
 }
 
 function securityConfigSnapshot(settings: Settings): Record<string, boolean> {
-	return { securityEnabled: settings.get("security.enabled") };
+	return { securityEnabled: cfgSecurityEnabled.get(settings) };
 }
 
 function createOperationId(): string {
@@ -205,7 +218,7 @@ function initialBundle(
 	});
 	return {
 		scan: {
-			documentType: "op-security.scan",
+			documentType: "omp-security.scan",
 			schemaVersion: "1.0",
 			id: scanId,
 			projectKey: store.projectKey,
@@ -226,28 +239,31 @@ function initialBundle(
 async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInput): Promise<AgentSession> {
 	const scanSettings = await input.host.settings.cloneForCwd(input.executionRoot);
 	const modelSelector = `${input.model.provider}/${input.model.id}`;
-	scanSettings.override("retry.modelFallback", false);
-	scanSettings.override("retry.usageAwareFallback", false);
-	scanSettings.override("retry.fallbackChains", {});
-	scanSettings.override("task.agentModelOverrides", {
-		...scanSettings.get("task.agentModelOverrides"),
+	cfgRetryModelFallback.override(scanSettings, false);
+	cfgRetryUsageAwareFallback.override(scanSettings, false);
+	cfgRetryFallbackChains.override(scanSettings, {});
+	cfgTaskAgentModelOverrides.override(scanSettings, {
+		...cfgTaskAgentModelOverrides.get(scanSettings),
 		"security-reviewer": modelSelector,
 	});
-	scanSettings.override("task.agentPrewalk", {
-		...scanSettings.get("task.agentPrewalk"),
+	cfgTaskAgentPrewalk.override(scanSettings, {
+		...cfgTaskAgentPrewalk.get(scanSettings),
 		"security-reviewer": "off",
 	});
+	const providerSessionId = `security:${input.scanId}`;
+	const { createAgentSession } = await import("../sdk");
 	const { session } = await createAgentSession({
 		cwd: input.executionRoot,
 		authStorage: input.host.authStorage,
 		modelRegistry: input.host.modelRegistry,
 		settings: scanSettings,
 		model: input.model,
-		getApiKey: createExactSecurityOAuthResolver({
+		getApiKey: createSecurityAuthResolver({
 			authStorage: input.host.authStorage,
-			account: input.plan.account,
+			auth: input.plan.account,
+			providerResolver: model => input.host.modelRegistry.resolver(model, providerSessionId),
 		}),
-		providerSessionId: `security:${input.scanId}`,
+		providerSessionId,
 		sessionManager: input.sessionManager,
 		customTools: [input.publicationTool],
 		toolNames: SECURITY_SESSION_TOOLS,
@@ -265,6 +281,12 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		skipPythonPreflight: true,
 		agentId: `Security-${input.scanId.slice(-12)}`,
 		agentDisplayName: "security",
+		// The scan transcript lives in the security store, outside the host's artifacts tree: the
+		// host id and root session id are what place the scan tree in the host's Agent Hub and spend.
+		parentAgentId: input.host.agentId,
+		rootSessionId: input.host.rootSessionId,
+		// A helper for the host session: the host keeps the process-wide effects and provider toggles.
+		bindProcessState: false,
 	});
 	return session;
 }
@@ -316,6 +338,15 @@ function operationPhaseFromStatus(status: SecurityScan["status"]): SecurityOpera
 	return status === "running" || status === "planned" ? "failed" : status;
 }
 
+async function tryRemoveWorktree(repo: VcsGitRepo | null, cwd: string): Promise<boolean> {
+	if (!repo) return false;
+	try {
+		return await repo.worktreeRemove(cwd, true);
+	} catch {
+		return false;
+	}
+}
+
 async function prepareSecurityExecutionTarget(
 	plan: SecurityScanPlan,
 	store: SecurityStore,
@@ -333,21 +364,22 @@ async function prepareSecurityExecutionTarget(
 	await fs.mkdir(targetsRoot, { recursive: true, mode: 0o700 });
 	if (process.platform !== "win32") await fs.chmod(targetsRoot, 0o700);
 	const cwd = path.join(targetsRoot, scanId);
+	const repo = vcs.requireGit(plan.repositoryRoot);
 	let added = false;
 	try {
-		await git.worktree.add(plan.repositoryRoot, cwd, headRevision, { detach: true, signal });
+		await repo.worktreeAdd(cwd, headRevision, { detach: true, clone: false }, signal);
 		added = true;
 		const diffText = await adapter.diffTree(plan.repositoryRoot, baseRevision, headRevision, signal);
 		return {
 			cwd,
 			diffText,
 			async cleanup() {
-				const removed = await git.worktree.tryRemove(plan.repositoryRoot, cwd, { force: true });
+				const removed = await tryRemoveWorktree(repo, cwd);
 				if (!removed) await fs.rm(cwd, { recursive: true, force: true });
 			},
 		};
 	} catch (error) {
-		if (added) await git.worktree.tryRemove(plan.repositoryRoot, cwd, { force: true });
+		if (added) await tryRemoveWorktree(repo, cwd);
 		await fs.rm(cwd, { recursive: true, force: true });
 		throw error;
 	}
@@ -391,7 +423,7 @@ export class SecurityCoordinator {
 				await store.putBundle(bundle);
 				if (bundle.scan.target.kind === "ref_diff") {
 					const targetPath = path.join(store.projectDirectory, "targets", bundle.scan.id);
-					await git.worktree.tryRemove(bundle.scan.target.repositoryRoot, targetPath, { force: true });
+					await tryRemoveWorktree(vcs.git(bundle.scan.target.repositoryRoot), targetPath);
 					await fs.rm(targetPath, { recursive: true, force: true });
 				}
 			}
@@ -410,17 +442,12 @@ export class SecurityCoordinator {
 	}
 
 	async preflight(input: SecurityPreflightInput = {}): Promise<SecurityScanPlan> {
-		if (!this.#host.settings.get("security.enabled")) {
+		if (!cfgSecurityEnabled.get(this.#host.settings)) {
 			throw new Error("Security is disabled; enable security.enabled before planning a scan");
 		}
 		const model = input.model ?? this.#host.activeModel;
 		if (!model) throw new Error("Security scan preflight requires an active model");
-		const account = selectSecurityAccount(
-			this.#host.authStorage,
-			model.provider,
-			input.credentialId,
-			this.#host.sessionId,
-		);
+		const account = selectSecurityAuth(this.#host.authStorage, model, input.credentialId, this.#host.sessionId);
 		const store = await this.#openStore(this.#host.cwd);
 		const workRoot = path.join(store.projectDirectory, "work");
 		await fs.mkdir(workRoot, { recursive: true, mode: 0o700 });
@@ -447,7 +474,7 @@ export class SecurityCoordinator {
 	}
 
 	async start(input: SecurityStartInput): Promise<SecurityOperationSnapshot> {
-		if (!this.#host.settings.get("security.enabled")) {
+		if (!cfgSecurityEnabled.get(this.#host.settings)) {
 			throw new Error("Security is disabled; enable security.enabled before starting a scan");
 		}
 		await this.#ensureRecovered();
@@ -556,6 +583,7 @@ export class SecurityCoordinator {
 		const startedAt = toIsoTimestamp(this.#now);
 		let session: SecurityScanSession | undefined;
 		let publishedBundle: SecurityScanBundle | undefined;
+		const published = Promise.withResolvers<void>();
 		let executionTarget: PreparedSecurityExecutionTarget | undefined;
 		try {
 			await store.putBundle(
@@ -564,7 +592,7 @@ export class SecurityCoordinator {
 			if (signal.aborted) throw signal.reason ?? new Error("Security scan cancelled");
 			await prepareSecurityOutputDirectory(plan.output, record.snapshot.scanId);
 			this.#update(record, "preparing");
-			await reportProgress?.("Preparing OP-native security scan");
+			await reportProgress?.("Preparing OMP-native security scan");
 			executionTarget = await prepareSecurityExecutionTarget(
 				plan,
 				store,
@@ -587,10 +615,15 @@ export class SecurityCoordinator {
 				scanId: record.snapshot.scanId,
 				store,
 				startedAt,
+				// Findings must be grounded against the tree the scan session actually
+				// reads: for ref_diff scans that is the detached worktree, not the
+				// live repository root (#7118).
+				resolutionRoot: executionTarget.cwd,
 				sessionId: `security:${record.snapshot.scanId}`,
 				operationId: record.snapshot.operationId,
 				onPublished: async bundle => {
 					publishedBundle = bundle;
+					published.resolve();
 					record.snapshot.findingCount = bundle.findings.length;
 					this.#update(record, "publishing");
 				},
@@ -614,13 +647,21 @@ export class SecurityCoordinator {
 			try {
 				if (signal.aborted) throw signal.reason ?? new Error("Security scan cancelled");
 				this.#update(record, "reviewing");
-				await reportProgress?.("Reviewing repository with OP security workers");
+				await reportProgress?.("Reviewing repository with OMP security workers");
 				await session.prompt(requestText(plan, executionTarget.cwd, executionTarget.diffText), {
 					expandPromptTemplates: false,
 					synthetic: true,
 					userInitiated: false,
 				});
 				await session.waitForIdle();
+				// Nonblocking `task` workers run in the background and the coordinator
+				// may end its turn awaiting them; their delivered results wake it to publish. The
+				// run ends once nothing can wake it anymore. A publication ends the wait early,
+				// but the turn that published still finishes.
+				if (!publishedBundle) {
+					await untilAborted(signal, Promise.race([session.waitForRunEnd(), published.promise]));
+					await session.waitForIdle();
+				}
 				record.snapshot.sessionFile = session.sessionFile;
 				if (publishedBundle) {
 					const stats = session.getSessionStats?.();
@@ -631,6 +672,7 @@ export class SecurityCoordinator {
 									tokenUsage: { ...stats.tokens },
 									cost: stats.cost,
 									premiumRequests: stats.premiumRequests,
+									...(stats.aiu ? { aiuNano: stats.aiu.nano, aiuUnknownCalls: stats.aiu.unknownCalls } : {}),
 								}
 							: {}),
 					};
@@ -701,8 +743,4 @@ export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityC
 	const coordinator = new SecurityCoordinator(host);
 	COORDINATORS.set(key, coordinator);
 	return coordinator;
-}
-
-export function resetSecurityCoordinatorsForTests(): void {
-	COORDINATORS.clear();
 }

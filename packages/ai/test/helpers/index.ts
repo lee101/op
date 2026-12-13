@@ -1,9 +1,10 @@
+import { afterEach, beforeEach } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Model } from "@openpaths/ai/types";
-import { buildModel } from "@openpaths/catalog/build";
-import type { ModelSpec } from "@openpaths/catalog/types";
-import { isEnoent } from "@openpaths/utils";
+import type { Model } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 
 export async function withEnv(
 	overrides: Record<string, string | undefined>,
@@ -80,9 +81,9 @@ export interface AuthGatewayE2EStatus {
 	reason?: string;
 }
 
-export const AUTH_GATEWAY_E2E_URL = Bun.env.OP_E2E_GATEWAY_URL ?? "http://127.0.0.1:4000";
+export const AUTH_GATEWAY_E2E_URL = Bun.env.OMP_E2E_GATEWAY_URL ?? "http://127.0.0.1:4000";
 
-const AUTH_GATEWAY_TOKEN_PATH = path.join(os.homedir(), ".op", "auth-gateway.token");
+const AUTH_GATEWAY_TOKEN_PATH = path.join(os.homedir(), ".omp", "auth-gateway.token");
 const AUTH_GATEWAY_HEALTH_TIMEOUT_MS = 500;
 
 let authGatewayE2EStatus: Promise<AuthGatewayE2EStatus> | undefined;
@@ -113,4 +114,54 @@ async function readAuthGatewayE2EStatus(): Promise<AuthGatewayE2EStatus> {
 		return { ok: false, reason: `healthz unreachable: ${msg}` };
 	}
 	return { ok: true, token };
+}
+
+/**
+ * Neutralize `ANTHROPIC_BASE_URL` for the calling test file.
+ *
+ * The variable reroutes the effective Anthropic endpoint, and every
+ * "official endpoint" behavior — eager tool-input streaming, long cache
+ * retention, the Cowork TLS profile, the Claude Code session header — switches
+ * off once it points elsewhere. A contributor running a gateway, or running the
+ * suite from inside another agent, otherwise sees these tests fail on a clean
+ * checkout. Tests that exercise gateway routing set the variable explicitly
+ * with `withEnv` inside the test body, which still wins over this reset.
+ */
+export function withOfficialAnthropicEndpoint(): void {
+	let previous: string | undefined;
+	beforeEach(() => {
+		previous = Bun.env.ANTHROPIC_BASE_URL;
+		delete Bun.env.ANTHROPIC_BASE_URL;
+	});
+	afterEach(() => {
+		if (previous === undefined) {
+			delete Bun.env.ANTHROPIC_BASE_URL;
+		} else {
+			Bun.env.ANTHROPIC_BASE_URL = previous;
+		}
+	});
+}
+
+/**
+ * MiniMax Token Plan model on the plan's OpenAI-compatible route (`/v1`). The
+ * bundled Token Plan rows ride MiniMax's Anthropic endpoint, so OpenAI-route
+ * repros build the row explicitly; compat still resolves from the same rules
+ * as a bundled row.
+ */
+export function minimaxTokenPlanOpenAIModel(
+	provider: "minimax-code" | "minimax-code-cn",
+	id: string,
+): Model<"openai-completions"> {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-completions",
+		provider,
+		baseUrl: provider === "minimax-code" ? "https://api.minimax.io/v1" : "https://api.minimaxi.com/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 204_800,
+		maxTokens: 32_000,
+	});
 }

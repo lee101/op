@@ -2,16 +2,16 @@
  * Hook loader - loads TypeScript hook modules using native Bun import.
  */
 import * as path from "node:path";
-import { type } from "@openpaths/optype";
-import * as zod from "@openpaths/optype/zod";
-import { logger } from "@openpaths/utils";
+import { type } from "@oh-my-pi/omptype";
+import * as zod from "@oh-my-pi/omptype/zod";
+import { logger } from "@oh-my-pi/pi-utils";
 import { hookCapability } from "../../capability/hook";
 import type { Hook } from "../../discovery";
 import { loadCapability } from "../../discovery";
-// Runtime self-reference: dereference this namespace only inside loader functions to keep the index.ts cycle safe.
-import * as PiCodingAgent from "../../index";
+import { getCodingAgentApi } from "../host-api";
 import type { CustomMessagePayload } from "../../session/messages";
 import * as typebox from "../legacy-typebox";
+import { assertBunCanImport } from "../module-path";
 import { resolvePath, withHostGuard } from "../utils";
 import { execCommand } from "./runner";
 import type { ExecOptions, HookAPI, HookFactory, HookMessageRenderer, RegisteredCommand } from "./types";
@@ -124,7 +124,9 @@ async function createHookAPI(
 		typebox,
 		arktype: type,
 		zod,
-		pi: PiCodingAgent,
+		get pi() {
+			return getCodingAgentApi();
+		},
 	} as HookAPI;
 
 	return {
@@ -148,6 +150,7 @@ async function loadHook(hookPath: string, cwd: string): Promise<{ hook: LoadedHo
 
 	try {
 		// Import the module using native Bun import
+		await assertBunCanImport(resolvedPath);
 		const module = await withHostGuard(() => import(resolvedPath));
 		const factory = module.default as HookFactory;
 
@@ -211,7 +214,7 @@ export async function loadHooks(paths: string[], cwd: string): Promise<LoadHooks
 /**
  * Discover and load hooks from all registered providers.
  * Uses the capability API to discover hook paths from:
- * 1. OP native configs (.op/.pi hooks/)
+ * 1. OMP native configs (.omp/.pi hooks/)
  * 2. Installed plugins
  * 3. Other editor/IDE configurations
  *

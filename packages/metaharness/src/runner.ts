@@ -2,11 +2,12 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 /**
- * Harbor benchmark runner for the local `op` build.
+ * Harbor benchmark runner for the local `omp` build.
  *
  * Orchestrates Harbor (`harbor run`) against any Harbor dataset (default
- * terminal-bench-2) using a custom agent (`agent/op_local.py`) that installs
+ * terminal-bench-2) using a custom agent (`agent/omp_local.py`) that installs
  * the working tree at /work/pi and routes all model auth through the host pm2
  * auth-gateway (no provider keys ever enter the task containers).
  *
@@ -19,7 +20,8 @@ import * as path from "node:path";
  *   metaharness harbor --help
  */
 import type { Server } from "bun";
-import { harborRunnerArgs, type LaunchRequest } from "./launch-args";
+import { BENCH_SETTINGS } from "./bench-settings";
+import { defaultJobName, harborRunnerArgs, type LaunchRequest } from "./launch-args";
 
 // ────────────────────────────────────────────────────────────────────── config
 
@@ -27,22 +29,27 @@ const REPO_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const PKG_DIR = path.resolve(import.meta.dir, "..");
 const AGENT_DIR = path.join(PKG_DIR, "agent");
 const CODING_AGENT_DIR = path.join(REPO_ROOT, "packages", "coding-agent");
-const AGENT_IMPORT_PATH = "op_local:OpLocal";
+const AGENT_IMPORT_PATH = "omp_local:OmpLocal";
+const PI_UPSTREAM_IMPORT_PATH = "pi_upstream:PiUpstream";
+/** Upstream `@earendil-works/pi-coding-agent` version pinned for `--agent pi`. */
+const PI_UPSTREAM_VERSION = "0.86.1";
+/** Agents this runner installs itself (config + secrets travel via `OMP_BENCH_*`). */
+const MANAGED_AGENTS: Record<string, true> = { omp: true, pi: true };
 
-/** Container-side mount points for `--install source` (must match op_local.py defaults). */
-const SOURCE_SRC_MOUNT = "/opt/op/src";
-const SOURCE_BIN_MOUNT = "/opt/op/bin";
+/** Container-side mount points for `--install source` (must match omp_local.py defaults). */
+const SOURCE_SRC_MOUNT = "/opt/omp/src";
+const SOURCE_BIN_MOUNT = "/opt/omp/bin";
 
 /** Host address containers see on Apple Container's vmnet (bridge) network. */
 const VMNET_HOST_IP = "192.168.64.1";
 const DOCKER_GATEWAY_URL = "http://host.docker.internal:4000";
 const VMNET_GATEWAY_URL = `http://${VMNET_HOST_IP}:4000`;
 /**
- * Resolver injected into Apple Container runs (OP_BENCH_CONTAINER_DNS overrides).
+ * Resolver injected into Apple Container runs (OMP_BENCH_CONTAINER_DNS overrides).
  * The vmnet gateway resolver (192.168.64.1:53) is unreachable when VPN/DNS
  * agents on the host intercept port 53, so containers get an explicit one.
  */
-const CONTAINER_DNS = process.env.OP_BENCH_CONTAINER_DNS || "1.1.1.1";
+const CONTAINER_DNS = process.env.OMP_BENCH_CONTAINER_DNS || "1.1.1.1";
 
 export interface Config {
 	models: string[];
@@ -53,8 +60,12 @@ export interface Config {
 	include: string[];
 	exclude: string[];
 	thinking: string | null;
-	/** Extra args forwarded verbatim to the in-container op CLI invocation (repeatable). */
+	/** Extra args forwarded verbatim to the in-container omp CLI invocation (repeatable). */
 	agentArgs: string[];
+	/** omp tool allowlist (`--tools`); `null` keeps omp's default tool set. */
+	tools: string[] | null;
+	/** Extra omp settings written into the container config (dotted key → JSON value). */
+	settings: Record<string, unknown>;
 
 	agent: string;
 	install: "source" | "local" | "published";
@@ -98,8 +109,10 @@ function defaultConfig(): Config {
 		exclude: [],
 		thinking: null,
 		agentArgs: [],
+		tools: null,
+		settings: {},
 
-		agent: "op",
+		agent: "omp",
 		install: "source",
 		version: null,
 		tarball: null,
@@ -128,7 +141,7 @@ function defaultConfig(): Config {
 	};
 }
 
-const HELP = `metaharness runner (local op)
+const HELP = `metaharness runner (local omp)
 
 Usage: metaharness harbor [options] [-- <extra harbor args>]
 
@@ -137,17 +150,19 @@ Commands:
 
 Model / agent:
   -m, --model <provider/model>   Model (repeatable). Default anthropic/claude-sonnet-4-6
-      --agent <name>             op (default) | oracle | nop | any harbor agent
-      --install <source|local|published> op install mode (default: source).
+      --agent <name>             omp (default) | oracle | nop | any harbor agent
+      --install <source|local|published> omp install mode (default: source).
                                  source = mount /work/pi read-only + prebuilt linux deps tree; TS changes
                                  apply per-trial with no rebuild. local = pack a tarball. published = npm.
-      --version <v>              op version for published install (default: latest)
-      --thinking <level>         off|minimal|low|medium|high|xhigh|max
+      --version <v>              omp version for published install (default: latest)
+      --thinking <level>         off|minimal|low|medium|high|xhigh|max|persistent
 
-      --tarball <path>           Reuse a prebuilt op tarball (implies --install local, --no-build)
+      --tarball <path>           Reuse a prebuilt omp tarball (implies --install local, --no-build)
       --no-build                 Skip packing; reuse newest tarball in bench dir (--install local)
-      --agent-arg <arg>          Extra arg forwarded verbatim to the in-container op CLI (repeatable)
-      --env <KEY[=VALUE]>        Forward env into op container (repeatable).
+      --agent-arg <arg>          Extra arg forwarded verbatim to the in-container omp CLI (repeatable)
+      --tools <a,b,c>            omp tool allowlist; enables the find tool when listed
+      --setting <key=value>      omp setting for the container config, e.g. edit.mode=sloppy (repeatable; JSON values)
+      --env <KEY[=VALUE]>        Forward env into omp container (repeatable).
                                  KEY alone forwards host value; host PI_* auto-forwarded.
 
 Dataset / scale:
@@ -163,7 +178,7 @@ Gateway (auth, no keys in container):
       --gateway-token <tok>      Default "no-auth" (gateway runs --no-auth)
       --providers <csv>          Providers to route (default: model provider + anthropic,openai-codex)
       --no-gateway               Pass host provider API keys into containers instead
-      --web-search               Enable op web_search (off by default; can't auth via gateway)
+      --web-search               Enable omp web_search (off by default; can't auth via gateway)
       --allow-host <host>        harbor --allow-agent-host (repeatable)
 
 Environment:
@@ -249,6 +264,27 @@ export function parseArgs(argv: string[]): Config {
 				break;
 			case "--agent-arg":
 				cfg.agentArgs.push(take(arg));
+				break;
+			case "--setting": {
+				const spec = take(arg);
+				const eq = spec.indexOf("=");
+				if (eq <= 0) throw new Error("--setting expects key=value");
+				const raw = spec.slice(eq + 1);
+				let value: unknown = raw;
+				try {
+					value = JSON.parse(raw);
+				} catch {
+					// bare strings stay strings
+				}
+				cfg.settings[spec.slice(0, eq)] = value;
+				break;
+			}
+			case "--tools":
+				cfg.tools = take(arg)
+					.split(",")
+					.map(tool => tool.trim())
+					.filter(tool => tool.length > 0);
+				if (cfg.tools.length === 0) throw new Error("--tools must name at least one tool");
 				break;
 			case "-l":
 			case "--tasks":
@@ -572,7 +608,7 @@ function probeLine(line: string, probe: CostProbe): void {
 
 /**
  * Realtime usage for a still-running trial, read incrementally from its
- * `agent/op.txt` JSONL. Only bytes appended since the previous call are read
+ * `agent/omp.txt` JSONL. Only bytes appended since the previous call are read
  * and parsed — both this runner's render loop and the manager's 2s sync tick
  * call this for every live trial, and a full-file reread used to block the
  * event loop for seconds (and OOM outright on runaway multi-GB transcripts).
@@ -646,8 +682,8 @@ function parseTrial(dir: string, name: string): Trial | null {
 			/* ignore */
 		}
 
-		// Realtime cost from the live agent op.txt log, parsed incrementally.
-		const probe = probeTrialCost(path.join(dir, "agent", "op.txt"));
+		// Realtime cost from the live agent omp.txt log, parsed incrementally.
+		const probe = probeTrialCost(path.join(dir, "agent", "omp.txt"));
 		const costUsd = probe?.costUsd ?? 0;
 		const tokIn = probe?.tokIn ?? 0;
 		const tokOut = probe?.tokOut ?? 0;
@@ -666,7 +702,7 @@ function parseTrial(dir: string, name: string): Trial | null {
 		};
 	}
 	// Trial finished: usage now comes from result.json; drop the live-parse state.
-	costProbes.delete(path.join(dir, "agent", "op.txt"));
+	costProbes.delete(path.join(dir, "agent", "omp.txt"));
 	const raw = readJson(resultPath);
 	if (!raw || typeof raw !== "object") return null;
 	const r = raw as Record<string, unknown>;
@@ -924,7 +960,7 @@ function writeReport(st: RenderState, benchDir: string, exitCode: number): strin
 	const tot = aggregate(trials, readJobResult(st.jobDir), st.expected);
 	const successPct = tot.done > 0 ? (tot.pass / tot.done) * 100 : 0;
 	const lines: string[] = [];
-	const isOmp = st.cfg.agent === "op";
+	const isOmp = st.cfg.agent === "omp";
 	const argsLabel = agentArgsLabel(st.cfg);
 	const baseModelLine = st.cfg.models.join(", ");
 	const modelLine = argsLabel ? `${baseModelLine} (${argsLabel})` : baseModelLine;
@@ -969,12 +1005,6 @@ function writeReport(st: RenderState, benchDir: string, exitCode: number): strin
 
 // ──────────────────────────────────────────────────────────────────── setup
 
-function which(bin: string): string | null {
-	const r = spawnSync("bash", ["-lc", `command -v ${bin}`], { encoding: "utf8" });
-	const out = r.stdout?.trim();
-	return r.status === 0 && out ? out : null;
-}
-
 function readPkgVersion(): string {
 	const raw = readJson(path.join(CODING_AGENT_DIR, "package.json"));
 	if (raw && typeof raw === "object") {
@@ -985,7 +1015,7 @@ function readPkgVersion(): string {
 }
 
 function buildTarball(benchDir: string): string {
-	process.stdout.write(dim("packing local op (bun pm pack)…\n"));
+	process.stdout.write(dim("packing local omp (bun pm pack)…\n"));
 	const r = spawnSync("bun", ["pm", "pack", "--destination", benchDir], {
 		cwd: CODING_AGENT_DIR,
 		encoding: "utf8",
@@ -1019,7 +1049,7 @@ function newestTarball(benchDir: string): string | null {
 
 // ─────────────────────────────────────────────────────── source mount (--install source)
 
-/** Linux deps tree + mount plan for running op straight from the mounted repo. */
+/** Linux deps tree + mount plan for running omp straight from the mounted repo. */
 export interface SourceMount {
 	arch: "arm64" | "x64";
 	/** Host dir holding the linux `bin/bun` + skeleton `node_modules` trees. */
@@ -1035,7 +1065,7 @@ function repoBunVersion(): string {
 		const pm = (raw as Record<string, unknown>).packageManager;
 		if (typeof pm === "string" && pm.startsWith("bun@")) return pm.slice("bun@".length);
 	}
-	return "1.3.14";
+	return "1.4.0";
 }
 
 /** Native arch of the docker daemon (what non-emulated task containers run as). */
@@ -1115,7 +1145,7 @@ export function prepareSourceDeps(cfg: Config): SourceMount {
 			fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
 		}
 		// --ignore-scripts: the skeleton has manifests only, so lifecycle scripts
-		// (root `prepare` → gen:tool-views) would fail; patchedDependencies still apply.
+		// (root `prepare` → gen:export-viewer) would fail; patchedDependencies still apply.
 		const script =
 			'mkdir -p /deps/bin && cp "$(command -v bun)" /deps/bin/bun && cd /deps && bun install --production --omit=optional --ignore-scripts';
 		const image = `oven/bun:${bunVersion}`;
@@ -1192,7 +1222,7 @@ function writeComposeOverlay(benchDir: string, cfg: Config, source: SourceMount 
 		lines.push(`      - ${path.join(source.depsDir, "bin")}:${SOURCE_BIN_MOUNT}:ro`);
 	}
 	if (lines.length === 0) return null;
-	const file = path.join(benchDir, "op-compose-overlay.yaml");
+	const file = path.join(benchDir, "omp-compose-overlay.yaml");
 	fs.writeFileSync(file, `${["services:", "  main:", ...lines].join("\n")}\n`);
 	return file;
 }
@@ -1217,6 +1247,33 @@ function buildMountsJson(source: SourceMount | null): string | null {
 	}
 	mounts.push({ type: "bind", source: path.join(source.depsDir, "bin"), target: SOURCE_BIN_MOUNT, read_only: true });
 	return JSON.stringify(mounts);
+}
+
+/** Neutralized upstream system prompt template uploaded into `pi` trials (see pi_upstream.py). */
+const PI_UPSTREAM_SYSTEM_PROMPT = path.join(AGENT_DIR, "pi-upstream-system.md");
+
+/**
+ * Catalog facts for each `provider/model` the upstream agent needs in its
+ * `models.json`: wire api, limits, modalities and cost, so its usage accounting
+ * matches omp's for the same model.
+ */
+function upstreamModelSpecs(cfg: Config): Array<Record<string, unknown>> {
+	return cfg.models.map(spec => {
+		const slash = spec.indexOf("/");
+		const provider = spec.slice(0, slash) as GeneratedProvider;
+		const id = spec.slice(slash + 1);
+		const model = getBundledModel(provider, id);
+		return {
+			provider,
+			id,
+			api: model.api,
+			reasoning: model.reasoning,
+			input: model.input,
+			contextWindow: model.contextWindow,
+			maxTokens: model.maxTokens,
+			cost: model.cost,
+		};
+	});
 }
 
 function deriveProviders(cfg: Config): string[] {
@@ -1253,13 +1310,17 @@ function writeModelsYaml(benchDir: string, cfg: Config): string {
 	return file;
 }
 
-function gatewayHealthOk(url: string): boolean {
+async function gatewayHealthOk(url: string): Promise<boolean> {
 	const hostUrl = url
 		.replace("host.docker.internal", "127.0.0.1")
 		.replace(VMNET_HOST_IP, "127.0.0.1")
 		.replace(/\/+$/, "");
-	const r = spawnSync("curl", ["-s", "--max-time", "4", `${hostUrl}/healthz`], { encoding: "utf8" });
-	return r.status === 0 && (r.stdout ?? "").includes('"ok":true');
+	try {
+		const response = await fetch(`${hostUrl}/healthz`, { signal: AbortSignal.timeout(4_000), redirect: "manual" });
+		return (await response.text()).includes('"ok":true');
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -1312,7 +1373,8 @@ function buildHarborArgs(
 	composeOverlayPath: string | null,
 	mountsJson: string | null,
 ): string[] {
-	const a: string[] = ["run", "-d", cfg.dataset, "-o", cfg.jobsDir, "--job-name", jobName];
+	const datasetFlag = fs.existsSync(cfg.dataset) ? "-p" : "-d";
+	const a: string[] = ["run", datasetFlag, cfg.dataset, "-o", cfg.jobsDir, "--job-name", jobName];
 	a.push("-n", String(cfg.concurrency), "-k", String(cfg.attempts), "-l", String(cfg.tasks));
 	for (const m of cfg.models) a.push("-m", m);
 	for (const inc of cfg.include) a.push("-i", inc);
@@ -1326,9 +1388,9 @@ function buildHarborArgs(
 	if (cfg.envType !== "docker") a.push("-e", cfg.envType);
 	if (mountsJson) a.push("--mounts", mountsJson);
 
-	if (cfg.agent === "op") {
-		// Config + secrets travel via env (OP_BENCH_*); the agent reads os.environ.
-		a.push("--agent-import-path", AGENT_IMPORT_PATH);
+	if (MANAGED_AGENTS[cfg.agent]) {
+		// Config + secrets travel via env (OMP_BENCH_*); the agent reads os.environ.
+		a.push("--agent-import-path", cfg.agent === "pi" ? PI_UPSTREAM_IMPORT_PATH : AGENT_IMPORT_PATH);
 		void modelsYaml;
 		void tarball;
 	} else {
@@ -1366,7 +1428,7 @@ const FORWARD_ENV_DENYLIST = new Set([
 ]);
 
 /**
- * Env vars injected into the in-container op run: every host `PI_*` knob (minus
+ * Env vars injected into the in-container omp run: every host `PI_*` knob (minus
  * container-hostile dir/profile/session keys) plus explicit `--env` entries,
  * which always win and bypass the denylist.
  */
@@ -1388,37 +1450,48 @@ export function buildHarborEnv(
 	source: SourceMount | null = null,
 ): Record<string, string> {
 	const env: Record<string, string> = { ...(process.env as Record<string, string>) };
-	// Drop any stale OP_BENCH_FORWARD_ENV inherited from the caller's shell before
+	// Drop any stale OMP_BENCH_FORWARD_ENV inherited from the caller's shell before
 	// the agent-type early return, so it never leaks (incl. into the dry-run dump).
-	delete env.OP_BENCH_FORWARD_ENV;
-	if (cfg.agent !== "op") return env;
+	delete env.OMP_BENCH_FORWARD_ENV;
+	// Harbor sends each job's model names, dataset names, cost and commands to
+	// PostHog unless HARBOR_TELEMETRY turns it off. Default it off for every
+	// harbor process this runner starts; a non-blank value the caller set is kept.
+	if (!env.HARBOR_TELEMETRY?.trim()) env.HARBOR_TELEMETRY = "0";
+	if (!MANAGED_AGENTS[cfg.agent]) return env;
 	const prepend = (k: string, v: string): void => {
 		env[k] = env[k] ? `${v}:${env[k]}` : v;
 	};
 	prepend("PYTHONPATH", AGENT_DIR);
-	env.OP_BENCH_INSTALL = cfg.install;
-	env.OP_BENCH_VERSION = cfg.version ?? version;
-	if (tarball) env.OP_BENCH_TARBALL = tarball;
+	if (cfg.agent === "pi") {
+		env.OMP_BENCH_PI_VERSION = cfg.version ?? PI_UPSTREAM_VERSION;
+		env.OMP_BENCH_PI_MODELS = JSON.stringify(upstreamModelSpecs(cfg));
+		env.OMP_BENCH_PI_SYSTEM_PROMPT = PI_UPSTREAM_SYSTEM_PROMPT;
+	}
+	env.OMP_BENCH_INSTALL = cfg.install;
+	env.OMP_BENCH_VERSION = cfg.version ?? version;
+	if (tarball) env.OMP_BENCH_TARBALL = tarball;
 	if (source) {
-		env.OP_BENCH_SOURCE_DIR = SOURCE_SRC_MOUNT;
-		env.OP_BENCH_SOURCE_BUN = `${SOURCE_BIN_MOUNT}/bun`;
-		env.OP_BENCH_SOURCE_ARCH = source.arch;
+		env.OMP_BENCH_SOURCE_DIR = SOURCE_SRC_MOUNT;
+		env.OMP_BENCH_SOURCE_BUN = `${SOURCE_BIN_MOUNT}/bun`;
+		env.OMP_BENCH_SOURCE_ARCH = source.arch;
 	}
-	if (cfg.binaryArm64) env.OP_BENCH_BINARY_ARM64 = cfg.binaryArm64;
-	if (cfg.binaryX64) env.OP_BENCH_BINARY_X64 = cfg.binaryX64;
-	if (cfg.thinking) env.OP_BENCH_THINKING = cfg.thinking;
-	if (cfg.agentArgs.length > 0) env.OP_BENCH_AGENT_ARGS = JSON.stringify(cfg.agentArgs);
-	if (cfg.webSearch) env.OP_BENCH_WEB_SEARCH = "1";
-	env.OP_BENCH_GATEWAY = cfg.gateway ? "1" : "0";
+	if (cfg.binaryArm64) env.OMP_BENCH_BINARY_ARM64 = cfg.binaryArm64;
+	if (cfg.binaryX64) env.OMP_BENCH_BINARY_X64 = cfg.binaryX64;
+	if (cfg.thinking) env.OMP_BENCH_THINKING = cfg.thinking;
+	if (cfg.agentArgs.length > 0) env.OMP_BENCH_AGENT_ARGS = JSON.stringify(cfg.agentArgs);
+	if (cfg.tools) env.OMP_BENCH_TOOLS = cfg.tools.join(",");
+	env.OMP_BENCH_SETTINGS = JSON.stringify({ ...BENCH_SETTINGS, ...cfg.settings });
+	if (cfg.webSearch) env.OMP_BENCH_WEB_SEARCH = "1";
+	env.OMP_BENCH_GATEWAY = cfg.gateway ? "1" : "0";
 	if (cfg.gateway) {
-		env.OP_BENCH_MODELS_YAML = modelsYaml;
-		env.OP_BENCH_GATEWAY_URL = cfg.gatewayUrl;
-		env.OP_BENCH_GATEWAY_TOKEN = cfg.gatewayToken;
-		env.OP_BENCH_GATEWAY_PROVIDERS = deriveProviders(cfg).join(",");
+		env.OMP_BENCH_MODELS_YAML = modelsYaml;
+		env.OMP_BENCH_GATEWAY_URL = cfg.gatewayUrl;
+		env.OMP_BENCH_GATEWAY_TOKEN = cfg.gatewayToken;
+		env.OMP_BENCH_GATEWAY_PROVIDERS = deriveProviders(cfg).join(",");
 	}
-	if (cfg.envType === "apple-container") env.OP_BENCH_CONTAINER_DNS = CONTAINER_DNS;
+	if (cfg.envType === "apple-container") env.OMP_BENCH_CONTAINER_DNS = CONTAINER_DNS;
 	const forward = collectForwardEnv(cfg);
-	if (Object.keys(forward).length > 0) env.OP_BENCH_FORWARD_ENV = JSON.stringify(forward);
+	if (Object.keys(forward).length > 0) env.OMP_BENCH_FORWARD_ENV = JSON.stringify(forward);
 	return env;
 }
 
@@ -1539,21 +1612,19 @@ interface BenchmarkRun {
 }
 
 async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
-	if (!which("harbor")) {
+	if (!Bun.which("harbor")) {
 		throw new Error("harbor not found on PATH. Install with: uv tool install harbor");
 	}
-	if (cfg.agent === "op" && cfg.envType === "docker" && !which("docker")) {
+	if (cfg.agent === "omp" && cfg.envType === "docker" && !Bun.which("docker")) {
 		throw new Error("docker not found on PATH (required to run task containers).");
 	}
-	if (cfg.envType === "apple-container" && !which("container")) {
+	if (cfg.envType === "apple-container" && !Bun.which("container")) {
 		throw new Error(
 			"Apple 'container' CLI not found. Install with: brew install container && container system start",
 		);
 	}
 
-	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-	const modelSlug = (cfg.models[0] ?? "model").replace(/[^a-zA-Z0-9]+/g, "-");
-	const jobName = cfg.jobName ?? `${modelSlug}-${stamp}`;
+	const jobName = cfg.jobName ?? defaultJobName(cfg.models[0] ?? "model");
 	const jobDir = path.join(cfg.jobsDir, jobName);
 	const benchDir = path.join(cfg.jobsDir, "_bench", jobName);
 	fs.mkdirSync(benchDir, { recursive: true });
@@ -1567,7 +1638,7 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 
 	// tarball (local install only)
 	let tarball: string | null = cfg.tarball;
-	if (cfg.agent === "op" && cfg.install === "local" && !cfg.binaryArm64 && !cfg.binaryX64) {
+	if (cfg.agent === "omp" && cfg.install === "local" && !cfg.binaryArm64 && !cfg.binaryX64) {
 		if (tarball) {
 			process.stdout.write(dim(`using tarball ${tarball}\n`));
 		} else if (cfg.build) {
@@ -1580,18 +1651,18 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 
 	// source mount (default): repo bind-mounted read-only + cached linux deps tree
 	let source: SourceMount | null = null;
-	if (cfg.agent === "op" && cfg.install === "source" && !cfg.binaryArm64 && !cfg.binaryX64) {
+	if (cfg.agent === "omp" && cfg.install === "source" && !cfg.binaryArm64 && !cfg.binaryX64) {
 		source = prepareSourceDeps(cfg);
 	}
 
 	// models.yml (gateway)
 	let modelsYaml = "";
-	if (cfg.agent === "op" && cfg.gateway) {
+	if (cfg.agent === "omp" && cfg.gateway) {
 		modelsYaml = writeModelsYaml(benchDir, cfg);
-		if (!gatewayHealthOk(cfg.gatewayUrl)) {
+		if (!(await gatewayHealthOk(cfg.gatewayUrl))) {
 			process.stderr.write(
 				yellow(
-					`warning: gateway ${cfg.gatewayUrl} health check failed (continuing). Is the pm2 'op-auth-gateway' running?\n`,
+					`warning: gateway ${cfg.gatewayUrl} health check failed (continuing). Is the pm2 'omp-auth-gateway' running?\n`,
 				),
 			);
 		}
@@ -1606,22 +1677,22 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 	const logPath = path.join(benchDir, "harbor.log");
 	if (cfg.dryRun) {
 		process.stdout.write(bold("\nharbor command:\n"));
-		process.stdout.write(`harbor ${harborArgs.join(" ")}\n\n`);
+		process.stdout.write(`HARBOR_TELEMETRY=${harborEnv.HARBOR_TELEMETRY} harbor ${harborArgs.join(" ")}\n\n`);
 		if (modelsYaml) {
 			process.stdout.write(bold("models.yml:\n"));
 			process.stdout.write(`${fs.readFileSync(modelsYaml, "utf8")}\n`);
 		}
-		process.stdout.write(bold("op env:\n"));
+		process.stdout.write(bold("omp env:\n"));
 		for (const key in harborEnv) {
-			if (key === "OP_BENCH_FORWARD_ENV") continue;
-			if (key.startsWith("OP_BENCH_") || key === "PYTHONPATH") process.stdout.write(`  ${key}=${harborEnv[key]}\n`);
+			if (key === "OMP_BENCH_FORWARD_ENV") continue;
+			if (key.startsWith("OMP_BENCH_") || key === "PYTHONPATH") process.stdout.write(`  ${key}=${harborEnv[key]}\n`);
 		}
-		if (harborEnv.OP_BENCH_FORWARD_ENV) {
-			const parsedForwardEnv: unknown = JSON.parse(harborEnv.OP_BENCH_FORWARD_ENV);
+		if (harborEnv.OMP_BENCH_FORWARD_ENV) {
+			const parsedForwardEnv: unknown = JSON.parse(harborEnv.OMP_BENCH_FORWARD_ENV);
 			if (parsedForwardEnv !== null && typeof parsedForwardEnv === "object" && !Array.isArray(parsedForwardEnv)) {
 				const keys: string[] = [];
 				for (const key in parsedForwardEnv) keys.push(key);
-				process.stdout.write(`  OP_BENCH_FORWARD_ENV=${keys.join(",")} (values hidden)\n`);
+				process.stdout.write(`  OMP_BENCH_FORWARD_ENV=${keys.join(",")} (values hidden)\n`);
 			}
 		}
 		process.stdout.write(`\njob dir: ${jobDir}\nbench dir: ${benchDir}\n`);
@@ -1629,7 +1700,7 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 	}
 
 	// Pre-run cleanup of leftover Harbor resources, if requested.
-	if ((cfg.cleanup || cfg.cleanupForce) && cfg.envType === "docker" && which("docker")) {
+	if ((cfg.cleanup || cfg.cleanupForce) && cfg.envType === "docker" && Bun.which("docker")) {
 		runDockerCleanup(cfg.cleanupForce);
 	}
 
@@ -1711,7 +1782,7 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "cleanup") {
-		if (!which("docker")) throw new Error("docker not found on PATH (required for cleanup).");
+		if (!Bun.which("docker")) throw new Error("docker not found on PATH (required for cleanup).");
 		runDockerCleanup(true);
 		return;
 	}

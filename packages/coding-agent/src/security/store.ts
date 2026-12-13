@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getSecurityProjectDir, isEnoent } from "@openpaths/utils";
-import { withFileLock } from "@openpaths/utils/file-lock";
-import * as git from "../utils/git";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { getSecurityProjectDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { compareSecurityLineage } from "./comparison";
 import type {
 	SecurityComparisonReport,
@@ -169,7 +169,8 @@ export class SecurityStore {
 
 	static async openForCwd(cwd: string, options: SecurityStoreOptions = {}): Promise<SecurityStore> {
 		const resolvedCwd = path.resolve(cwd);
-		const repositoryRoot = (await git.repo.root(resolvedCwd, options.signal)) ?? resolvedCwd;
+		options.signal?.throwIfAborted();
+		const repositoryRoot = vcs.repo(resolvedCwd)?.root() ?? resolvedCwd;
 		return SecurityStore.open(repositoryRoot, options);
 	}
 
@@ -296,16 +297,6 @@ export class SecurityStore {
 		}
 	}
 
-	async listPlans(): Promise<SecurityScanPlan[]> {
-		const index = await this.#readIndex();
-		const plans: SecurityScanPlan[] = [];
-		for (const planId of [...index.planIds].reverse()) {
-			const plan = await this.getPlan(planId);
-			if (plan) plans.push(plan);
-		}
-		return plans;
-	}
-
 	async getScan(scanId: string): Promise<SecurityScan | null> {
 		try {
 			return parseSecurityScan(await readJsonFile(path.join(this.#scanDirectory(scanId), "scan.json")));
@@ -421,10 +412,5 @@ export class SecurityStore {
 		if (!before) throw new Error(`Unknown security scan: ${beforeScanId}`);
 		if (!after) throw new Error(`Unknown security scan: ${afterScanId}`);
 		return compareSecurityLineage(before, after);
-	}
-
-	async storeDigest(): Promise<string> {
-		const index = await this.#readIndex();
-		return Bun.SHA256.hash(JSON.stringify(index), "hex");
 	}
 }

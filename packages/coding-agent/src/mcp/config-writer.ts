@@ -1,13 +1,13 @@
 /**
  * MCP Configuration File Writer
  *
- * Utilities for reading/writing .op/mcp.json files at user or project level.
+ * Utilities for reading/writing .omp/mcp.json files at user or project level.
  */
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isEnoent } from "@openpaths/utils";
-import { withFileLock } from "@openpaths/utils/file-lock";
+import { isEnoent } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { invalidate as invalidateFsCache } from "../capability/fs";
 
 import { validateServerConfig } from "./config";
@@ -90,13 +90,15 @@ export function validateServerName(name: string): string | undefined {
 	if (name.length > 100) {
 		return "Server name is too long (max 100 characters)";
 	}
-	// Check for invalid characters. Colon is allowed so namespaced plugin servers
-	// (e.g. "cloudflare:cloudflare-api" from a Claude Code marketplace plugin) can
-	// be persisted: the runtime already accepts colons in server names (tool names
-	// sanitize them via createMCPToolName) and `/mcp reauth` writes such names back
-	// as a user-config override that shadows the discovered entry.
-	if (!/^[a-zA-Z0-9_.:-]+$/.test(name)) {
-		return "Server name can only contain letters, numbers, dash, underscore, dot, and colon";
+	// Check for invalid characters. Colons and spaces are allowed so namespaced
+	// plugin servers (e.g. "cloudflare:cloudflare-api" from a Claude Code
+	// marketplace plugin) and human display labels (e.g. "MaaS Slack") can be
+	// persisted: the runtime already accepts them in server names (tool names
+	// sanitize them via createMCPToolName, ownership matches on the raw name) and
+	// `/mcp reauth` writes such names back as a user-config override that shadows
+	// the discovered entry.
+	if (!/^[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*$/.test(name)) {
+		return "Server name can only contain letters, numbers, dash, underscore, dot, colon, and single spaces";
 	}
 	return undefined;
 }
@@ -108,13 +110,26 @@ export function validateServerName(name: string): string | undefined {
  * @throws Error if server name already exists or validation fails
  */
 export async function addMCPServer(filePath: string, name: string, config: MCPServerConfig): Promise<void> {
-	// Validate server name
+	await putMCPServer(filePath, name, config, false);
+}
+
+/**
+ * Update an existing MCP server in a config file.
+ * If the server doesn't exist, this will add it.
+ *
+ * @throws Error if validation fails
+ */
+export async function updateMCPServer(filePath: string, name: string, config: MCPServerConfig): Promise<void> {
+	await putMCPServer(filePath, name, config, true);
+}
+
+/** Validates `name` and `config`, then writes the entry; `replace: false` rejects a name the file already holds. */
+async function putMCPServer(filePath: string, name: string, config: MCPServerConfig, replace: boolean): Promise<void> {
 	const nameError = validateServerName(name);
 	if (nameError) {
 		throw new Error(nameError);
 	}
 
-	// Validate the config
 	const errors = validateServerConfig(name, config);
 	if (errors.length > 0) {
 		throw new Error(`Invalid server config: ${errors.join("; ")}`);
@@ -125,45 +140,9 @@ export async function addMCPServer(filePath: string, name: string, config: MCPSe
 	// against cross-process writers sharing the same config file.
 	await withConfigLock(filePath, async () => {
 		const existing = await readMCPConfigFile(filePath);
-
-		// Check for duplicate name
-		if (existing.mcpServers?.[name]) {
+		if (!replace && existing.mcpServers?.[name]) {
 			throw new Error(`Server "${name}" already exists in ${filePath}`);
 		}
-
-		const updated: MCPConfigFile = {
-			...existing,
-			mcpServers: {
-				...existing.mcpServers,
-				[name]: config,
-			},
-		};
-		await writeMCPConfigFile(filePath, updated);
-	});
-}
-
-/**
- * Update an existing MCP server in a config file.
- * If the server doesn't exist, this will add it.
- *
- * @throws Error if validation fails
- */
-export async function updateMCPServer(filePath: string, name: string, config: MCPServerConfig): Promise<void> {
-	// Validate server name
-	const nameError = validateServerName(name);
-	if (nameError) {
-		throw new Error(nameError);
-	}
-
-	// Validate the config
-	const errors = validateServerConfig(name, config);
-	if (errors.length > 0) {
-		throw new Error(`Invalid server config: ${errors.join("; ")}`);
-	}
-
-	// Serialize the read-modify-write (see addMCPServer).
-	await withConfigLock(filePath, async () => {
-		const existing = await readMCPConfigFile(filePath);
 
 		const updated: MCPConfigFile = {
 			...existing,
@@ -254,7 +233,7 @@ export async function setServerDisabled(filePath: string, name: string, disabled
 
 /**
  * Read the user-level force-enable list (allowlist that overrides a
- * non-writable source config's `enabled: false`).
+ * non-writable source config's `enabled: false` and a built-in transform's drop).
  */
 export async function readEnabledServers(filePath: string): Promise<string[]> {
 	const config = await readMCPConfigFile(filePath);
@@ -263,8 +242,8 @@ export async function readEnabledServers(filePath: string): Promise<string[]> {
 
 /**
  * Add or remove a server name from the user-level force-enable list.
- * The list overrides a discovered server's `enabled: false` flag but does
- * NOT override the `disabledServers` denylist.
+ * The list overrides a discovered server's `enabled: false` flag and a
+ * built-in transform's drop, but does NOT override the `disabledServers` denylist.
  */
 export async function setServerForceEnabled(filePath: string, name: string, force: boolean): Promise<void> {
 	// Serialize the read-modify-write (see addMCPServer).
@@ -294,10 +273,11 @@ export async function setServerForceEnabled(filePath: string, name: string, forc
 /** Paths and target state for toggling one MCP server across known config files. */
 export interface SetMcpServerEnabledOptions {
 	userPath: string;
-	projectPath: string;
+	/** Omit when project MCP config is disabled so an ignored project file is never written. */
+	projectPath?: string;
 	/**
 	 * Absolute path to the loaded row's source mcp.json. Provide ONLY for
-	 * formats this codebase owns (native `.op/mcp.json` and `mcp-json`
+	 * formats this codebase owns (native `.omp/mcp.json` and `mcp-json`
 	 * `mcp.json`/`.mcp.json`). Tool-owned configs (opencode.json, claude.json,
 	 * settings.json …) MUST be omitted; we never mutate another tool's file.
 	 */
@@ -337,6 +317,8 @@ export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): 
 		const config = await readMCPConfigFile(filePath);
 		const server = config.mcpServers?.[name];
 		if (server === undefined) continue;
+		// The entry's `enabled: true` does not outrank its `platforms`; the user allowlist below does.
+		if (enabled && Array.isArray(server.platforms) && !server.platforms.includes(process.platform)) break;
 
 		await updateMCPServer(filePath, name, { ...server, enabled });
 		updatedInConfig = true;

@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { isRecord, readJsonl } from "@openpaths/utils";
+import { isRecord, readJsonl } from "@oh-my-pi/pi-utils";
 
 async function expectRpcOwnsStdin(): Promise<void> {
 	const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
 	const extensionPath = path.join(import.meta.dir, "fixtures", "locked-stdin-reader.ts");
 	const child = Bun.spawn(
 		[
-			"bun",
+			process.execPath,
 			cliPath,
 			"--extension",
 			extensionPath,

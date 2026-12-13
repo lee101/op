@@ -8,12 +8,10 @@ RUN apt-get update && apt-get install -y curl ca-certificates unzip jq procps bu
 RUN curl -fsSL https://bun.sh/install | bash
 ENV PATH="/root/.bun/bin:$PATH"
 
-# Install Rust (needed to build native addon). The natives build defaults to
-# Bazel; this image has no bazelisk and needs only the host addon, so route it
-# through the cargo/napi-rs backend.
+# Install Rust — the host native addon builds through the default
+# cargo/napi-rs backend, so no bazelisk is needed.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly
-ENV PATH="/root/.cargo/bin:$PATH" \
-    OP_NATIVE_BUILD_BACKEND=cargo
+ENV PATH="/root/.cargo/bin:$PATH"
 
 # Install Node.js (needed for verdaccio and npm)
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
@@ -42,7 +40,7 @@ uplinks:
   npmjs:
     url: https://registry.npmjs.org/
 packages:
-  '@openpaths/*':
+  '@oh-my-pi/*':
     access: $all
     publish: $all
     unpublish: $all
@@ -104,7 +102,7 @@ for pkg in "${PACKAGES[@]}"; do
     
     # Show what we're publishing
     echo "Dependencies:"
-    jq '.dependencies | to_entries[] | select(.value | startswith("@openpaths") or startswith("workspace"))' package.json 2>/dev/null || true
+    jq '.dependencies | to_entries[] | select(.value | startswith("@oh-my-pi") or startswith("workspace"))' package.json 2>/dev/null || true
     
     # Publish
     npm publish --registry "$REGISTRY"
@@ -130,9 +128,9 @@ RUN verdaccio --config /root/.config/verdaccio/config.yaml &>/dev/null & \
 WORKDIR /test
 RUN verdaccio --config /root/.config/verdaccio/config.yaml &>/dev/null & \
     sleep 3 && \
-    bun add @openpaths/coding-agent --registry http://localhost:4873 && \
+    bun add @oh-my-pi/pi-coding-agent --registry http://localhost:4873 && \
     pkill -f verdaccio
 
 # Verify the installed package works
 ENV PATH="/test/node_modules/.bin:$PATH"
-RUN op --version
+RUN omp --version

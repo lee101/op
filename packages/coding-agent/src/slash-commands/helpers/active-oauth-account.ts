@@ -1,16 +1,97 @@
-import type { UsageLimit, UsageReport } from "@openpaths/ai";
-import type { OAuthAccountIdentity } from "../../session/auth-storage";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
+import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 
-function normalizeIdentityValue(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : undefined;
+/** Codex's orgName is the login-time plan, not a workspace name. */
+export function codexUsagePlan(report: UsageReport): string | undefined {
+	if (report.provider !== "openai-codex") return undefined;
+	const plan = report.metadata?.planType;
+	if (typeof plan !== "string" || !plan.trim()) return undefined;
+	return sanitizeText(plan.trim().replace(/[\r\n\t]+/g, " "));
+}
+
+/** OAuth identity a usage report is attributed to, from its metadata or its limits' scopes. */
+export function usageReportIdentity(report: UsageReport): OAuthAccountIdentity {
+	const metadata = report.metadata ?? {};
+	const read = (key: keyof OAuthAccountIdentity): string | undefined => {
+		const value = metadata[key];
+		return typeof value === "string" && value.length > 0 ? value : undefined;
+	};
+	const firstScoped = (key: "accountId" | "projectId" | "orgId"): string | undefined => {
+		for (const limit of report.limits) {
+			const value = limit.scope[key];
+			if (value) return value;
+		}
+		return undefined;
+	};
+	return {
+		email: read("email"),
+		accountId: read("accountId") ?? firstScoped("accountId"),
+		projectId: read("projectId") ?? firstScoped("projectId"),
+		orgId: read("orgId") ?? firstScoped("orgId"),
+		orgName: read("orgName"),
+	};
+}
+
+/** Qualify Codex identities only when two reports have the same email. */
+export function formatCodexUsageReportLabel(
+	report: UsageReport,
+	peers: readonly UsageReport[],
+	base: string,
+	redaction?: Map<string, string>,
+	includePlan = true,
+	orgStyle: "inline" | "parenthesized" = "parenthesized",
+): string {
+	const email = report.metadata?.email;
+	const collision =
+		typeof email === "string" && !!email && peers.some(peer => peer !== report && peer.metadata?.email === email);
+	const rawOrg = collision
+		? (report.metadata?.orgId ?? report.metadata?.accountId ?? `account ${peers.indexOf(report) + 1}`)
+		: undefined;
+	const clean = (value: string): string => sanitizeText((redaction?.get(value) ?? value).replace(/[\r\n\t]+/g, " "));
+	const org =
+		typeof rawOrg === "string" && rawOrg && rawOrg !== base
+			? orgStyle === "inline"
+				? ` · ${clean(rawOrg)}`
+				: ` (${clean(rawOrg)})`
+			: "";
+	const identity = clean(base);
+	const plan = includePlan ? codexUsagePlan(report) : undefined;
+	return `${identity}${org}${plan ? ` · plan: ${plan}` : ""}`;
+}
+
+/**
+ * Identity a usage limit is attributed to: an OAuth account identity, or —
+ * when the account has no OAuth identifiers at all (API-key credentials) — a
+ * durable credential row id. See {@link limitMatchesActiveAccount}.
+ */
+export type ActiveAccountIdentity = OAuthAccountIdentity & { credentialId?: number };
+
+/**
+ * The account a session's `provider` requests bill. API-key credentials have no OAuth identity
+ * (resolveCredentialIdentityKey is OAuth-only), so they fall back to the stored row the router
+ * serves the session from; usage reports probed from stored rows carry `metadata.credentialId`
+ * for exactly this match. Without a sticky row (env/runtime key, or a seam that does not expose
+ * it) attribution stays unknown.
+ */
+export function sessionActiveAccount(
+	authStorage: { readonly [K in "oauth" | "sessions"]?: Partial<AuthStorage[K]> } | undefined,
+	provider: string,
+	sessionId: string | undefined,
+): ActiveAccountIdentity | undefined {
+	const oauthIdentity = authStorage?.oauth?.identity?.(provider, sessionId);
+	if (oauthIdentity) return oauthIdentity;
+	const sticky = authStorage?.sessions?.sticky?.(provider, sessionId);
+	return sticky?.credentialId !== undefined ? { credentialId: sticky.credentialId } : undefined;
 }
 
 /**
  * Session marker label for an active OAuth identity: the base identifier
  * (email → accountId → projectId) suffixed with the organization when present
  * and distinct. Same-email Anthropic multi-org accounts share the base, so the
- * org suffix is the only field that tells the session's quota pool apart —
- * mirrors the account-list rows (`formatUsageReportAccount`) and login success.
+ * org suffix is the only field that tells the session's quota pool apart.
+ * Codex usage labels instead use live report metadata via formatCodexUsageReportLabel.
  * Returns `undefined` when no identifier is recoverable.
  */
 export function formatActiveAccountLabel(identity: OAuthAccountIdentity | undefined): string | undefined {
@@ -22,59 +103,27 @@ export function formatActiveAccountLabel(identity: OAuthAccountIdentity | undefi
 }
 
 /**
- * True when a single usage-limit column belongs to the given OAuth identity.
- *
- * Single definition of the matching rules for both `/usage` renderers:
- * - `orgId`     ↔ report metadata `orgId` — a GATE that QUALIFIES the base
- *   identity, never a replacement for it. Mismatched org presence or
- *   different orgs never match: two subscriptions (orgs) can share one
- *   email, so an org-scoped identity matches only its own org's reports and
- *   an org-less legacy identity never claims an org-attributed report via
- *   the shared email. A SHARED org still requires the base-identity match
- *   below — Anthropic Team seats have per-user pools yet share the org id
- *   in report metadata. Only an org-only identity (no base identifiers
- *   recovered at all) matches on the org alone. When neither side carries
- *   an org, the base fallback applies unchanged (providers without orgs
- *   keep their former behavior).
- * - `accountId` ↔ report metadata `accountId`/`account_id` or `limit.scope.accountId`
- * - `email`     ↔ report metadata `email`
- * - `projectId` ↔ report metadata `projectId` or `limit.scope.projectId`
- *   (Google-style providers key usage on the GCP project, not an account id)
+ * True when a usage column belongs to the active account. OAuth uses shared report attribution;
+ * pinned API keys require a durable row ID, including IDs carried by merged same-account reports.
  */
 export function limitMatchesActiveAccount(
 	report: UsageReport,
 	limit: UsageLimit,
-	identity: OAuthAccountIdentity | undefined,
+	identity: ActiveAccountIdentity | undefined,
 ): boolean {
 	if (!identity) return false;
 	const metadata = report.metadata ?? {};
-	const activeAccountId = normalizeIdentityValue(identity.accountId);
-	const activeEmail = normalizeIdentityValue(identity.email);
-	const activeProjectId = normalizeIdentityValue(identity.projectId);
-	const activeOrgId = normalizeIdentityValue(identity.orgId);
-	const reportOrgId = normalizeIdentityValue(metadata.orgId);
-	// Org gate (see doc comment above): different/mismatched-presence orgs
-	// never match; a shared org falls through to the base checks unless the
-	// identity is org-only.
-	if (activeOrgId || reportOrgId) {
-		if (activeOrgId !== reportOrgId) return false;
-		if (!activeAccountId && !activeEmail && !activeProjectId) return true;
+	if (identity.credentialId !== undefined) {
+		// Merged same-account reports carry every contributing row id.
+		const mergedIds = metadata.credentialIds;
+		if (Array.isArray(mergedIds)) return mergedIds.includes(identity.credentialId);
+		return metadata.credentialId === identity.credentialId;
 	}
-	if (activeAccountId) {
-		const reportAccountId = normalizeIdentityValue(metadata.accountId) ?? normalizeIdentityValue(metadata.account_id);
-		if (reportAccountId === activeAccountId) return true;
-		if (normalizeIdentityValue(limit.scope.accountId) === activeAccountId) return true;
-	}
-	if (activeEmail && normalizeIdentityValue(metadata.email) === activeEmail) return true;
-	if (activeProjectId) {
-		if (normalizeIdentityValue(metadata.projectId) === activeProjectId) return true;
-		if (normalizeIdentityValue(limit.scope.projectId) === activeProjectId) return true;
-	}
-	return false;
+	return matchesUsageAccount(report, identity, { limit, allowOrgOnly: true });
 }
 
 /** True when any limit column in `report` belongs to the given OAuth identity. */
-export function reportMatchesActiveAccount(report: UsageReport, identity: OAuthAccountIdentity | undefined): boolean {
+export function reportMatchesActiveAccount(report: UsageReport, identity: ActiveAccountIdentity | undefined): boolean {
 	if (!identity) return false;
 	return report.limits.some(limit => limitMatchesActiveAccount(report, limit, identity));
 }

@@ -2,28 +2,28 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { generateThemeVars } from "@openpaths/coding-agent/export/html";
-import { defaultThemes } from "@openpaths/coding-agent/modes/theme/defaults";
-import { getResolvedThemeColors, getThemeByName, isLightTheme } from "@openpaths/coding-agent/modes/theme/theme";
-import { getAgentDir, getCustomThemesDir, removeWithRetries, setAgentDir } from "@openpaths/utils";
+import { generateThemeVars } from "@oh-my-pi/pi-coding-agent/export/html";
+import { sessionAccentHex } from "@oh-my-pi/pi-coding-agent/ui/status/accent";
+import { getResolvedThemeColors, getThemeByName, isLightTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { builtinThemes } from "@oh-my-pi/pi-tui/theme/loader";
+import { getAgentDir, getCustomThemesDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
-describe("Theme.isLight", () => {
+describe("theme lightness", () => {
 	it("classifies built-in themes by their status-line surface", async () => {
 		// porcelain styles a dark chat bubble (userMessageBg) on an otherwise-light
 		// theme with a light status line. Session accents render on the status line,
 		// so it must read as light — classifying by userMessageBg got this wrong.
-		expect((await getThemeByName("porcelain"))?.isLight).toBe(true);
-		expect((await getThemeByName("light-catppuccin"))?.isLight).toBe(true);
-		expect((await getThemeByName("dark-catppuccin"))?.isLight).toBe(false);
+		expect((await getThemeByName("porcelain"))?.dark).toBe(false);
+		expect((await getThemeByName("light-catppuccin"))?.dark).toBe(false);
+		expect((await getThemeByName("dark-catppuccin"))?.dark).toBe(true);
 	});
 
-	it("exposes the status-line surface luminance for accent sizing", async () => {
+	it("sizes session accents against a light status-line surface", async () => {
 		const light = await getThemeByName("light-catppuccin");
 		const dark = await getThemeByName("dark-catppuccin");
-		// Light themes hand the real surface luminance to getSessionAccentHex...
-		expect(light?.accentSurfaceLuminance).toBeGreaterThan(0.5);
-		// ...dark themes pass undefined so accents stay vivid.
-		expect(dark?.accentSurfaceLuminance).toBeUndefined();
+		if (!light || !dark) throw new Error("Catppuccin themes are unavailable");
+		// The same title picks a different accent once the light surface luminance applies.
+		expect(sessionAccentHex(light, "session")).not.toBe(sessionAccentHex(dark, "session"));
 	});
 });
 
@@ -61,6 +61,20 @@ describe("getResolvedThemeColors HTML export defaults", () => {
 		expect(colors.text).toBe("#e5e5e7");
 		expect(colors.userMessageText).toBe("#e5e5e7");
 	});
+
+	// Regression for #16374: these palettes define `text` but left the slots
+	// empty, so composer and message text fell back to the generic grey/black.
+	it.each([
+		["dark-catppuccin", "#cdd6f4"],
+		["light-catppuccin", "#4c4f69"],
+		["dark-rose-pine", "#e0def4"],
+		["dark-github", "#c9d1d9"],
+		["dark-celestial", "#d5d8da"],
+	])("uses the %s palette text color", async (name, hex) => {
+		const colors = await getResolvedThemeColors(name);
+		expect(colors.text.toLowerCase()).toBe(hex);
+		expect(colors.userMessageText.toLowerCase()).toBe(hex);
+	});
 	let tempAgentDir: string | undefined;
 	let originalAgentDir = "";
 	let originalAgentDirEnv: string | undefined;
@@ -80,14 +94,19 @@ describe("getResolvedThemeColors HTML export defaults", () => {
 	it("uses light text when a light-status custom theme derives dark export surfaces from userMessageBg", async () => {
 		originalAgentDir = getAgentDir();
 		originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
-		tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "op-theme-export-"));
+		tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-theme-export-"));
 		setAgentDir(tempAgentDir);
 
-		const { export: _ignoredExport, ...themeWithoutExport } = defaultThemes.porcelain;
+		const { export: _ignoredExport, ...themeWithoutExport } = builtinThemes().porcelain;
 		const customThemeName = "light-status-dark-export-derived";
+		// A light theme whose user-message background is dark enough to derive dark export surfaces.
 		await Bun.write(
 			path.join(getCustomThemesDir(), `${customThemeName}.json`),
-			JSON.stringify({ ...themeWithoutExport, name: customThemeName }),
+			JSON.stringify({
+				...themeWithoutExport,
+				name: customThemeName,
+				colors: { ...themeWithoutExport.colors, userMessageBg: "#5070a0" },
+			}),
 		);
 
 		const vars = await generateThemeVars(customThemeName);

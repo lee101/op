@@ -1,67 +1,69 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { resetSettingsForTest, Settings } from "@openpaths/coding-agent/config/settings";
-import type { EvalToolDetails } from "@openpaths/coding-agent/eval/types";
-import { getThemeByName, setThemeInstance, type Theme } from "@openpaths/coding-agent/modes/theme/theme";
-import { EvalTool, evalToolRenderer } from "@openpaths/coding-agent/tools/eval";
+import { afterAll, beforeAll, expect, it } from "bun:test";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import { isSettled } from "@oh-my-pi/pi-tui/surface";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ToolCall } from "../../src/ui/transcript/tool-block";
+import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { toolCallText, toolText } from "../helpers/tool-text";
 
-describe("eval renderer: display-only streaming formatting", () => {
-	let theme: Theme;
-	const source = "if (ready) {run();finish();}";
+const restoreTheme = currentTheme();
+beforeAll(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true, cwd: process.cwd() });
+});
+afterAll(() => {
+	resetSettingsForTest();
+	setCurrentTheme(restoreTheme);
+});
 
-	beforeAll(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		theme = (await getThemeByName("dark"))!;
-		expect(theme).toBeDefined();
-		setThemeInstance(theme);
+type EvalCell = NonNullable<EvalToolDetails["cells"]>[number];
+
+function evalDetails(language: "js" | "python", code: string, extra: Partial<EvalCell>): EvalToolDetails {
+	const cell: EvalCell = { index: 0, code, language, output: "", status: "complete", ...extra };
+	return { language, languages: [language], cells: [cell] };
+}
+
+const source = "if (ready) {run();finish();}";
+const pendingText = (code: string): string => {
+	const call = new ToolCall({ id: "call-1", name: "eval", args: { language: "js", code } });
+	call.setExpanded(true);
+	return toolCallText(call, 120);
+};
+
+it("expands compact source for display only, in pending and completed previews, leaving percent commands intact", () => {
+	expect(pendingText("%bun add csv-parse@5")).toContain("%bun add csv-parse@5");
+	const completed = toolText({
+		name: "eval",
+		args: { language: "js", code: source },
+		result: { content: [{ type: "text", text: "" }], details: evalDetails("js", source, {}) },
+		expanded: true,
 	});
+	for (const rendered of [pendingText(source), completed]) {
+		expect(rendered).toContain("run();");
+		expect(rendered).toContain("finish();");
+		expect(rendered).not.toContain("run();finish();");
+	}
+});
 
-	afterAll(() => {
-		resetSettingsForTest();
+it("stays live across agent-progress churn while partial and settles once the result is final", () => {
+	const component = createInteractiveModeContext().presentToolCall({
+		id: "eval-1",
+		name: "eval",
+		args: { code: "parallel([...])", language: "python" },
+		tool: undefined,
+		cwd: process.cwd(),
 	});
-
-	it("expands compact source in both pending and completed previews", () => {
-		const pending = Bun.stripANSI(
-			evalToolRenderer
-				.renderCall({ language: "js", code: source }, { expanded: true, isPartial: true }, theme)
-				.render(120)
-				.join("\n"),
-		);
-		const details: EvalToolDetails = {
-			language: "js",
-			languages: ["js"],
-			cells: [{ index: 0, code: source, language: "js", output: "", status: "complete" }],
-		};
-		const completed = Bun.stripANSI(
-			evalToolRenderer
-				.renderResult(
-					{ content: [{ type: "text", text: "" }], details },
-					{ expanded: true, isPartial: false },
-					theme,
-				)
-				.render(120)
-				.join("\n"),
-		);
-
-		for (const rendered of [pending, completed]) {
-			expect(rendered).toContain("run();");
-			expect(rendered).toContain("finish();");
-			expect(rendered).not.toContain("run();finish();");
-		}
-		expect(details.cells?.[0]?.code).toBe(source);
-	});
-
-	it("passes the original source to execution verbatim", async () => {
-		let executed = "";
-		const tool = new EvalTool(null, {
-			proxyExecutor: async params => {
-				executed = params.code;
-				return { content: [{ type: "text", text: "ok" }], details: undefined };
-			},
-		});
-
-		await tool.execute("call", { language: "js", code: source });
-
-		expect(executed).toBe(source);
-	});
+	const a1 = { op: "agent", id: "a1", status: "running" } as const;
+	const progress: EvalStatusEvent[][] = [
+		[{ ...a1, currentTool: "read" }],
+		[a1, { ...a1, id: "a2", currentTool: "bash" }],
+	];
+	for (const statusEvents of progress) {
+		const details = evalDetails("python", "parallel([...])", { status: "running", statusEvents });
+		component.updateResult({ content: [{ type: "text" as const, text: "" }], details }, true, "eval-1");
+		expect(isSettled(component.block.node)).toBe(false);
+	}
+	component.updateResult({ content: [{ type: "text" as const, text: "done\n" }] }, false, "eval-1");
+	expect(isSettled(component.block.node)).toBe(true);
 });

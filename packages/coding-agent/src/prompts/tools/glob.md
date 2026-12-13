@@ -1,16 +1,7 @@
-Globs files, directories, and path-backed internal URLs with fast pattern matching.
-
-<instruction>
-- `path`: glob, file, directory, or path-backed internal URL; separate targets with `;` (`src/**/*.ts; test/**/*.ts`).
-- `memory://` glob patterns are supported. `ssh://` has no local path; use `read`. Other internal URLs accept exact paths only.
-- `gitignore` defaults `true`. Set `false` for ignored files such as `.env*`, logs, or build output.
-- `hidden` defaults `true`; pair it with `gitignore: false` for ignored dotfiles.
-</instruction>
-
-<output>
-Matches are newest-first and grouped by directory; directories end in `/`.
-</output>
-
-<avoid>
-Open-ended multi-round discovery → {{#if scoutAvailable}}Task + scout.{{else}}Task.{{/if}}
-</avoid>
+Glob files/dirs: `;`-separated paths or internal URLs (local://*.md, omp://**/*.md); default workspace root.
+`gitignore` and `hidden` default true; ignored dotfiles need `gitignore: false`. Newest-first by directory; dirs end `/`.
+`{a,b}` alternates; braces without a comma (`{rule}*.md`) are literal. No backslash escapes: `[*]`, `[?]`, `[[]` match those literally. Separate globs with `;`; a space between globs that each start with a glob token or a directory (`*.ts *.md`, `src/*.ts test/*.ts`) also splits, otherwise it stays part of the name.
+{% if eagerDelegation or hasFind %}
+{% if hasFind %}Behavior search → `find`.{% endif %}
+{% if eagerDelegation %}Multi-round discovery → {% if scoutAvailable %}Task + scout{% else %}Task{% endif %}.{% endif %}
+{% endif %}

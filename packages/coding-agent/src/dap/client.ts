@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
-import { isEnoent, logger, ptree } from "@openpaths/utils";
+import { isEnoent, logger, ptree } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
-import { MessageFramer } from "../jsonrpc/message-framing";
+import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
 import { ToolAbortError } from "../tools/tool-errors";
 import type {
 	DapCapabilities,
@@ -45,6 +45,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const WRITE_MESSAGE_TIMEOUT_MS = 30_000;
 /** Default wait for socket-mode adapters to become reachable. */
 const SOCKET_READY_TIMEOUT_MS = 10_000;
+/** How long a cleanly ended transport waits for the adapter's exit, to report its stderr. */
+const READER_EXIT_GRACE_MS = 200;
 
 function toErrorMessage(value: unknown): string {
 	if (value instanceof Error) return value.message;
@@ -65,7 +67,6 @@ export class DapClient {
 	readonly #socket?: { end(): void };
 	#requestSeq = 0;
 	#pendingRequests = new Map<number, DapPendingRequest>();
-	#messageBuffer: Buffer = Buffer.alloc(0);
 	#isReading = false;
 	#disposed = false;
 	#lastActivity = Date.now();
@@ -80,17 +81,7 @@ export class DapClient {
 	 *  waiting out its own timeout. */
 	#eventWaiterRejectors = new Set<(error: Error) => void>();
 
-	constructor(
-		adapter: DapResolvedAdapter,
-		cwd: string,
-		proc: DapClientState["proc"],
-		options?: {
-			readable?: ReadableStream<Uint8Array>;
-			writeSink?: DapWriteSink;
-			socket?: { end(): void };
-			port?: number;
-		},
-	) {
+	constructor(adapter: DapResolvedAdapter, cwd: string, proc: DapClientState["proc"], options?: DapTransportOptions) {
 		this.adapter = adapter;
 		this.cwd = cwd;
 		this.proc = proc;
@@ -165,6 +156,31 @@ export class DapClient {
 		return client;
 	}
 
+	/**
+	 * Starts a client for spawned adapter `proc` over the transport `connect` yields. If connecting fails, it kills the
+	 * detached adapter so it is never orphaned.
+	 */
+	static async #startOverTransport(
+		adapter: DapResolvedAdapter,
+		cwd: string,
+		proc: DapClientState["proc"],
+		connect: () => Promise<DapTransportOptions>,
+	): Promise<DapClient> {
+		try {
+			const client = new DapClient(adapter, cwd, proc, await connect());
+			proc.exited.then(() => client.#handleProcessExit());
+			void client.#startMessageReader();
+			return client;
+		} catch (error) {
+			try {
+				proc.kill();
+			} catch {
+				/* proc may already be dead */
+			}
+			throw error;
+		}
+	}
+
 	/** Spawn an adapter that listens on a caller-selected TCP port. */
 	static async #spawnTcp({ adapter, cwd, socketReadyTimeoutMs }: DapSpawnOptions): Promise<DapClient> {
 		const host = "127.0.0.1";
@@ -191,7 +207,7 @@ export class DapClient {
 			detached: true,
 		});
 
-		try {
+		return DapClient.#startOverTransport(adapter, cwd, proc, async () => {
 			// Wait for the adapter to announce it is listening on `port` before
 			// connecting. Without this gate the first connect can land in the
 			// window where a just-released reservation port still accepts
@@ -202,19 +218,8 @@ export class DapClient {
 			// consumes the adapter's stdout.
 			const readyTimeoutMs = socketReadyTimeoutMs ?? SOCKET_READY_TIMEOUT_MS;
 			await waitForTcpServerListening(proc, port, readyTimeoutMs);
-			const { readable, writeSink, socket } = await waitForTcpTransport(host, port, readyTimeoutMs, proc);
-			const client = new DapClient(adapter, cwd, proc, { readable, writeSink, socket, port });
-			proc.exited.then(() => client.#handleProcessExit());
-			void client.#startMessageReader();
-			return client;
-		} catch (error) {
-			try {
-				proc.kill();
-			} catch {
-				/* proc may already be dead */
-			}
-			throw error;
-		}
+			return { ...(await waitForTcpTransport(host, port, readyTimeoutMs, proc)), port };
+		});
 	}
 
 	/**
@@ -258,21 +263,10 @@ export class DapClient {
 
 		// If waitForCondition throws (timeout, or adapter exited early) or the
 		// socket connect fails, we must not leak the detached adapter process.
-		try {
+		return DapClient.#startOverTransport(adapter, cwd, proc, async () => {
 			await waitForCondition(() => isUnixSocketReady(socketPath), timeoutMs, proc);
-			const { readable, writeSink, socket } = await connectSocket({ unix: socketPath }, timeoutMs);
-			const client = new DapClient(adapter, cwd, proc, { readable, writeSink, socket });
-			proc.exited.then(() => client.#handleProcessExit());
-			void client.#startMessageReader();
-			return client;
-		} catch (error) {
-			try {
-				proc.kill();
-			} catch {
-				/* proc may already be dead */
-			}
-			throw error;
-		}
+			return connectSocket({ unix: socketPath }, timeoutMs);
+		});
 	}
 
 	/** macOS/other: listen on a random TCP port, spawn adapter with --client-addr, accept connection. */
@@ -320,19 +314,9 @@ export class DapClient {
 			timeoutMs,
 		);
 		try {
-			const rawSocket = await Promise.race([connPromise, timeoutPromise]);
-			const { readable, writeSink, socket } = wrapBunSocket(rawSocket);
-			const client = new DapClient(adapter, cwd, proc, { readable, writeSink, socket });
-			proc.exited.then(() => client.#handleProcessExit());
-			void client.#startMessageReader();
-			return client;
-		} catch (error) {
-			try {
-				proc.kill();
-			} catch {
-				/* proc may already be dead */
-			}
-			throw error;
+			return await DapClient.#startOverTransport(adapter, cwd, proc, async () =>
+				wrapBunSocket(await Promise.race([connPromise, timeoutPromise])),
+			);
 		} finally {
 			clearTimeout(connectTimeout);
 			server.stop();
@@ -395,7 +379,6 @@ export class DapClient {
 			throw signal.reason instanceof Error ? signal.reason : new ToolAbortError();
 		}
 		const { promise, resolve, reject } = Promise.withResolvers<TBody>();
-		let timeout: NodeJS.Timeout | undefined;
 		const cleanup = () => {
 			unsubscribe();
 			this.#eventWaiterRejectors.delete(closeHandler);
@@ -424,7 +407,7 @@ export class DapClient {
 		if (signal) {
 			signal.addEventListener("abort", abortHandler, { once: true });
 		}
-		timeout = setTimeout(() => {
+		const timeout = setTimeout(() => {
 			cleanup();
 			reject(new Error(`DAP event ${event} timed out after ${timeoutMs}ms`));
 		}, timeoutMs);
@@ -457,7 +440,6 @@ export class DapClient {
 		// receives the rejection normally; this handler is a passive guard.
 		promise.catch(() => {});
 
-		let timeout: NodeJS.Timeout | undefined;
 		const cleanup = () => {
 			if (timeout) clearTimeout(timeout);
 			if (signal) {
@@ -469,7 +451,7 @@ export class DapClient {
 			cleanup();
 			reject(signal?.reason instanceof Error ? signal.reason : new ToolAbortError());
 		};
-		timeout = setTimeout(() => {
+		const timeout = setTimeout(() => {
 			if (!this.#pendingRequests.has(requestSeq)) return;
 			this.#pendingRequests.delete(requestSeq);
 			cleanup();
@@ -518,17 +500,29 @@ export class DapClient {
 	/**
 	 * Framed write to the adapter, bounded by {@link WRITE_MESSAGE_TIMEOUT_MS}
 	 * and by adapter exit. Without this bound a wedged adapter stdin used to
-	 * hang the whole client forever. On timeout or exit-before-flush the client
-	 * disposes itself and rethrows.
+	 * hang the whole client forever. On a failed write (EPIPE), timeout, or
+	 * exit-before-flush the client disposes itself and rethrows.
 	 */
 	async #writeMessage(message: DapRequestMessage | DapResponseMessage): Promise<void> {
-		const content = JSON.stringify(message);
-		this.#writeSink.write(`Content-Length: ${Buffer.byteLength(content, "utf-8")}\r\n\r\n`);
-		this.#writeSink.write(content);
-		const flushResult = this.#writeSink.flush();
-		if (!(flushResult instanceof Promise)) return;
+		const frame = encodeMessageFrame(message);
+		// write() returns a Promise while the pipe write is pending; it rejects (EPIPE) once the adapter is
+		// gone. Observe it before flush(), which may throw synchronously and would orphan the rejection.
+		let write: number | Promise<number>;
+		let flush: number | Promise<number> | undefined;
+		try {
+			write = this.#writeSink.write(frame);
+			if (write instanceof Promise) write.catch(() => {});
+			flush = this.#writeSink.flush();
+		} catch (error) {
+			// A synchronous write/flush failure is as terminal as a rejected one.
+			void this.dispose();
+			throw error;
+		}
+		if (!(write instanceof Promise) && !(flush instanceof Promise)) return;
+		const flushResult = Promise.all([write, flush]);
 
 		if (this.#adapterExited) {
+			flushResult.catch(() => {});
 			throw new Error(`DAP adapter ${this.adapter.name} exited before write completed`);
 		}
 
@@ -593,15 +587,16 @@ export class DapClient {
 		this.#isReading = true;
 		const reader = this.#readable.getReader();
 
-		const framer = new MessageFramer(this.#messageBuffer);
+		const framer = new MessageFramer(Buffer.alloc(0));
 
 		let closeError: Error | undefined;
+		let framingFailed = false;
 		try {
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
 
-				framer.push(Buffer.from(value));
+				framer.push(value);
 
 				// Drain every complete message currently buffered.
 				for (const messageText of framer.drain(headerText => {
@@ -635,12 +630,16 @@ export class DapClient {
 				}
 			}
 		} catch (error) {
+			framingFailed = error instanceof MessageFramingError;
 			closeError = new Error(`DAP connection closed: ${toErrorMessage(error)}`);
 		} finally {
-			// Persist any unparsed remainder so a restarted reader resumes mid-message.
-			this.#messageBuffer = framer.remainder();
 			reader.releaseLock();
 			this.#isReading = false;
+		}
+		// A clean stream end usually means the adapter is exiting: give its exit a
+		// moment to land so callers see its exit code and stderr, not a bare close.
+		if (!closeError) {
+			await Promise.race([this.proc.exited.catch(() => {}), Bun.sleep(READER_EXIT_GRACE_MS)]);
 		}
 		// The transport is gone once the reader loop exits — on a thrown error
 		// or a clean stream end (a socket the peer dropped after we wrote, e.g.
@@ -648,6 +647,14 @@ export class DapClient {
 		// in-flight request and event waiter so callers see an immediate error
 		// instead of waiting out their own timeout.
 		this.#failConnection(closeError ?? new Error(`DAP connection closed: ${this.adapter.name} transport ended`));
+		if (framingFailed) {
+			await this.dispose().catch(error => {
+				logger.warn("Failed to dispose DAP adapter after invalid framing", {
+					adapter: this.adapter.name,
+					error: toErrorMessage(error),
+				});
+			});
+		}
 	}
 
 	#handleResponse(message: DapResponseMessage): void {
@@ -786,53 +793,13 @@ async function waitForCondition(
 /** Connect once to a TCP DAP server. */
 async function connectTcpSocket(host: string, port: number, onClose?: () => void): Promise<SocketTransport> {
 	const { promise, resolve, reject } = Promise.withResolvers<SocketTransport>();
-	let streamController: ReadableStreamDefaultController<Uint8Array>;
-	let opened = false;
-	const readable = new ReadableStream<Uint8Array>({
-		start(controller) {
-			streamController = controller;
-		},
-	});
-
-	void Bun.connect({
-		hostname: host,
-		port,
-		socket: {
-			open(socket) {
-				opened = true;
-				resolve({
-					readable,
-					writeSink: socketToSink(socket),
-					socket,
-				});
-			},
-			data(_socket, data) {
-				streamController.enqueue(new Uint8Array(data));
-			},
-			close() {
-				onClose?.();
-				if (!opened) {
-					reject(new Error(`Connection to TCP port ${host}:${port} closed before opening`));
-				}
-				try {
-					streamController.close();
-				} catch {
-					/* already closed */
-				}
-			},
-			error(_socket, error) {
-				onClose?.();
-				if (!opened) {
-					reject(error);
-				}
-				try {
-					streamController.error(error);
-				} catch {
-					/* already closed */
-				}
-			},
-		},
-	}).catch(error => {
+	const { socket } = connectingSocketHandlers(
+		resolve,
+		reject,
+		`Connection to TCP port ${host}:${port} closed before opening`,
+		onClose,
+	);
+	void Bun.connect({ hostname: host, port, socket }).catch(error => {
 		onClose?.();
 		reject(error);
 	});
@@ -911,6 +878,71 @@ interface SocketTransport {
 	socket: { end(): void };
 }
 
+/** Transport a {@link DapClient} speaks over instead of the adapter's stdio; `port` is set for TCP adapters. */
+interface DapTransportOptions {
+	readable?: ReadableStream<Uint8Array>;
+	writeSink?: DapWriteSink;
+	socket?: { end(): void };
+	port?: number;
+}
+
+/**
+ * Socket handlers for a connect that yields a {@link SocketTransport}: incoming bytes feed its readable, `open`
+ * resolves it, and a close (`closedBeforeOpen`) or error before open rejects. `onClose` runs on every close or error.
+ */
+function connectingSocketHandlers(
+	resolve: (transport: SocketTransport) => void,
+	reject: (error: unknown) => void,
+	closedBeforeOpen: string,
+	onClose?: () => void,
+): { socket: Bun.SocketHandler<undefined>; opened: () => boolean } {
+	let streamController: ReadableStreamDefaultController<Uint8Array>;
+	let opened = false;
+	const readable = new ReadableStream<Uint8Array>({
+		start(controller) {
+			streamController = controller;
+		},
+	});
+	return {
+		opened: () => opened,
+		socket: {
+			open(socket) {
+				opened = true;
+				resolve({
+					readable,
+					writeSink: socketToSink(socket),
+					socket,
+				});
+			},
+			data(_socket, data) {
+				streamController.enqueue(new Uint8Array(data));
+			},
+			close() {
+				onClose?.();
+				if (!opened) {
+					reject(new Error(closedBeforeOpen));
+				}
+				try {
+					streamController.close();
+				} catch {
+					/* already closed */
+				}
+			},
+			error(_socket, error) {
+				onClose?.();
+				if (!opened) {
+					reject(error);
+				}
+				try {
+					streamController.error(error);
+				} catch {
+					/* already closed */
+				}
+			},
+		},
+	};
+}
+
 /** Adapt a Bun.Socket to DapWriteSink. */
 function socketToSink(socket: Bun.Socket<undefined>): DapWriteSink {
 	return {
@@ -936,14 +968,11 @@ function socketToSink(socket: Bun.Socket<undefined>): DapWriteSink {
  */
 export async function connectSocket(options: { unix: string }, timeoutMs: number): Promise<SocketTransport> {
 	const { promise, resolve, reject } = Promise.withResolvers<SocketTransport>();
-	let streamController: ReadableStreamDefaultController<Uint8Array>;
-	let opened = false;
-
-	const readable = new ReadableStream<Uint8Array>({
-		start(controller) {
-			streamController = controller;
-		},
-	});
+	const { socket, opened } = connectingSocketHandlers(
+		resolve,
+		reject,
+		`Unix socket ${options.unix} closed before opening`,
+	);
 
 	const timer = setTimeout(() => {
 		reject(new Error(`Timed out connecting to unix socket ${options.unix} after ${timeoutMs}ms`));
@@ -955,45 +984,10 @@ export async function connectSocket(options: { unix: string }, timeoutMs: number
 		() => clearTimeout(timer),
 	);
 
-	Bun.connect({
-		unix: options.unix,
-		socket: {
-			open(socket) {
-				opened = true;
-				resolve({
-					readable,
-					writeSink: socketToSink(socket),
-					socket,
-				});
-			},
-			data(_socket, data) {
-				streamController.enqueue(new Uint8Array(data));
-			},
-			close() {
-				if (!opened) {
-					reject(new Error(`Unix socket ${options.unix} closed before opening`));
-				}
-				try {
-					streamController.close();
-				} catch {
-					/* already closed */
-				}
-			},
-			error(_socket, err) {
-				if (!opened) {
-					reject(err);
-				}
-				try {
-					streamController.error(err);
-				} catch {
-					/* already closed */
-				}
-			},
-		},
-	}).catch(err => {
+	Bun.connect({ unix: options.unix, socket }).catch(err => {
 		// Bun.connect rejects the returned promise on synchronous connect
 		// failures (e.g. ENOENT) without always firing the `error` handler.
-		if (!opened) {
+		if (!opened()) {
 			reject(err);
 		}
 	});

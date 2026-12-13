@@ -1,28 +1,28 @@
 # syntax=docker/dockerfile:1.7-labs
 ###############################################################################
-# openpaths — pi image
+# oh-my-pi — pi image
 #
 # Stages:
 #   natives-builder — Rust + Bun → pi_natives.linux-<arch>.node
-#   wheel-builder   — op_rpc Python wheel
-#   pi-base         — python + bun + rustup launcher + natives + op_rpc
-#                     + /usr/local/bin/op shim
+#   wheel-builder   — omp_rpc Python wheel
+#   pi-base         — python + bun + rustup launcher + natives + omp_rpc
+#                     + /usr/local/bin/omp shim
 #   pi-runtime      — pi-base + pi source + bun install      (DEFAULT, runnable)
 #
 # Build:
-#     docker build -t openpaths/pi:dev .                          # default = pi-runtime
-#     docker build --target pi-base -t openpaths/pi-base:dev .    # base for derived images
+#     docker build -t oh-my-pi/pi:dev .                          # default = pi-runtime
+#     docker build --target pi-base -t oh-my-pi/pi-base:dev .    # base for derived images
 #
 # Run:
-#     docker run --rm openpaths/pi:dev --help
-#     docker run --rm -it -v "$PWD":/work openpaths/pi:dev cli    # interactive op
+#     docker run --rm oh-my-pi/pi:dev --help
+#     docker run --rm -it -v "$PWD":/work oh-my-pi/pi:dev cli    # interactive omp
 #
 # Consume as a base in another Dockerfile (see Dockerfile.robomp):
-#     ARG PI_BASE=openpaths/pi:dev
+#     ARG PI_BASE=oh-my-pi/pi:dev
 #     FROM ${PI_BASE} AS pi-base
 ###############################################################################
 
-ARG BUN_VERSION=1.3.14
+ARG BUN_VERSION=1.4.5
 
 ############################
 # 1) natives-builder — Rust + Bun → pi_natives.linux-<arch>.node (local cargo)
@@ -31,19 +31,18 @@ FROM rust:1.86-slim-bookworm AS natives-builder
 
 ARG BUN_VERSION
 
-# The addon is built with cargo/napi-rs (OP_NATIVE_BUILD_BACKEND=cargo)
-# instead of Bazel: the image is one fixed host target, so Bazel's hermetic
-# cross toolchains and crate_universe splice buy nothing while costing a
-# bazelisk download plus a full analysis phase on every build. `ci` profile =
-# release codegen, thin LTO, stripped.
+# The addon is built with the default cargo/napi-rs host backend, not Bazel:
+# the image is one fixed host target, so Bazel's hermetic cross toolchains
+# and crate_universe splice buy nothing while costing a bazelisk download
+# plus a full analysis phase on every build. `ci` profile = release codegen,
+# thin LTO, stripped.
 ENV BUN_INSTALL=/opt/bun \
     PATH=/opt/bun/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin \
     CARGO_TERM_COLOR=never \
-    OP_NATIVE_BUILD_BACKEND=cargo \
-    OP_NATIVE_CARGO_PROFILE=ci
+    OMP_NATIVE_CARGO_PROFILE=ci
 
 # clang/libclang-dev: bindgen for pipewire-sys/libspa-sys (Linux desktop capture);
-# cmake/make/ninja-build: audiopus_sys builds bundled libopus via CMake.
+# cmake/make/ninja-build: opusic-sys builds bundled libopus via CMake.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         curl ca-certificates pkg-config libssl-dev unzip git \
@@ -82,7 +81,21 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # is preserved across this COPY because it's never in the build context.
 COPY . /pi/
 
-# Layer 4 — compile pi-natives to a Linux N-API addon. Persistent caches keep
+# Hash the exact input trees in the build context before generated files change.
+# Extra untracked inputs change the key and safely result in a cache miss.
+RUN set -eux; \
+    git init --bare /tmp/native-key.git; \
+    export GIT_DIR=/tmp/native-key.git GIT_WORK_TREE=/pi; \
+    git add -f -- crates Cargo.lock Cargo.toml rust-toolchain.toml packages/natives \
+      ':(exclude)**/node_modules/**' ':(exclude)packages/natives/native/.build/**'; \
+    tree="$(git write-tree)"; \
+    mkdir -p /out/natives-seed; \
+    printf '%s\n' "$tree:crates" "$tree:Cargo.lock" "$tree:Cargo.toml" \
+      "$tree:rust-toolchain.toml" "$tree:packages/natives" \
+      | git cat-file --batch-check > /out/natives-seed/trees.txt; \
+    rm -rf /tmp/native-key.git
+
+# Layer 4 — compile omp-natives to a Linux N-API addon. Persistent caches keep
 # repeat builds incremental: cargo's package index + git-deps (CARGO_HOME is
 # /usr/local/cargo in the rust image, not ~/.cargo) + the workspace target dir.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -91,10 +104,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     set -eux; \
     bun --cwd=packages/natives run build; \
     mkdir -p /out; \
-    cp packages/natives/native/pi_natives.linux-*.node /out/
+    cp packages/natives/native/pi_natives.linux-*.node /out/; \
+    cp packages/natives/native/pi_natives.linux-*.node \
+       packages/natives/native/index.d.ts packages/natives/native/index.js \
+       packages/natives/native/embedded-addon.js /out/natives-seed/
 
 ############################
-# 2) wheel-builder — op-rpc wheel
+# 2) wheel-builder — omp-rpc wheel
 ############################
 FROM python:3.12-slim-bookworm AS wheel-builder
 
@@ -105,11 +121,11 @@ RUN apt-get update \
 RUN pip install --upgrade pip build
 
 WORKDIR /src
-COPY python/op-rpc /src
+COPY sdk/python/omp-rpc /src
 RUN python -m build --wheel --outdir /out
 
 ############################
-# 3) pi-base — python + bun + rustup + natives + op_rpc + op shim
+# 3) pi-base — python + bun + rustup + natives + omp_rpc + omp shim
 #
 # Sharable runtime base. Derived images (pi-runtime below, Dockerfile.robomp)
 # extend this and overlay their own source tree. Default PI_ROOT=/work/pi is
@@ -128,7 +144,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CARGO_HOME=/data/cache/cargo \
     CARGO_TARGET_DIR=/data/cache/cargo-target \
     RUSTUP_HOME=/data/cache/rustup \
-    PATH=/opt/bun/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+    PATH=/opt/bun/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/bun-node-fallback-bin
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -138,6 +154,14 @@ RUN apt-get update \
 
 RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" \
     && /opt/bun/bin/bun --version
+
+# `node` → bun, last on PATH (same layout as the oven/bun images) so
+# `#!/usr/bin/env node` package bins (oxlint, oxfmt, …) run for every uid.
+# Bun's own fallback is a /tmp/bun-node-<hash> dir created 0700 by the first
+# user that needs it; the image build runs as root, so it would bake a dir
+# no robomp slot user can enter.
+RUN mkdir -p /usr/local/bun-node-fallback-bin \
+    && ln -s /opt/bun/bin/bun /usr/local/bun-node-fallback-bin/node
 
 # Rustup launcher only — the real toolchain is fetched lazily into RUSTUP_HOME
 # on first cargo invocation, driven by pi's `rust-toolchain.toml`. Keeps the
@@ -149,14 +173,18 @@ RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && rm -rf /usr/local/rustup-bootstrap \
     && /usr/local/cargo/bin/rustup --version
 
-# pi-natives addon: pi's loader probes /opt/bun/bin as a fallback path.
+# omp-natives addon: pi's loader probes /opt/bun/bin as a fallback path.
 COPY --from=natives-builder /out/pi_natives.linux-*.node /opt/bun/bin/
+COPY --from=natives-builder /out/natives-seed/ /opt/pi-natives-seed/
 
-# op-rpc Python wheel.
+# omp-rpc Python wheel.
 COPY --from=wheel-builder /out/*.whl /tmp/wheels/
-RUN pip install /tmp/wheels/op_rpc-*.whl && rm -rf /tmp/wheels
+RUN pip install /tmp/wheels/omp_rpc-*.whl && rm -rf /tmp/wheels
 
-# `op` shim — runs the coding-agent CLI against $PI_ROOT via Bun. Derived
+# Legal payload for the OMP license and the native addon installed above.
+COPY LICENSE packages/natives/THIRD-PARTY-NOTICES.txt /usr/share/doc/omp/
+
+# `omp` shim — runs the coding-agent CLI against $PI_ROOT via Bun. Derived
 # images override PI_ROOT to point at wherever their pi source lives.
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
@@ -167,13 +195,13 @@ RUN printf '%s\n' \
     '  exit 127' \
     'fi' \
     'exec bun "$PI_ROOT/packages/coding-agent/src/cli.ts" "$@"' \
-    > /usr/local/bin/op \
-    && chmod +x /usr/local/bin/op
+    > /usr/local/bin/omp \
+    && chmod +x /usr/local/bin/omp
 
 ############################
 # 4) pi-runtime — pi-base + pi source + bun install (DEFAULT)
 #
-# A self-contained, runnable op image. `docker run openpaths/pi:dev --help`
+# A self-contained, runnable omp image. `docker run oh-my-pi/pi:dev --help`
 # Just Works without a host checkout.
 ############################
 FROM pi-base AS pi-runtime
@@ -199,9 +227,11 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # hoisted node_modules that `bun install` just produced.
 COPY . /pi/
 
-# Regenerate the tool views that `--ignore-scripts` skipped above. The root
-# package.json's `prepare` script normally handles these on a vanilla install.
-RUN bun --cwd=packages/coding-agent run gen:tool-views
+# Generate the hosted viewer metadata and the embedded relay extension that
+# `--ignore-scripts` skipped above. The root prepare script normally handles
+# them on a vanilla install.
+RUN bun --cwd=packages/coding-agent run gen:export-viewer && \
+    bun --cwd=packages/browser-relay run gen:embedded
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/op"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/omp"]
 CMD ["--help"]

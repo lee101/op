@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,63 +6,29 @@ import {
 	classifySource,
 	fetchMarketplace,
 	parseMarketplaceCatalog,
-} from "@openpaths/coding-agent/extensibility/plugins/marketplace";
-import * as git from "@openpaths/coding-agent/utils/git";
-import { removeSyncWithRetries } from "@openpaths/utils";
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
-// Fixture lives at test/marketplace/fixtures/valid-marketplace/
 const FIXTURE_DIR = path.join(import.meta.dir, "fixtures", "valid-marketplace");
 
-// ── classifySource ────────────────────────────────────────────────────
+const parse = (catalog: object) => parseMarketplaceCatalog(JSON.stringify(catalog), "/f.json");
 
 describe("classifySource", () => {
-	// ── local ─────────────────────────────────────────────────────────
-
-	it("classifies './' prefix as local", () => {
-		expect(classifySource("./my-marketplace")).toBe("local");
+	it.each([
+		["./my-marketplace", "local"],
+		["/abs/path", "local"],
+		["~/my-marketplace", "local"],
+		// path.isAbsolute is false on POSIX; the Windows-absolute fallback must catch it.
+		["C:\\Users\\me\\marketplace", "local"],
+		["https://example.com/marketplace.json", "url"],
+		["https://github.com/owner/repo.git", "git"],
+		["git@github.com:owner/repo.git", "git"],
+		["ssh://git@github.com/owner/repo", "git"],
+		["owner/repo", "github"],
+	] as const)("%p → %p", (source, expected) => {
+		expect(classifySource(source)).toBe(expected);
 	});
-
-	it("classifies POSIX absolute path as local", () => {
-		expect(classifySource("/abs/path")).toBe("local");
-	});
-
-	it("classifies '~/' prefix as local", () => {
-		expect(classifySource("~/my-marketplace")).toBe("local");
-	});
-
-	it("classifies Windows absolute path as local", () => {
-		// C:\Users\me\marketplace — path.isAbsolute returns false on POSIX,
-		// so the WIN_ABS_RE fallback must handle this.
-		expect(classifySource("C:\\Users\\me\\marketplace")).toBe("local");
-	});
-
-	// ── url ───────────────────────────────────────────────────────────
-
-	it("classifies https .json URL as url", () => {
-		expect(classifySource("https://example.com/marketplace.json")).toBe("url");
-	});
-
-	// ── git ───────────────────────────────────────────────────────────
-
-	it("classifies https non-.json URL as git", () => {
-		expect(classifySource("https://github.com/owner/repo.git")).toBe("git");
-	});
-
-	it("classifies git@ SCP-style URL as git", () => {
-		expect(classifySource("git@github.com:owner/repo.git")).toBe("git");
-	});
-
-	it("classifies ssh:// URL as git", () => {
-		expect(classifySource("ssh://git@github.com/owner/repo")).toBe("git");
-	});
-
-	// ── github ────────────────────────────────────────────────────────
-
-	it("classifies owner/repo shorthand as github", () => {
-		expect(classifySource("owner/repo")).toBe("github");
-	});
-
-	// ── errors ────────────────────────────────────────────────────────
 
 	it("throws on bare name with suggestion", () => {
 		expect(() => classifySource("just-a-name")).toThrow(
@@ -71,73 +37,50 @@ describe("classifySource", () => {
 	});
 });
 
-// ── parseMarketplaceCatalog ───────────────────────────────────────────
-
 describe("parseMarketplaceCatalog", () => {
-	const VALID = JSON.stringify({
-		name: "test-marketplace",
-		owner: { name: "Test Author", email: "test@example.com" },
-		metadata: { description: "A test marketplace" },
-		plugins: [{ name: "hello-plugin", source: "./plugins/hello-plugin", description: "Greets" }],
-	});
-
-	it("parses a valid catalog", () => {
-		const catalog = parseMarketplaceCatalog(VALID, "/fake/marketplace.json");
-		expect(catalog.name).toBe("test-marketplace");
-		expect(catalog.owner.name).toBe("Test Author");
-		expect(catalog.plugins).toHaveLength(1);
-		expect(catalog.plugins[0].name).toBe("hello-plugin");
-	});
-
-	it("throws on missing name", () => {
-		const bad = JSON.stringify({ owner: { name: "x" }, plugins: [] });
-		expect(() => parseMarketplaceCatalog(bad, "/f.json")).toThrow(/"name"/);
-	});
-
-	it("throws when name fails isValidNameSegment", () => {
-		const bad = JSON.stringify({ name: "Invalid Name", owner: { name: "x" }, plugins: [] });
-		expect(() => parseMarketplaceCatalog(bad, "/f.json")).toThrow(/"name"/);
-	});
-
-	it("throws on missing plugins", () => {
-		const bad = JSON.stringify({ name: "valid-name", owner: { name: "x" } });
-		expect(() => parseMarketplaceCatalog(bad, "/f.json")).toThrow(/"plugins"/);
-	});
-
-	it("throws on missing owner", () => {
-		const bad = JSON.stringify({ name: "valid-name", plugins: [] });
-		expect(() => parseMarketplaceCatalog(bad, "/f.json")).toThrow(/"owner"/);
-	});
-
-	it("empty plugins array is valid", () => {
-		const catalog = parseMarketplaceCatalog(
-			JSON.stringify({ name: "valid-name", owner: { name: "x" }, plugins: [] }),
-			"/f.json",
-		);
-		expect(catalog.plugins).toHaveLength(0);
-	});
-
-	it("preserves extra fields in output", () => {
-		const extra = JSON.stringify({
-			name: "my-market",
-			owner: { name: "x" },
-			plugins: [],
-			myCustomField: "preserved",
-			anotherExtra: 42,
-		});
-		const catalog = parseMarketplaceCatalog(extra, "/f.json") as unknown as Record<string, unknown>;
-		expect(catalog.myCustomField).toBe("preserved");
-		expect(catalog.anotherExtra).toBe(42);
-	});
-
-	it("accepts plugin with object source (typed source object)", () => {
-		const content = JSON.stringify({
-			name: "my-market",
-			owner: { name: "x" },
+	it("parses uppercase names (#10827), object sources, and preserves extra fields", () => {
+		const catalog = parse({
+			name: "HexRaysSA",
+			owner: { name: "Test Author" },
 			plugins: [{ name: "p1", source: { source: "github", repo: "owner/repo" } }],
+			myCustomField: "preserved",
 		});
-		const catalog = parseMarketplaceCatalog(content, "/f.json");
-		expect(catalog.plugins[0].name).toBe("p1");
+		expect(catalog.name).toBe("HexRaysSA");
+		expect(catalog.owner.name).toBe("Test Author");
+		expect(catalog.plugins.map(plugin => plugin.name)).toEqual(["p1"]);
+		expect((catalog as unknown as Record<string, unknown>).myCustomField).toBe("preserved");
+		expect(parse({ name: "valid-name", owner: { name: "x" }, plugins: [] }).plugins).toHaveLength(0);
+	});
+
+	it("skips plugin names that differ only by case to prevent cache collisions", () => {
+		const catalog = parse({
+			name: "m",
+			owner: { name: "x" },
+			plugins: [
+				{ name: "IDA-MCP", source: "./plugins/ida-mcp" },
+				{ name: "ida-mcp", source: "./plugins/ida-mcp-lowercase" },
+			],
+		});
+		expect(catalog.plugins.map(plugin => plugin.name)).toEqual(["IDA-MCP"]);
+	});
+
+	it("keeps bare-name sources only when metadata.pluginRoot is set", () => {
+		const plugins = [
+			{ name: "bare", source: "formatter" },
+			{ name: "nested", source: "team-a/formatter" },
+		];
+		const withRoot = parse({ name: "m", owner: { name: "x" }, metadata: { pluginRoot: "./plugins" }, plugins });
+		expect(withRoot.plugins.map(plugin => plugin.name)).toEqual(["bare"]);
+		expect(parse({ name: "m", owner: { name: "x" }, plugins }).plugins).toHaveLength(0);
+	});
+
+	it.each([
+		[{ owner: { name: "x" }, plugins: [] }, /"name"/],
+		[{ name: "Invalid Name", owner: { name: "x" }, plugins: [] }, /"name"/],
+		[{ name: "valid-name", owner: { name: "x" } }, /"plugins"/],
+		[{ name: "valid-name", plugins: [] }, /"owner"/],
+	])("rejects %j", (catalog, error) => {
+		expect(() => parse(catalog)).toThrow(error);
 	});
 
 	it("throws on invalid JSON", () => {
@@ -147,126 +90,78 @@ describe("parseMarketplaceCatalog", () => {
 	});
 });
 
-// ── fetchMarketplace ──────────────────────────────────────────────────
-
 describe("fetchMarketplace", () => {
 	let tmpDir: string;
 
 	beforeEach(() => {
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "op-fetcher-test-"));
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fetcher-test-"));
 	});
 
 	afterEach(() => {
+		mock.restore();
 		removeSyncWithRetries(tmpDir);
 	});
 
-	it("resolves catalog from fixture directory", async () => {
+	function writeCatalog(root: string, dir: ".omp-plugin" | ".claude-plugin", catalog: object): void {
+		fs.mkdirSync(path.join(root, dir), { recursive: true });
+		fs.writeFileSync(path.join(root, dir, "marketplace.json"), JSON.stringify(catalog));
+	}
+
+	function mockClone(impl: (targetDir: string) => void): void {
+		spyOn(vcs, "clone").mockImplementation(async (_url, targetDir) => impl(targetDir));
+	}
+
+	const catalogNamed = (name: string) => ({ name, owner: { name: "Test" }, plugins: [] });
+
+	it("resolves catalog from a local directory without a clonePath", async () => {
 		const result = await fetchMarketplace(FIXTURE_DIR, tmpDir);
 		expect(result.catalog.name).toBe("test-marketplace");
-		expect(result.catalog.owner.name).toBe("Test Author");
-		expect(result.catalog.plugins).toHaveLength(1);
-		expect(result.catalog.plugins[0].name).toBe("hello-plugin");
-		// local fetch never returns a clonePath
+		expect(result.catalog.plugins.map(plugin => plugin.name)).toEqual(["hello-plugin"]);
 		expect(result.clonePath).toBeUndefined();
 	});
 
-	it("throws a clear error for nonexistent local directory", async () => {
-		const missing = path.join(tmpDir, "nonexistent");
-		await expect(fetchMarketplace(missing, tmpDir)).rejects.toThrow(/Marketplace catalog not found/);
-	});
-
-	it("throws a clear error for relative nonexistent path", async () => {
-		// Use a path that resolves within tmpDir but doesn't exist
-		const fakeSrc = path.join(tmpDir, "ghost-marketplace");
-		await expect(fetchMarketplace(fakeSrc, tmpDir)).rejects.toThrow(/Marketplace catalog not found/);
-	});
-
-	it("loads catalog from .op-plugin/marketplace.json when present", async () => {
-		const root = path.join(tmpDir, "op-only");
-		fs.mkdirSync(path.join(root, ".op-plugin"), { recursive: true });
-		const catalog = {
-			name: "op-only-marketplace",
-			owner: { name: "Test" },
-			plugins: [{ name: "op-plugin", source: "./plugins/op-plugin", description: "x" }],
-		};
-		fs.writeFileSync(path.join(root, ".op-plugin", "marketplace.json"), JSON.stringify(catalog));
-
-		const result = await fetchMarketplace(root, tmpDir);
-		expect(result.catalog.name).toBe("op-only-marketplace");
-		expect(result.catalog.plugins[0].name).toBe("op-plugin");
-	});
-
-	it("prefers .op-plugin/marketplace.json over .claude-plugin/marketplace.json when both exist", async () => {
-		const root = path.join(tmpDir, "both-catalogs");
-		fs.mkdirSync(path.join(root, ".op-plugin"), { recursive: true });
-		fs.mkdirSync(path.join(root, ".claude-plugin"), { recursive: true });
-		const ompCatalog = {
-			name: "from-op-plugin",
-			owner: { name: "Test" },
-			plugins: [{ name: "p", source: "./p", description: "x" }],
-		};
-		const claudeCatalog = {
-			name: "from-claude-plugin",
-			owner: { name: "Test" },
-			plugins: [{ name: "p", source: "./p", description: "x" }],
-		};
-		fs.writeFileSync(path.join(root, ".op-plugin", "marketplace.json"), JSON.stringify(ompCatalog));
-		fs.writeFileSync(path.join(root, ".claude-plugin", "marketplace.json"), JSON.stringify(claudeCatalog));
-
-		const result = await fetchMarketplace(root, tmpDir);
-		expect(result.catalog.name).toBe("from-op-plugin");
-	});
-
-	it("falls back to .claude-plugin/marketplace.json when .op-plugin is absent", async () => {
-		// The shared fixture only ships .claude-plugin/marketplace.json — confirms
-		// the legacy path still loads unchanged.
-		const result = await fetchMarketplace(FIXTURE_DIR, tmpDir);
-		expect(result.catalog.name).toBe("test-marketplace");
-	});
-
-	it("error message names both candidate paths when neither exists", async () => {
-		const empty = path.join(tmpDir, "empty-dir");
-		fs.mkdirSync(empty, { recursive: true });
-		await expect(fetchMarketplace(empty, tmpDir)).rejects.toThrow(
-			/\.op-plugin[\\/]marketplace\.json.*\.claude-plugin[\\/]marketplace\.json/,
+	it("names both candidate catalog paths when neither exists", async () => {
+		await expect(fetchMarketplace(path.join(tmpDir, "nonexistent"), tmpDir)).rejects.toThrow(
+			/Marketplace catalog not found.*\.omp-plugin[\\/]marketplace\.json.*\.claude-plugin[\\/]marketplace\.json/,
 		);
+	});
+
+	it("loads .omp-plugin/marketplace.json alone and prefers it over .claude-plugin", async () => {
+		const ompOnly = path.join(tmpDir, "omp-only");
+		writeCatalog(ompOnly, ".omp-plugin", catalogNamed("omp-only"));
+		expect((await fetchMarketplace(ompOnly, tmpDir)).catalog.name).toBe("omp-only");
+
+		const both = path.join(tmpDir, "both");
+		writeCatalog(both, ".omp-plugin", catalogNamed("from-omp-plugin"));
+		writeCatalog(both, ".claude-plugin", catalogNamed("from-claude-plugin"));
+		expect((await fetchMarketplace(both, tmpDir)).catalog.name).toBe("from-omp-plugin");
 	});
 
 	it("hides temp clone paths in cloned catalog validation errors", async () => {
-		const cloneSpy = spyOn(git, "clone").mockImplementation(async (_url, targetDir) => {
-			fs.mkdirSync(path.join(targetDir, ".claude-plugin"), { recursive: true });
-			fs.writeFileSync(
-				path.join(targetDir, ".claude-plugin", "marketplace.json"),
-				JSON.stringify({ name: "broken-marketplace", plugins: [] }),
-			);
+		mockClone(dir => writeCatalog(dir, ".claude-plugin", { name: "broken", plugins: [] }));
+		await expect(fetchMarketplace("kubeshark/kubeshark", tmpDir)).rejects.toThrow(
+			'Cloned repository https://github.com/kubeshark/kubeshark.git: Missing or invalid field "owner" in catalog: .claude-plugin/marketplace.json (source: kubeshark/kubeshark)',
+		);
+	});
+
+	it("removes a partial checkout when cloning fails", async () => {
+		mockClone(dir => {
+			fs.writeFileSync(path.join(dir, "partial"), "unfinished");
+			throw new Error("clone failed");
 		});
+		await expect(fetchMarketplace("owner/repo", tmpDir)).rejects.toThrow("clone failed");
+		expect(fs.readdirSync(tmpDir)).toEqual([]);
+	});
 
-		try {
-			await expect(fetchMarketplace("kubeshark/kubeshark", tmpDir)).rejects.toThrow(
-				'Cloned repository https://github.com/kubeshark/kubeshark.git: Missing or invalid field "owner" in catalog: .claude-plugin/marketplace.json (source: kubeshark/kubeshark)',
-			);
-		} finally {
-			cloneSpy.mockRestore();
+	it("keeps simultaneous clone checkouts isolated", async () => {
+		mockClone(dir => writeCatalog(dir, ".omp-plugin", catalogNamed("test-marketplace")));
+		const results = await Promise.all([
+			fetchMarketplace("owner/repo", tmpDir),
+			fetchMarketplace("owner/repo", tmpDir),
+		]);
+		expect(results[0].clonePath).not.toBe(results[1].clonePath);
+		for (const { clonePath } of results) {
+			expect(fs.existsSync(path.join(clonePath!, ".omp-plugin", "marketplace.json"))).toBe(true);
 		}
-	});
-
-	// Network-dependent tests — skip in CI / offline environments.
-	// These verify real git clone and HTTP fetch error handling.
-	it.skip("github source throws on nonexistent repo", async () => {
-		await expect(fetchMarketplace("nonexistent-owner-xyz/nonexistent-repo-xyz", tmpDir)).rejects.toThrow(
-			/git clone failed/,
-		);
-	});
-
-	it.skip("git source throws on nonexistent repo", async () => {
-		await expect(
-			fetchMarketplace("git@github.com:nonexistent-owner-xyz/nonexistent-repo-xyz.git", tmpDir),
-		).rejects.toThrow(/git clone failed/);
-	});
-
-	it.skip("url source throws on non-2xx response", async () => {
-		await expect(fetchMarketplace("https://example.com/nonexistent-catalog-xyz.json", tmpDir)).rejects.toThrow(
-			/HTTP [45]\d\d/,
-		);
 	});
 });
