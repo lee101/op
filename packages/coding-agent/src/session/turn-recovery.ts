@@ -134,7 +134,6 @@ const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Matches the 15s judgment-adjacent budgets (auth-gateway strict probe,
 // auto-graph pick) so a slow-but-healthy verdict still lands.
 const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
-const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;

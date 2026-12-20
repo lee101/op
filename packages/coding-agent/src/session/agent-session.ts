@@ -1832,7 +1832,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
 		this.#yieldTerminationPending = false;
-		this.#autoNext.reset();
 	}
 
 	#acquirePowerAssertion(): void {
@@ -10544,9 +10543,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * A user turn (typed prompt or `.`/`c` continue) re-enables advisor auto-resume
-	 * that a prior user interrupt suppressed and resets plan-mode reminder state.
+	 * that a prior user interrupt suppressed, resets plan-mode reminder state and
+	 * restarts the auto-next turn budget.
 	 */
 	#noteUserTurn(): void {
+		// Only a user turn restarts the auto-next budget: its own continuations run as prompts too.
+		this.#autoNext.reset();
 		this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;

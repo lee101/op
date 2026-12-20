@@ -158,7 +158,9 @@ describe("OpenRouter stealth/secret routing and unknown model passthrough", () =
 	test("skips OpenRouter routing variants for secret/* and stealth/* model ids", () => {
 		expect(applyOpenRouterRoutingVariant("secret/ox-alpha", "nitro")).toBe("secret/ox-alpha");
 		expect(applyOpenRouterRoutingVariant("stealth/crouton-alpha", "floor")).toBe("stealth/crouton-alpha");
-		expect(applyOpenRouterRoutingVariant("anthropic/claude-sonnet-4", "nitro")).toBe("anthropic/claude-sonnet-4:nitro");
+		expect(applyOpenRouterRoutingVariant("anthropic/claude-sonnet-4", "nitro")).toBe(
+			"anthropic/claude-sonnet-4:nitro",
+		);
 	});
 
 	test("passes unknown openrouter/<org>/<model> ids through in resolveCliModel", () => {

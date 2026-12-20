@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--auto-next-steps` and `--auto-next-idea` (also `loop.autoNextSteps` / `loop.autoNextIdea` under Interaction settings) keep the agent working after a turn settles, for up to 25 continuations per prompt.
+
+### Fixed
+
+- Fixed auto-next running past its 25-turn limit and repeating one prompt instead of rotating through prompts and reviews.
+- Fixed `--smoke-test` and legacy extension loading failing with a missing `streamSimple` export when running from source on Bun 1.5.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

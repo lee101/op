@@ -83,6 +83,7 @@
       "name": "@oh-my-pi/pi-coding-agent",
       "version": "19.6.0",
       "bin": {
+        "op": "src/cli.ts",
         "omp": "src/cli.ts",
       },
       "dependencies": {

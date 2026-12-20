@@ -73,6 +73,8 @@ async function main(): Promise<void> {
 			native: crossBuild ?? { platform: process.platform, arch: process.arch },
 			target: crossBuild?.target,
 			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
+			// Match the release binaries (scripts/ci-release-build-binaries.ts).
+			minifyIdentifiers: true,
 			skipBuiltinCodesign: shouldAdhocSign,
 		});
 

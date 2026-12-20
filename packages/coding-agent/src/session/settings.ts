@@ -1908,7 +1908,7 @@ export const cfgLoopAutoNextSteps = register({
 	type: "boolean",
 	default: false,
 	ui: {
-		tab: "agent",
+		tab: "interaction",
 		group: "Automation",
 		label: "Auto Next Steps",
 		description:
@@ -1922,7 +1922,7 @@ export const cfgLoopAutoNextIdea = register({
 	type: "boolean",
 	default: false,
 	ui: {
-		tab: "agent",
+		tab: "interaction",
 		group: "Automation",
 		label: "Auto Next Idea",
 		description:

@@ -58,10 +58,7 @@ export const AUTO_NEXT_TRANSITION_TO_IDEA_PROMPT =
  * Every `AUTO_NEXT_REVIEW_INTERVAL` (3rd) turn produces a review prompt; non-review turns
  * cycle through all templates in order without skipping indices.
  */
-export function selectAutoNextPrompt(
-	mode: AutoNextMode,
-	phaseCounter: number,
-): { prompt: string; isReview: boolean } {
+export function selectAutoNextPrompt(mode: AutoNextMode, phaseCounter: number): { prompt: string; isReview: boolean } {
 	const isReview = (phaseCounter + 1) % AUTO_NEXT_REVIEW_INTERVAL === 0;
 	if (isReview) {
 		return {

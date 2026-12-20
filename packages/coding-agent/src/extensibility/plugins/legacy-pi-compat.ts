@@ -2995,6 +2995,11 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 	if (isResolvingLegacyPiSpecifier) {
 		return undefined;
 	}
+	// The host shims import the very package they stand in for. Redirecting that
+	// import would point a shim at itself (Bun 1.5 runs this hook for them).
+	if (args.importer === LEGACY_PI_AI_SHIM_PATH || args.importer === LEGACY_PI_CODING_AGENT_SHIM_PATH) {
+		return undefined;
+	}
 	const remappedSpecifier = remapLegacyPiSpecifier(args.path);
 	if (!remappedSpecifier) {
 		return undefined;
